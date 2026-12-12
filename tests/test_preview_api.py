@@ -1,0 +1,120 @@
+"""Tests for the FastAPI browser virtual screen preview and public HTTP API endpoints."""
+
+import base64
+import io
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from turing_screen.app import DisplayRuntime
+from turing_screen.preview import create_app
+from turing_screen.renderer.config import DEFAULT_CONFIG_PATH, load_config
+
+
+def test_virtual_preview_and_public_api_endpoints():
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+
+    resp_home = client.get("/")
+    assert resp_home.status_code == 200
+    assert "虚拟屏预览" in resp_home.text
+
+    resp_png = client.get("/preview/frame.png")
+    assert resp_png.status_code == 200
+    assert resp_png.headers["content-type"] == "image/png"
+    im = Image.open(io.BytesIO(resp_png.content))
+    assert im.size == (480, 320)
+
+    resp_status = client.get("/api/status")
+    assert resp_status.status_code == 200
+    st = resp_status.json()
+    assert st["active_page_id"] == "overview"
+    assert st["hardware_connected"] is False
+
+    assert client.post("/preview/page", json={"page_id": "homelab"}).json()["active_page_id"] == "homelab"
+    assert client.post("/preview/brightness", json={"brightness": 55}).json()["brightness"] == 55
+    assert client.post("/preview/power", json={"on": False}).json()["screen_on"] is False
+    assert client.post("/preview/power", json={"on": True}).json()["screen_on"] is True
+
+    # /api/sensor
+    assert client.post("/api/sensor", json={"key": "living_temp", "value": "26.1"}).status_code == 200
+    assert client.get("/api/status").json()["sensors"]["living_temp"] == "26.1"
+
+    # /api/notify
+    assert client.post(
+        "/api/notify",
+        json={"title": "门铃", "body": "快递到了", "level": "info", "duration_sec": 5},
+    ).status_code == 200
+    assert client.get("/api/status").json()["overlay_type"] == "notice"
+
+    # /api/card
+    assert client.post(
+        "/api/card",
+        json={
+            "title": "AI 卡片",
+            "items": [{"label": "CPU", "value": "12", "unit": "%"}],
+            "chart_values": [10, 20, 15],
+            "footer": "test",
+            "duration_sec": 5,
+        },
+    ).status_code == 200
+    assert client.get("/api/status").json()["overlay_type"] == "card"
+
+    # /api/image (multipart upload)
+    img_buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 150, 220)).save(img_buf, format="PNG")
+    raw_png = img_buf.getvalue()
+    assert client.post(
+        "/api/image",
+        files={"file": ("snap.png", raw_png, "image/png")},
+        data={"caption": "抓拍", "duration_sec": "5"},
+    ).status_code == 200
+    assert client.get("/api/status").json()["overlay_type"] == "image"
+
+    # /api/image/base64 + /api/control
+    b64 = base64.b64encode(raw_png).decode("ascii")
+    assert client.post("/api/image/base64", json={"image_base64": b64, "caption": "b64"}).status_code == 200
+    ctrl = client.post(
+        "/api/control",
+        json={"clear_overlay": True, "page_id": "night_clock", "brightness": 15, "power": True},
+    )
+    assert ctrl.status_code == 200
+    ctrl_json = ctrl.json()
+    assert ctrl_json["overlay_active"] is False
+    assert ctrl_json["active_page_id"] == "night_clock"
+    assert ctrl_json["brightness"] == 15
+    assert client.get("/api/frame.png").status_code == 200
+
+
+def test_embedded_streamable_http_mcp_endpoint():
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    app = create_app(runtime, manage_lifecycle=False)
+    with TestClient(app) as client:
+        headers = {"Accept": "application/json, text/event-stream"}
+        init_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+        )
+        assert init_resp.status_code == 200
+        assert "turing-screen" in init_resp.text
+
+        list_resp = client.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        )
+        assert list_resp.status_code == 200
+        tools = {t["name"] for t in list_resp.json()["result"]["tools"]}
+        assert "screen_render_card" in tools
+        assert "screen_get_preview" in tools

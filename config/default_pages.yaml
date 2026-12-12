@@ -1,0 +1,92 @@
+display:
+  port: auto
+  orientation: reverse_landscape
+  brightness: 50
+  mirror: false
+  invert: false
+  refresh_interval_sec: 1.0
+  auto_rotate: false
+  rotate_interval_sec: 15.0
+
+theme:
+  bg: "#0D111C"
+  top_bar_bg: "#101626"
+  card_bg: "#151B2B"
+  card_border: "#26324E"
+  track_bg: "#24304A"
+  text_primary: "#F8FAFC"
+  text_muted: "#94A3B8"
+  accent: "#38BDF8"
+  ok: "#34D399"
+  warn: "#FBBF24"
+  danger: "#F87171"
+
+mqtt:
+  enabled: false
+  host: "127.0.0.1"
+  port: 1883
+  username: ""
+  password: ""
+  client_id: "turing-screen"
+  topic_prefix: "turing_screen/desk"
+  discovery_prefix: "homeassistant"
+  device_name: "Turing 3.5 Screen"
+  device_id: "turing_35_desk"
+  subscriptions: {}
+
+ha_api:
+  enabled: false
+  url: "http://127.0.0.1:8123"
+  token: ""
+  poll_interval_sec: 10.0
+  entities: {}
+
+# Demo / fallback sensor values
+demo_sensors:
+  weather_city: "我的家"
+  weather_temp: "18.5"
+  weather_desc: "多云"
+  weather_hum: "65"
+  pc1_cpu: "18"
+  pc1_gpu: "4"
+  pc1_mem: "34"
+  r3d_temp: "48"
+  pi_temp: "47.7"
+  pi_disk: "34%"
+  gcp_used: "24.4"
+  gcp_remain: "502.8"
+  rack_temp: "20.3"
+  drybox_hum: "52.2"
+  kids_temp: "21.5"
+  kids_hum: "58"
+  door_power: "1.0"
+  wine_temp: "12.0"
+  washer_left: "待机"
+
+pages:
+  - id: overview
+    title: "桌面双机主屏"
+    type: overview
+    weather:
+      city_key: weather_city
+      temp_key: weather_temp
+      desc_key: weather_desc
+
+  - id: homelab
+    title: "设备与机房"
+    type: homelab
+
+  - id: home_env
+    title: "家居环境"
+    type: home_env
+
+  - id: night_clock
+    title: "极简夜钟"
+    type: night_clock
+    slots:
+      - key: kids_temp
+        label: "儿童房"
+        unit: "°C"
+      - key: drybox_hum
+        label: "干燥箱"
+        unit: "%"

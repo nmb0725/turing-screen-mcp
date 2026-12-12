@@ -1,0 +1,49 @@
+# Copy this file to project root as `config.yaml` (gitignored) to customize your live setup.
+
+display:
+  port: auto
+  orientation: reverse_landscape
+  brightness: 50
+  refresh_interval_sec: 1.0
+  auto_rotate: false
+
+mqtt:
+  enabled: true
+  host: "192.168.1.10"      # Your Home Assistant / Mosquitto Broker IP
+  port: 1883
+  username: "mqttuser"
+  password: "CHANGE_ME"
+  client_id: "turing-screen-mini"
+  topic_prefix: "turing_screen/desk"
+  discovery_prefix: "homeassistant"
+  device_name: "Turing 3.5 Screen"
+  device_id: "turing_35_desk"
+  subscriptions: {}
+
+ha_api:
+  enabled: true
+  url: "http://192.168.1.10:8123"
+  token: "YOUR_HA_LONG_LIVED_TOKEN"
+  poll_interval_sec: 10.0
+  entities:
+    weather_desc:
+      entity_id: "weather.forecast_home"
+      translate_weather: true
+    weather_temp:
+      entity_id: "weather.forecast_home"
+      attribute: "temperature"
+    weather_hum:
+      entity_id: "weather.forecast_home"
+      attribute: "humidity"
+    pc1_cpu:
+      entity_id: "sensor.pc1_status"
+      attribute: "cpu"
+      decimals: 0
+    pc1_gpu:
+      entity_id: "sensor.pc1_status"
+      attribute: "gpu"
+      decimals: 0
+    pc1_mem:
+      entity_id: "sensor.pc1_status"
+      attribute: "memory"
+      decimals: 0

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Testing / tools
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local config / runtime
+config.yaml
+*.log
+.DS_Store
+Thumbs.db

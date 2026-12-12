@@ -1,0 +1,291 @@
+# 图灵 3.5 寸副屏跨平台驱动与智能桌面信息牌 —— 项目进度与技术方案文档
+
+> 文档更新日期：2026-12-13  
+> 适用对象：后续在 **Mac mini (macOS)** 上继续开发、调试与部署（开发者本人或 AI 编程助手可直接据此上下文无缝接续）
+
+---
+
+## 1. 项目背景与定位
+
+### 1.1 硬件基础与边界
+- **目标硬件**：图灵 3.5 寸 Type-C 副屏（实测设备标识 `VID=0x1A86`, `PID=0x5722`, `Serial=USB35INCHIPSV2`）。
+- **通信方式**：标准 **USB CDC ACM 虚拟串口**，而非 HDMI/DP 视频显示器。
+  - Windows：`COMx`（内置 `usbser.sys`）
+  - macOS：`/dev/cu.usbmodem*`（系统原生 `AppleUSBCDC` 免驱）
+  - Linux / 树莓派：`/dev/ttyACM*`（系统原生 `cdc_acm` 免驱）
+- **分辨率与色彩**：`480 × 320`（横屏）/ `320 × 480`（竖屏），16-bit `RGB565` 小端像素流。
+- **性能边界**：受限于串口协议与全帧 307,200 字节传输量，整帧刷新约需 `~2.0s`；但同页仅更新变动区域（脏矩形增量刷新）仅需 **`~100–320ms`（约 7–21 KB）**。因此适合作为**常驻状态看板、桌面时钟、家居环境牌与远程通知/抓拍插播终端**，不适合高帧率视频播放。
+
+### 1.2 为什么完全重写
+- **旧版程序**（`D:\35inchNEW\UsbMonitor.exe`）：仅支持 Windows 的 .NET WinForms 客户端，依赖早已停更的 `OpenHardwareMonitorLib.dll`，无跨平台与 HA 联动能力。
+- **官方近期开源仓库**（`xushouzun/TurzxOpenSource`）：同样仅面向 Windows/.NET（主力服务新款 WinUSB/Win207 屏），其 3.5 寸串口模块仅用于旧 `.data` 主题演示播放，不接实时传感器、不支持 macOS/Linux、无 MQTT/HA 或远程 API。
+- **本项目定位**：基于 Python 3 打造**跨平台轻量显示守护进程**，常驻运行在 **24/7 开机的 Mac mini** 上（也可零改动迁移至闲置树莓派或 Docker），既能显示本机系统状态，又能双向接入 **树莓派 4 Docker 上的 Home Assistant + MQTT Broker**，并对外提供远程推图/通知 HTTP API。
+
+---
+
+## 2. 当前开发进度（截至 2026-12-13）
+
+### 已完成（第 1 步 ~ 第 5 步全部核心模块已落地）
+- [x] **串口协议逆向与官方校对**：完整还原并核验 [protocol.md](protocol.md)，包含官方 `255` 冷启动探测与唤醒序列。
+- [x] **跨平台底层串口驱动**：自动串口发现（`VID=0x1A86`, `PID=0x5722` + `V2` 识别）、线程安全控制、16×16 网格脏矩形追踪、纯 Python 无 `numpy` 的 `RGB565 LE` 编码、以及 **>60% / >12 块脏矩形自动合并单帧全刷提速**。
+- [x] **真机硬件问题排查与修复**：已在 Windows `COM4` 实机上发现并彻底解决 **USB CDC 64 字节包边界 29 像素错位** 与 **桌面支架 180° 倒置（修正为 `reverse_landscape`）** 两个底层坑。
+- [x] **跨平台系统采集器**：基于 `psutil` 采集主机名、OS 平台、CPU/内存/磁盘、网络上下行速率与运行时长（兼容 macOS / Windows / Linux）。
+- [x] **YAML 声明式多页面渲染引擎**：
+  - `overview`（桌面双机主屏：大时钟/日期 + 天气 + 本机与 Windows PC1 双机状态 + 弱电箱/儿童房/洗衣机状态）
+  - `homelab`（设备与机房：树莓派 CPU/磁盘、R3D 路由温度、GCP 流量/配额、弱电箱温度/门前功率）
+  - `home_env`（家居环境：儿童房温湿度、干燥箱湿度、酒柜温度、博世洗衣机倒计时）
+  - `night_clock`（极简夜钟页：纯黑低眩光大号时间 + 夜间核心温湿度）
+  - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`
+- [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
+  - `collectors/ha_rest.py` 直接通过 HA `/api/states` 读取任意 `entity_id` / 嵌套属性（含 `sensor.pc1_status`、`sensor.raspinfo` 等），自动翻译中文天气；
+  - `integrations/mqtt_ha.py` 自动注册背光 `light`、切页 `select`、清除插播 `button`。
+- [x] **内嵌 Streamable HTTP `/mcp` 端点（对齐 Stream Deck 8.0 MCP 形态）**：
+  - `run_preview.py` 启动后在 `http://127.0.0.1:8765/mcp` 直接暴露 MCP（`mcp_config.json` 只需配置 `"url": "http://127.0.0.1:8765/mcp"`），同时保留 `scripts/run_mcp.py` `stdio` 代理模式。
+- [x] **自动重连与部署模板**：`app.py` 支持 USB 断线自动重连并恢复画面，提供 `deploy/com.turing.screen.plist.example` 与 `Dockerfile`。
+
+### 待完成（仅剩 Mac mini 上机收尾）
+- [ ] **Mac mini 迁移实测**：在 Mac mini 上安装依赖、跑通 `pytest` 与 `/dev/cu.usbmodem*` 实机测试、启用 `launchd` 开机自启，并将 Stream Deck 按键与 MCP 客户端挂载到小屏。
+
+---
+
+## 3. 系统架构与代码结构
+
+### 3.1 分层架构图
+
+```mermaid
+flowchart TD
+    subgraph Collectors["数据源、AI 与外部控制层"]
+        SYS["SystemCollector<br/>(psutil: CPU/内存/磁盘/网速)"]
+        HAREST["HaRestCollector<br/>(HA /api/states 实体直连轮询)"]
+        MQTT["HA & MQTT 接入<br/>(Discovery 实体 + 主题控制)"]
+        API["HTTP API (Stream Deck / 脚本)<br/>(/api/image, /api/notify, /api/card)"]
+        MCP["Streamable HTTP /mcp & stdio<br/>(10 个 screen_* 工具)"]
+    end
+
+    STATE["AppState (线程安全共享状态总线)<br/>system指标 / sensors键值表 / active_page / overlay / 亮度电源"]
+
+    subgraph Engine["渲染与预览层"]
+        CFG["YAML 配置 (default_pages.yaml / config.yaml)"]
+        REND["PageRenderer (Pillow 480x320)<br/>双机主屏 / 机房 / 家居 / 夜钟 / 动态卡片"]
+        WEB["FastAPI 服务 (preview.py)<br/>Web控制台 & /api/* & /mcp"]
+    end
+
+    subgraph Driver["硬件驱动层 (src/turing_screen)"]
+        DIFF["DirtyRectTracker<br/>(16x16 瓦片脏矩形合并)"]
+        PROTO["Protocol (6B/16B帧头 + RGB565 LE)"]
+        SER["TuringScreen (pyserial)<br/>255冷启动握手 + 分包发送"]
+    end
+
+    SYS --> STATE
+    HAREST --> STATE
+    MQTT <--> STATE
+    API --> STATE
+    MCP <--> STATE
+    CFG --> REND
+    STATE --> REND
+    REND --> WEB
+    REND --> DIFF
+    DIFF --> PROTO
+    PROTO --> SER
+```
+
+### 3.2 目录与模块说明
+
+| 路径 | 职责说明 |
+| :--- | :--- |
+| [pyproject.toml](../pyproject.toml) | 项目元数据与依赖声明（Python `>=3.10`，`pyserial`, `Pillow`, `PyYAML`, `psutil`, `fastapi`, `uvicorn`, `paho-mqtt`, `python-multipart`, `httpx`, `mcp`） |
+| [config/default_pages.yaml](../config/default_pages.yaml) | 默认显示参数（`reverse_landscape`、50% 亮度）、Stream Deck 风格暗色主题与 4 套内置页面 |
+| [config/config.example.yaml](../config/config.example.yaml) | 完整配置模板（复制为被 `.gitignore` 忽略的 `config.yaml` 填入 HA 令牌与 MQTT 凭据） |
+| [docs/protocol.md](protocol.md) | 逆向及官方核验后的完整串口协议手册 |
+| [docs/PROJECT_HANDOFF.md](PROJECT_HANDOFF.md) | 项目进度、系统架构、硬件坑汇总与 Mac mini 迁移开发指南 |
+| [src/turing_screen/protocol.py](../src/turing_screen/protocol.py) | `Command` / `Orientation` 枚举、6B/16B 帧编码、反相亮度换算、`RGB565 LE` 像素编码 |
+| [src/turing_screen/discovery.py](../src/turing_screen/discovery.py) | 跨平台串口扫描（优先匹配 `VID=0x1A86, PID=0x5722` 及 `USB35INCHIPSV2` 标记） |
+| [src/turing_screen/framebuffer.py](../src/turing_screen/framebuffer.py) | 16×16 瓦片 `DirtyRectTracker`，行列合并脏矩形 |
+| [src/turing_screen/driver.py](../src/turing_screen/driver.py) | 线程安全 `TuringScreen` 驱动，含 `255` 冷启动序列、CDC 分包与大面积合并全刷 |
+| [src/turing_screen/state.py](../src/turing_screen/state.py) | 线程安全 `AppState`（系统指标、历史趋势、传感器键值、页面与插播过期控制） |
+| [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS/Windows/Linux 自适应根磁盘路径与网络速率） |
+| [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states` 实体直连轮询器（支持属性提取、缩放、中文天气翻译） |
+| [src/turing_screen/integrations/mqtt_ha.py](../src/turing_screen/integrations/mqtt_ha.py) | HA MQTT Discovery 自动注册（`light`/`select`/`button`）与通知/卡片/图片主题订阅 |
+| [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（双机主屏/机房/家居/夜钟与动态卡片） |
+| [src/turing_screen/app.py](../src/turing_screen/app.py) | `DisplayRuntime` 主运行时（采集、HA/MQTT 联动、PNG 预览缓存与 USB 自动重连） |
+| [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/api/*` 推图控制接口及内嵌 `/mcp` 端点 |
+| [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 10 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
+| [scripts/selftest.py](../scripts/selftest.py) | 硬件自检脚本（彩条、边框、亮度、息屏、脏矩形基准测试） |
+| [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`） |
+| [scripts/run_mcp.py](../scripts/run_mcp.py) | 可选 `stdio` / `SSE` MCP 代理运行入口 |
+| [deploy/com.turing.screen.plist.example](../deploy/com.turing.screen.plist.example) | macOS `launchd` 开机后台自启配置模板 |
+| [Dockerfile](../Dockerfile) | 轻量 Python 3.12 容器构建模板（可选树莓派/Linux 部署） |
+| [tests/](../tests/) | 8 个测试模块：`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py` |
+
+---
+
+## 4. 核心技术方案与关键硬件经验
+
+### 4.1 已验证的关键硬件坑（切勿回退）
+
+1. **USB CDC 64 字节包边界限制（最关键）**
+   - **现象**：`blit_region()` 若将 6 字节 `DISPLAY_BITMAP (197)` 帧头与像素字节拼接后一次写入，画面整体会向一侧循环错位 29 像素，脏矩形局部刷新也会出现断块。
+   - **原因**：USB Full-Speed CDC Bulk 包固定为 64 字节，单片机读取第一个 USB 包前 6 字节指令后，会丢弃该包余下的 `64 - 6 = 58` 字节（恰好 29 个 RGB565 像素）。
+   - **规范**：无论是否 V2 设备，必须先单独写 6 字节帧头 → `sleep(0.01)` → 再写像素负载 → `sleep(0.01)`。已由 `tests/test_driver.py` 单元测试锁定回归。
+2. **`255` 冷启动握手序列**
+   - 开串口后按顺序执行：`sleep(100ms)` → 发 `255 (PROBE)` → `sleep(100ms)` → 唤醒(`110` raw=0 + `109`) → `sleep(100ms)` → 设镜像(`122`)与方向(`121`) → `sleep(350ms)` → 设目标亮度(`110`)，保证 Mac mini 冷启或 USB 热插拔稳定点亮。
+3. **亮度寄存器极性反转**
+   - 寄存器 `110` 中 `0` 最亮、`255` 最暗。驱动层已通过 `brightness_percent_to_raw(percent)` 对外统一抽象为 `0..100%`。
+4. **桌面支架默认方向**
+   - 对用户当前屏幕物理支架摆放而言，`Orientation.REVERSE_LANDSCAPE`（寄存器枚举 `3` / 载荷 `103`）才是正向横屏，`config/default_pages.yaml` 与 `selftest.py` 已默认采用该方向。
+5. **无 `numpy` 纯 Python `RGB565 LE` 编码**
+   - 兼容 Python 3.10–3.14 及 macOS Apple Silicon，避免二进制轮子与交叉编译问题；全帧编码在 50ms 内完成，局部脏矩形编码 <2ms。
+
+### 4.2 实测性能基准（Windows `COM4` `USB35INCHIPSV2`）
+- **整帧全刷（480×320）**：`307,206 bytes`，约 `2.0s`
+- **自检进度条局部更新**：平均 `6,969 bytes / 100.4 ms`（节省 `97.7%` 带宽）
+- **系统监控页每秒刷新**：`17,468 ~ 21,040 bytes / 292 ~ 329 ms`
+- **整页切换（30+ 脏矩形）**：约 `227 KB / ~1.5–2.1s`（第 4 步可增加优化：当脏矩形总面积 > 60% 或矩形数 > 12 时自动合并成单次全刷，减少多次 20ms 帧头间隔，切页可再提速约 30%）
+
+---
+
+## 5. 迁移到 Mac mini 继续开发指南
+
+### 5.1 代码迁移（建议在 Windows 先建 Git 仓库）
+在 Windows `l:\git\35inch` 目录建议先初始化 Git（`.gitignore` 已配好忽略 `.venv`、`__pycache__` 等）：
+```powershell
+git init
+git add .
+git commit -m "feat: step 1-2 cross-platform driver, 255 handshake, renderer & preview"
+```
+然后推送到 GitHub/Gitee，或直接打包（排除 `.venv`）复制到 Mac mini。
+
+### 5.2 Mac mini 环境准备与首次运行
+在 Mac mini 终端进入项目目录：
+
+```bash
+# 1. 创建虚拟环境并安装依赖（macOS 自带系统字体 PingFang.ttc，自动适配中文）
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+# 2. 运行单元测试（无需插屏幕）
+pytest -v
+
+# 3. 插上 3.5 寸小屏，查看识别到的串口设备（通常为 /dev/cu.usbmodem...）
+ls /dev/cu.usbmodem*
+
+# 4. 运行硬件自检（验证 macOS 下点亮、RGB 色彩、亮度与脏矩形刷新）
+python scripts/selftest.py
+
+# 5. 运行多页面看板 + 浏览器预览（加 --host 0.0.0.0 可在局域网其他电脑/手机访问 Mac mini 的 8765 端口）
+python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
+```
+
+> 若暂未插屏幕，执行 `python scripts/run_preview.py --no-hardware --host 0.0.0.0` 即可纯虚拟预览调试画面。
+
+---
+
+## 6. 后续开发规划（第 3 ~ 5 步设计蓝图）
+
+### 6.1 画面信息与显示策略共识
+结合硬件“**同页局部更新极快（~0.2s）、整页全刷较慢（~1.5–2s）**”的特性，推荐产品体验策略：
+1. **主屏常驻（少做高频自动翻页）**：设计一页「**桌面综合主屏**」，将 **大号时钟/日期 + 天气 + 2~4 个核心 HA 指标 + 精简 Mac mini 状态条** 融合在同一屏内，日常稳稳停在主屏。
+2. **场景触发切页**：例如白天工作用「综合主屏」或「主机监控页」，夜间 23:00 后由 HA 自动化切到低亮度暗色「极简夜钟页」，人走自动息屏、人来自动亮屏。
+3. **事件优先插播**：遇到按门铃（摄像头抓拍图）、洗衣机完成、门窗告警或外部脚本发便签，立即抢占全屏展示 10~30 秒后自动恢复原页。
+
+### 6.2 Stream Deck 互补方案与 MCP Server 接口蓝图
+
+#### A. Stream Deck + 3.5 寸小屏的互补定位
+在 Mac mini 桌面上，**Stream Deck（带 MCP Server）**与 **3.5 寸小屏**天然构成 **「物理输入触发器」+「大画幅视觉 HUD」** 的闭环：
+
+| 维度 | Stream Deck（已有 + MCP） | 3.5 寸小屏（480×320 + MCP） |
+| :--- | :--- | :--- |
+| **优势** | 实体按键触觉反馈、瞬时触发宏/脚本/HA 动作 | 完整彩色画布，可显示多行中文、趋势图、封面、抓拍图 |
+| **短板** | 单键仅 72×72 px，不适合读长文本与图表 | 无实体按键与触摸，不适合直接交互 |
+| **分工** | **左手遥控器 / 触发器** | **右手信息 HUD / 状态反馈屏** |
+
+#### B. 四大核心互补玩法
+1. **Stream Deck 遥控翻页 & 操作回执 HUD**：
+   - 在 Stream Deck 上设 2~3 个按键调用小屏 `/api/control`（手动切到「综合主屏 / 主机监控 / 全屋环境 / 息屏」），避开高频自动翻页引起的 2s 全刷闪烁；
+   - Stream Deck 按下复杂场景或宏后，顺便调用 `/api/notify` 在小屏弹出 5 秒回执卡片（如「已切至影音模式 · 客厅灯已关」）。
+2. **AI Agent 的桌面实体状态牌（MCP 杀手级用法）**：
+   - AI 执行长耗时构建、定时巡检或等待人工确认时，通过 MCP 工具直接把任务进度、关键指标或醒目提示刷上小屏；
+   - 用户口头让 AI“查一下天气/汇率/服务状态并画到小屏”，AI 可直接调用通用动态卡片工具 `screen_render_card` 即兴排版上屏，无需提前写死插件代码。
+3. **HA 桌面「看 + 控」中控**：
+   - 小屏常驻看全屋温湿度/功率/时钟，Stream Deck 按键控灯/空调/窗帘；门铃触发时，HA 推门铃摄像头抓拍图上小屏，Stream Deck 同步切出开门/忽略键。
+4. **媒体与专注联动**：
+   - Stream Deck 控制切歌/音量/番茄钟开关，小屏自动切为大尺寸专辑封面或专注倒计时 / `ON AIR` 状态牌。
+
+#### C. MCP Server 接口蓝图（`src/turing_screen/mcp_server.py`）
+基于官方 Python `mcp` SDK（支持 `stdio` 本地接入与 `Streamable HTTP` 跨机接入），与 `DisplayRuntime` 共享同一个状态与渲染实例：
+
+| MCP Tool 名称 | 参数 | 作用 |
+| :--- | :--- | :--- |
+| `screen_show_notice` | `title, body, level="info", duration_sec=10` | 弹出临时通知卡片（`info`/`warn`/`alert`） |
+| `screen_render_card` | `title, items, chart_values=[], footer="", duration_sec=0` | **AI 动态卡片工具**：传入键值对列表 `[{label, value, unit, color}]` 与可选折线数组，即时生成 480×320 看板 |
+| `screen_show_image` | `image_path_or_base64, caption="", duration_sec=15` | 缩放并展示任意 PNG/JPG 图片、截图或专辑封面 |
+| `screen_clear_overlay` | *(无)* | 立即关闭插播层，恢复常驻页面 |
+| `screen_set_sensor` | `key, value, unit="", label=""` | 写入共享传感器键值总线，动态更新已绑定的页面卡片 |
+| `screen_switch_page` | `page_id` | 切换到指定页面 |
+| `screen_set_brightness` | `percent` (`0..100`) | 调节背光亮度 |
+| `screen_set_power` | `on` (`true`/`false`) | 开启或关闭屏幕背光 |
+| `screen_get_status` | *(无)* | 读取当前页面、亮度、开关、硬件串口状态及本机/传感器快照 |
+| `screen_get_preview` | *(无)* | 返回当前画面 Base64 PNG（让 AI 多模态模型“看见”小屏实际显示效果） |
+
+---
+
+### 6.3 第 3 步：Home Assistant + MQTT 双向接入
+- **新增依赖**：`paho-mqtt>=2.0`
+- **建议新增模块**：`src/turing_screen/integrations/mqtt_ha.py`
+- **YAML 配置扩展（`mqtt:` 段）**：
+  ```yaml
+  mqtt:
+    enabled: true
+    host: "192.168.x.x"   # 树莓派 4 MQTT Broker IP
+    port: 1883
+    username: ""
+    password: ""
+    topic_prefix: "turing_screen/mac_mini"
+    discovery_prefix: "homeassistant"
+    subscriptions:
+      living_temp:
+        topic: "ha/living_room/temperature"
+      living_hum:
+        topic: "ha/living_room/humidity"
+      home_power:
+        topic: "ha/energy/total_power"
+        json_path: "power"   # 可选：支持从 JSON payload 提取字段
+  ```
+- **HA MQTT Discovery 自动注册实体**：
+  - `light` 实体（`turing_screen_backlight`）：控制小屏开关（`SCREEN_ON`/`SCREEN_OFF`）与亮度（`0..255` ↔ `0..100%`），支持亮度/开关状态回传与 LWT 离线状态。
+  - `select` 实体（`turing_screen_page`）：在 HA 里下拉切换当前显示页面，并支持通过自动化按时段切页。
+  - 通知/图片主题：`{prefix}/notify`（JSON `{"title","body","level","duration"}`）、`{prefix}/image`（原始 JPEG/PNG 二进制或 Base64/URL 拉取），收到即触发插播层；同时将 `state.ha_connected = True`（页面角标从 `DEMO` 变为 `HA`）。
+
+### 6.4 第 4 步：远程小显示器 HTTP API、动态卡片与刷新优化
+- **动态卡片渲染（`CardOverlay` / `render_card`）**：在 `state.py` 与 `renderer/engine.py` 中新增结构化动态卡片模型，同时服务 HTTP `/api/card` 与 MCP `screen_render_card`。
+- **扩展 `preview.py`（统一服务端口）**：
+  - `POST /api/notify`：推送文本通知卡片（带 `title`, `body`, `level`, `duration_sec`）。
+  - `POST /api/card`：推送结构化指标列表 + 可选折线图卡片（供外部脚本、Stream Deck 与快捷指令直接画板）。
+  - `POST /api/image`：支持 `multipart/form-data` 上传图片或传入图片字节直接缩放上屏。
+  - `POST /api/sensor`：外部脚本可直接更新 `AppState.sensors` 键值。
+  - `POST /api/control`：统一控制切页、亮度、开关屏与清除插播（供 Stream Deck 按键直接调用）。
+- **页面与刷屏提速**：
+  - 新增「桌面综合主屏」模板（大号时间/日期 + 天气 + 2~4 个 HA 槽位 + 底部精简主机 CPU/内存/网速条）与暗色低亮「极简夜钟页」。
+  - 在 `TuringScreen.present()` 中增加合并阈值：当脏矩形数量 > 12 或覆盖面积 > 60% 时，直接合并为单个整帧矩形发送，消除多矩形 `20ms` 累加停顿，提速切页。
+
+### 6.5 第 5 步：Mac mini 常驻运行与容错
+- **USB 热插拔自动重连**：在 `DisplayRuntime._run_loop` 中检测 `hardware_connected == False` 时，按退避间隔（例如每 5 秒）自动尝试 `connect_hardware()` 并执行 `255` 冷启动恢复画面。
+- **macOS `launchd` 开机后台自启**：创建 `deploy/com.turing.screen.plist.example`（放入 `~/Library/LaunchAgents/`，使用 `RunAtLoad` + `KeepAlive`，日志输出至 `~/Library/Logs/turing-screen.log`）。
+- **可选 `Dockerfile`**：便于未来随时迁回树莓派，直接 `--device /dev/ttyACM0` 运行。
+
+### 6.6 当前 Windows 阶段 vs Mac mini 阶段开发分工
+
+在屏幕还未插到 Mac mini 之前，**Windows 上凭借 `COM4` 真机和局域网连通性可以完成约 95% 的全部开发与真机实测**：
+
+| 阶段 | 可完成工作 | 验证方式 |
+| :--- | :--- | :--- |
+| **现在（Windows + `COM4`）** | 1. **综合主屏 & 极简夜钟页**模板与全刷合并提速（>60% 合并单帧）<br>2. **动态卡片 `CardOverlay` + 完整 HTTP API**（`/api/card`, `/api/image`, `/api/notify`, `/api/control`, `/api/sensor`）<br>3. **MCP Server**（`screen_*` 10 个 Tool，当前环境已预装 `mcp` SDK，可在 Windows 真机直接被 AI 客户端挂载实测！）<br>4. **HA + MQTT Discovery 双向接入**（Windows 在同一局域网下可直接连树莓派 4 的 MQTT Broker 进行端到端真机联调）<br>5. **USB 热插拔断线自动重连**（拔插 `COM4` 即可实测恢复） | `pytest` + `COM4` 真机实测 + 局域网联调树莓派 4 MQTT |
+| **后续（迁移到 Mac mini）** | 1. 跑一遍 `pytest` 和 `selftest.py` 确认 `/dev/cu.usbmodem*` 与 Apple Silicon 字体<br>2. 启用 macOS `launchd` 开机后台常驻（含 MCP HTTP 服务）<br>3. 把 Stream Deck 按键绑定到本机 `http://127.0.0.1:8765/api/*` 并注册小屏 MCP Server | Mac mini 真机常驻 + Stream Deck 实操联动 |
+
+---
+
+## 7. 给下一位助手（在 Windows 续做或迁移 Mac mini 时）的快速提示
+
+- 如果在 **Windows** 继续开发：直接阅读本文档第 6 节，优先推进「动态卡片 + HTTP API + MCP Server + 综合主屏」或「树莓派 4 HA MQTT 接入」，并在 `COM4` 上真机验证。
+- 如果在 **Mac mini** 接手：先阅读 `docs/PROJECT_HANDOFF.md` 和 `docs/protocol.md`，验证 `pytest` 和 `scripts/selftest.py`，再配置 `launchd` 与 Stream Deck / MCP 联动。
