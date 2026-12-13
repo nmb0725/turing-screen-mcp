@@ -17,6 +17,7 @@ LOCAL_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config.yaml"
 @dataclass(slots=True)
 class DisplayConfig:
     port: str = "auto"
+    transport: str = "auto"
     orientation: Orientation = Orientation.LANDSCAPE
     brightness: int = 50
     mirror: bool = False
@@ -120,6 +121,13 @@ class AppConfig:
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
 
 
+def _parse_transport(raw: Any) -> str:
+    mode = str(raw or "auto").strip().lower()
+    if mode not in ("auto", "usb", "serial"):
+        raise ValueError(f"Unsupported transport mode: {raw!r}")
+    return mode
+
+
 def _parse_orientation(raw: Any) -> Orientation:
     if isinstance(raw, Orientation):
         return raw
@@ -154,6 +162,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
     disp_raw = raw_data.get("display", {}) or {}
     display = DisplayConfig(
         port=str(disp_raw.get("port", "auto")),
+        transport=_parse_transport(disp_raw.get("transport", "auto")),
         orientation=_parse_orientation(disp_raw.get("orientation", "landscape")),
         brightness=max(0, min(100, int(disp_raw.get("brightness", 50)))),
         mirror=bool(disp_raw.get("mirror", False)),

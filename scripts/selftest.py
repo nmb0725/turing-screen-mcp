@@ -110,28 +110,68 @@ def main() -> int:
         default="reverse_landscape",
         help="Target display orientation (default: reverse_landscape)",
     )
+    parser.add_argument(
+        "--brightness",
+        type=int,
+        default=80,
+        help="Target display brightness 0..100 (default: 80)",
+    )
+    parser.add_argument(
+        "--no-sweep",
+        action="store_true",
+        help="Skip brightness sweep and screen_off/on flicker test",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Override serial write chunk size in bytes (default: 512 on macOS, 65536 elsewhere)",
+    )
+    parser.add_argument(
+        "--chunk-delay-ms",
+        type=float,
+        default=0.0,
+        help="Optional delay in ms after each flushed chunk (default: 0)",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["auto", "usb", "serial"],
+        default="auto",
+        help="Transport backend: auto (USB bulk on macOS, serial elsewhere), usb, or serial",
+    )
     args = parser.parse_args()
     target_orientation = _ORIENTATION_MAP[args.orientation]
+    target_brightness = max(0, min(100, args.brightness))
 
     devices = discover_devices()
-    if not devices:
+    if not devices and args.transport == "serial":
         print("ERROR: No Turing 3.5-inch screen detected!", file=sys.stderr)
         return 1
 
-    print("Discovered candidate device(s):")
-    for d in devices:
-        vid_s = f"0x{d.vid:04X}" if d.vid is not None else "N/A"
-        pid_s = f"0x{d.pid:04X}" if d.pid is not None else "N/A"
-        print(f"  - {d.port}: VID={vid_s} PID={pid_s} Serial={d.serial_number!r} V2={d.is_v2} ({d.description})")
+    if devices:
+        print("Discovered candidate device(s):")
+        for d in devices:
+            vid_s = f"0x{d.vid:04X}" if d.vid is not None else "N/A"
+            pid_s = f"0x{d.pid:04X}" if d.pid is not None else "N/A"
+            print(f"  - {d.port}: VID={vid_s} PID={pid_s} Serial={d.serial_number!r} V2={d.is_v2} ({d.description})")
 
-    with TuringScreen(port="auto", orientation=target_orientation) as screen:
+    with TuringScreen(
+        port="auto",
+        orientation=target_orientation,
+        write_chunk_size=args.chunk_size,
+        chunk_delay=max(0.0, args.chunk_delay_ms) / 1000.0,
+        transport=args.transport,
+    ) as screen:
         dev = screen.initialize(
             orientation=target_orientation,
-            brightness=80,
+            brightness=target_brightness,
             mirror=False,
             invert=False,
         )
-        print(f"\nConnected & initialized {dev.port} (is_v2={dev.is_v2}, orientation={target_orientation.name}).")
+        print(
+            f"\nConnected & initialized {dev.port} "
+            f"(is_v2={dev.is_v2}, orientation={target_orientation.name}, brightness={target_brightness}%)."
+        )
 
         # 1. Full frame render
         card = _render_base_card(
@@ -151,14 +191,15 @@ def main() -> int:
         time.sleep(0.8)
 
         # 2. Brightness sweep & screen off/on check
-        print("Running brightness sweep (100% -> 25% -> 80%) and screen_off/on...")
-        for level in (100, 25, 80):
-            screen.set_brightness(level)
-            time.sleep(0.45)
-        screen.screen_off()
-        time.sleep(0.8)
-        screen.screen_on()
-        screen.set_brightness(80)
+        if not args.no_sweep:
+            print("Running brightness sweep (100% -> 25% -> target) and screen_off/on...")
+            for level in (100, 25, target_brightness):
+                screen.set_brightness(level)
+                time.sleep(0.45)
+            screen.screen_off()
+            time.sleep(0.8)
+            screen.screen_on()
+            screen.set_brightness(target_brightness)
 
         # 3. Dirty-rect animation benchmark (12 updates)
         dirty_stats = []
@@ -195,8 +236,8 @@ def main() -> int:
             progress=1.0,
             frame_idx=12,
             footer=(
-                f"OK! Full: {full_stats.bytes_sent//1024}KB/{full_stats.elapsed_ms:.0f}ms | "
-                f"Dirty avg: {avg_bytes/1024:.1f}KB/{avg_ms:.1f}ms (-{saving_pct:.0f}%)"
+                f"OK! Bri:{target_brightness}% | Full:{full_stats.bytes_sent//1024}KB/{full_stats.elapsed_ms:.0f}ms | "
+                f"Dirty:{avg_bytes/1024:.1f}KB/{avg_ms:.1f}ms (-{saving_pct:.0f}%)"
             ),
         )
         screen.present(summary)

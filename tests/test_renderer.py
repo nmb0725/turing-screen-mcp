@@ -41,6 +41,8 @@ def test_load_default_config():
     cfg = load_config(DEFAULT_CONFIG_PATH)
     assert [p.id for p in cfg.pages] == ["overview", "homelab", "home_env", "night_clock"]
     assert cfg.demo_sensors["rack_temp"] == "20.3"
+    assert cfg.display.port == "auto"
+    assert cfg.display.transport == "auto"
     assert cfg.display.brightness == 50
     assert cfg.display.orientation.dimensions == (480, 320)
 
