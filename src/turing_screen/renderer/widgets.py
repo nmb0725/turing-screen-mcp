@@ -140,35 +140,8 @@ def resolve_chart_series_color(
     idx: int = 0,
     series_count: int = 2,
 ) -> tuple[int, int, int]:
-    """Adapt series color to the active chart palette so both dark and inverted light themes stay vivid."""
-    rgb = parse_color(color_str)
-    if palette.name == "phosphor":
-        if series_count == 2 and idx == 1 and rgb == (56, 189, 248):
-            return (74, 222, 128)  # #4ADE80 oscilloscope phosphor green
-        if rgb == (52, 211, 153):
-            return (74, 222, 128)
-        return rgb
-
-    if palette.name == "inverted":
-        light_map = {
-            (251, 191, 36): (217, 119, 6),
-            (252, 211, 77): (217, 119, 6),
-            (56, 189, 248): (2, 132, 199),
-            (0, 212, 255): (2, 132, 199),
-            (52, 211, 153): (5, 150, 105),
-            (74, 222, 128): (5, 150, 105),
-            (248, 113, 113): (220, 38, 38),
-            (167, 139, 250): (124, 58, 237),
-            (192, 132, 252): (124, 58, 237),
-        }
-        if rgb in light_map:
-            return light_map[rgb]
-        lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-        if lum > 155.0:
-            return (int(rgb[0] * 0.68), int(rgb[1] * 0.68), int(rgb[2] * 0.68))
-        return rgb
-
-    return boost_chart_color(color_str)
+    """Return the exact RGB tuple for a series color without forced palette remapping."""
+    return parse_color(color_str)
 
 
 def text_size(draw: ImageDraw.ImageDraw, text: str, font: FontType) -> tuple[int, int]:

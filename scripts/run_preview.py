@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 import time
 
@@ -82,6 +83,20 @@ def _run_smoke_test(runtime: DisplayRuntime) -> int:
         runtime.disconnect_hardware()
 
 
+def _configure_logging(verbose: bool) -> None:
+    """Suppress routine HTTP polling/access INFO spam unless --verbose is passed."""
+    target_level = logging.INFO if verbose else logging.WARNING
+    for logger_name in (
+        "httpx",
+        "httpcore",
+        "mcp",
+        "mcp.server",
+        "uvicorn.access",
+        "uvicorn.error",
+    ):
+        logging.getLogger(logger_name).setLevel(target_level)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Turing 3.5\" multi-page display, HTTP API & MQTT daemon")
     parser.add_argument("--config", default=None, help="Path to YAML config (defaults to config.yaml if present)")
@@ -97,7 +112,10 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Web/API bind host (default: 127.0.0.1)")
     parser.add_argument("--web-port", type=int, default=8765, help="Web/API port (default: 8765)")
     parser.add_argument("--smoke-test", action="store_true", help="Test MQTT + cycle pages/card on hardware and exit")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose HTTP access and third-party INFO logs")
     args = parser.parse_args()
+
+    _configure_logging(args.verbose)
 
     cfg = load_config(args.config, prefer_local=True)
     runtime = DisplayRuntime(
@@ -113,7 +131,13 @@ def main() -> int:
 
     app = create_app(runtime, manage_lifecycle=True)
     print(f"Starting Turing 3.5\" daemon & preview at http://{args.host}:{args.web_port}")
-    uvicorn.run(app, host=args.host, port=args.web_port, log_level="info")
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.web_port,
+        log_level="info" if args.verbose else "warning",
+        access_log=args.verbose,
+    )
     return 0
 
 

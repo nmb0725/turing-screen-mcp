@@ -1299,7 +1299,7 @@ class PageRenderer:
                 parse_color(theme.text_muted),
             )
 
-        # Bottom smart bar: large alert pills + temp-only backfill when active; 4-col drybox & wine zones when idle
+        # Bottom smart bar: large alert pills + temp-only backfill when active; 4-col drybox hum + wine temp-only when idle
         alerts = self._collect_active_alerts(state)
         bar_accent = parse_color(alerts[0][2]) if alerts else parse_color(theme.accent)
         draw_card(draw, (10, 224, width - 10, height - 8), theme, accent_color=bar_accent)
@@ -1357,11 +1357,14 @@ class PageRenderer:
                         theme,
                     )
         else:
+            wt = state.get_sensor_str("wine_top_temp", "--")
+            wm = state.get_sensor_str("wine_mid_temp", "--")
+            wb = state.get_sensor_str("wine_bot_temp", "--")
             zones = [
                 (state.get_sensor_label("drybox_hum", "干燥箱"), dry_txt, None),
-                (state.get_sensor_label("wine_top_temp", "酒柜上"), state.get_sensor_str("wine_top_temp", "--"), state.get_sensor_str("wine_top_hum", "--")),
-                (state.get_sensor_label("wine_mid_temp", "酒柜中"), state.get_sensor_str("wine_mid_temp", "--"), state.get_sensor_str("wine_mid_hum", "--")),
-                (state.get_sensor_label("wine_bot_temp", "酒柜底"), state.get_sensor_str("wine_bot_temp", "--"), state.get_sensor_str("wine_bot_hum", "--")),
+                (state.get_sensor_label("wine_top_temp", "酒柜上"), f"{wt}°" if wt != "--" else "--", None),
+                (state.get_sensor_label("wine_mid_temp", "酒柜中"), f"{wm}°" if wm != "--" else "--", None),
+                (state.get_sensor_label("wine_bot_temp", "酒柜底"), f"{wb}°" if wb != "--" else "--", None),
             ]
             self._draw_env_zone_columns(draw, zones, 18, width - 14, theme)
 

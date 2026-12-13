@@ -32,6 +32,16 @@ python scripts/selftest.py --brightness 20
 python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 ```
 
+### macOS Manual App Launcher (`/Applications/Turing Screen.app`)
+
+To launch the daemon manually from **Applications / Launchpad / Spotlight** instead of running a terminal command or `launchd` auto-start:
+
+```bash
+bash scripts/install_macos_app.sh
+```
+
+This builds a native menu-bar app at `/Applications/Turing Screen.app` (`LSUIElement`, single-instance guard, opens preview/logs, one-click log clear, start/stop/restart) and writes logs to `~/Library/Logs/turing-screen.log` with automatic truncation capping the file at **500 KB** (routine HTTP polling/access logs are suppressed unless `--verbose` is passed).
+
 ### Windows
 
 ```powershell
@@ -88,3 +98,4 @@ Copy [config/config.example.yaml](config/config.example.yaml) to `config.yaml` (
 - [docs/protocol.md](docs/protocol.md) — Reverse-engineered & cross-verified Turing 3.5" serial protocol
 - [config/default_pages.yaml](config/default_pages.yaml) — Default dashboard pages, theme colors, and orientation config
 - [deploy/com.turing.screen.plist.example](deploy/com.turing.screen.plist.example) — macOS `launchd` auto-start template
+- [deploy/macos/TuringScreenApp.swift](deploy/macos/TuringScreenApp.swift) & [scripts/install_macos_app.sh](scripts/install_macos_app.sh) — macOS manual-launch menu bar app (`/Applications/Turing Screen.app`, 500 KB capped log)

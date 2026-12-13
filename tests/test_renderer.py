@@ -684,7 +684,7 @@ def test_clear_sensor_labels_units_and_truncation_backfill():
     assert clipped.endswith("…")
     assert probe_draw.textlength(clipped, font=f13) <= 80.0
 
-    # 4. desk_home alert mode backfills drybox + wine temp-only columns (no wine humidity), while idle shows temp+hum
+    # 4. desk_home alert backfill and idle both show drybox + wine temp-only columns (no wine humidity)
     _, s_a = _make_state()
     s_a.set_sensor("washer_left", "50")
     s_a.set_sensor("wine_top_temp", "10.6")
@@ -705,9 +705,15 @@ def test_clear_sensor_labels_units_and_truncation_backfill():
 
     _, s_idle_1 = _make_state()
     s_idle_1.set_sensor("wine_top_temp", "10.6")
+    s_idle_1.set_sensor("wine_top_hum", "59")
     _, s_idle_2 = _make_state()
     s_idle_2.set_sensor("wine_top_temp", "18.8")
+    s_idle_2.set_sensor("wine_top_hum", "59")
+    _, s_idle_3 = _make_state()
+    s_idle_3.set_sensor("wine_top_temp", "18.8")
+    s_idle_3.set_sensor("wine_top_hum", "88")
     assert renderer.render(s_idle_1, now=now).crop((10, 224, 470, 312)).tobytes() != renderer.render(s_idle_2, now=now).crop((10, 224, 470, 312)).tobytes()
+    assert renderer.render(s_idle_2, now=now).crop((10, 224, 470, 312)).tobytes() == renderer.render(s_idle_3, now=now).crop((10, 224, 470, 312)).tobytes()
 
     # 5. Two alerts with long HA names both appear as pills (not prematurely dropped)
     _, s_two = _make_state()
@@ -760,3 +766,14 @@ def test_night_clock_option1_minimal_outdoor_weather():
     img_b = renderer.render(state_b, now=now)
     assert img_b.size == (480, 320)
     assert img_a.crop((14, 225, 466, 280)).tobytes() != img_b.crop((14, 225, 466, 280)).tobytes()
+
+
+def test_chart_series_color_preserves_caller_color():
+    from turing_screen.renderer.widgets import get_chart_palette, parse_color, resolve_chart_series_color
+
+    colors = ("#38BDF8", "#FBBF24", "#F87171", "#34D399", "#A78BFA")
+    for theme_name in ("phosphor", "inverted", "dark"):
+        pal = get_chart_palette(theme_name)
+        for idx, c in enumerate(colors):
+            for count in (1, 2, 3):
+                assert resolve_chart_series_color(c, pal, idx, count) == parse_color(c)
