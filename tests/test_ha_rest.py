@@ -40,7 +40,7 @@ def test_extract_ha_value_variants():
 def test_ha_rest_collector_fetch_all():
     cfg = HaApiConfig(
         enabled=True,
-        url="http://192.168.31.5:8123",
+        url="http://192.168.1.10:8123",
         token="dummy-token",
         entities=[
             HaEntityBinding(key="weather_desc", entity_id="weather.home", translate_weather=True),
@@ -63,7 +63,7 @@ def test_ha_rest_collector_fetch_all():
 
 
 def test_ha_rest_collector_fetch_history_and_state():
-    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    cfg = HaApiConfig(enabled=True, url="http://192.168.1.10:8123", token="dummy-token")
     hist_resp = MagicMock()
     hist_resp.json.return_value = [
         [
@@ -95,7 +95,7 @@ def test_ha_rest_collector_fetch_history_and_state():
 
 
 def test_ha_rest_collector_fetch_camera_snapshot():
-    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    cfg = HaApiConfig(enabled=True, url="http://192.168.1.10:8123", token="dummy-token")
     ok_resp = MagicMock()
     ok_resp.content = b"\xff\xd8\xff\xe0dummyjpeg\xff\xd9"
     ok_resp.headers = {"content-type": "image/jpeg"}
@@ -119,12 +119,12 @@ def test_ha_rest_collector_fetch_camera_snapshot():
 def test_ha_rest_collector_forecast_and_events():
     from datetime import datetime, timezone
 
-    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    cfg = HaApiConfig(enabled=True, url="http://192.168.1.10:8123", token="dummy-token")
     today_iso = datetime.now(timezone.utc).replace(hour=4, minute=0, second=0, microsecond=0).isoformat()
     forecast_resp = MagicMock()
     forecast_resp.json.return_value = {
         "service_response": {
-            "weather.forecast_wo_de_jia": {
+            "weather.forecast_home": {
                 "forecast": [
                     {
                         "datetime": today_iso,
@@ -184,7 +184,7 @@ def test_ha_rest_collector_forecast_and_events():
 
     with patch("turing_screen.collectors.ha_rest.httpx.Client", return_value=mock_client):
         collector = HaRestCollector(cfg)
-        days = collector.fetch_weather_forecast("weather.forecast_wo_de_jia", days=3)
+        days = collector.fetch_weather_forecast("weather.forecast_home", days=3)
         events = collector.fetch_recent_events(
             {
                 "event.door_motion": "门前摄像头",
@@ -267,7 +267,7 @@ def test_load_config_event_entities_null_and_list(tmp_path):
 def test_recent_events_dedupes_repeated_washer_and_entity_titles():
     from turing_screen.state import AppState, HomeEvent
 
-    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    cfg = HaApiConfig(enabled=True, url="http://192.168.1.10:8123", token="dummy-token")
     hist_resp = MagicMock()
     hist_resp.json.return_value = [
         [

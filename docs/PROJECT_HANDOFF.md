@@ -17,7 +17,7 @@
 - **性能边界**：受限于串口协议与全帧 307,200 字节传输量，整帧刷新约需 `~2.0s`；但同页仅更新变动区域（脏矩形增量刷新）仅需 **`~100–320ms`（约 7–21 KB）**。因此适合作为**常驻状态看板、桌面时钟、家居环境牌与远程通知/抓拍插播终端**，不适合高帧率视频播放。
 
 ### 1.2 为什么完全重写
-- **旧版程序**（`D:\35inchNEW\UsbMonitor.exe`）：仅支持 Windows 的 .NET WinForms 客户端，依赖早已停更的 `OpenHardwareMonitorLib.dll`，无跨平台与 HA 联动能力。
+- **旧版程序**（厂商旧版 Windows `UsbMonitor.exe`）：仅支持 Windows 的 .NET WinForms 客户端，依赖早已停更的 `OpenHardwareMonitorLib.dll`，无跨平台与 HA 联动能力。
 - **官方近期开源仓库**（`xushouzun/TurzxOpenSource`）：同样仅面向 Windows/.NET（主力服务新款 WinUSB/Win207 屏），其 3.5 寸串口模块仅用于旧 `.data` 主题演示播放，不接实时传感器、不支持 macOS/Linux、无 MQTT/HA 或远程 API。
 - **本项目定位**：基于 Python 3 打造**跨平台轻量显示守护进程**，常驻运行在 **24/7 开机的 Mac mini** 上（也可零改动迁移至闲置树莓派或 Docker），既能显示本机系统状态，又能双向接入 **树莓派 4 Docker 上的 Home Assistant + MQTT Broker**，并对外提供远程推图/通知 HTTP API。
 
@@ -31,14 +31,14 @@
 - [x] **真机硬件问题排查与修复**：已在 Windows `COM4` 实机上发现并彻底解决 **USB CDC 64 字节包边界 29 像素错位** 与 **桌面支架 180° 倒置（修正为 `reverse_landscape`）** 两个底层坑。
 - [x] **跨平台系统采集器**：基于 `psutil` 采集主机名、OS 平台、CPU（全平台统一 `cpu_percent`）、**平台自适应内存**（`sample_platform_memory()`：macOS 读 `vm_stat` 对齐活动监视器 `App + Wired + Compressed`，Windows 对齐任务管理器 `psutil`，Linux/树莓派按 `MemAvailable` 排除可回收缓存）、磁盘、网络上下行速率与运行时长。
 - [x] **YAML 声明式多页面渲染引擎（定位为 Stream Deck 扩展屏）**：
-  - `desk_home`（**方案 C · 默认主页**）：去顶栏释放顶部空间（仅 HA 断连时浮出黄色 `OFFLINE` 角标），大号 `100pt` `HH:MM` 无秒时钟 + `20pt` 日期星期 + `38pt` 当前温度与 `16pt` 粗体 `weather.forecast_wo_de_jia` 3 日预报 + 大字智能底栏（常态 4 格与活跃提醒右侧补位统一显示 **干燥箱湿度 + 酒柜中层温度 `wine_mid_temp`（与干燥箱同主色 `theme.accent`）+ 本机 CPU + 本机内存**；有活跃电器或超阈值告警时左侧显示 `16pt` 高亮大字提醒 pill；支持自动同步 HA `friendly_name` 与 `label:` 手动覆盖）；
+  - `desk_home`（**方案 C · 默认主页**）：去顶栏释放顶部空间（仅 HA 断连时浮出黄色 `OFFLINE` 角标），大号 `100pt` `HH:MM` 无秒时钟 + `20pt` 日期星期 + `38pt` 当前温度与 `16pt` 粗体 HA 天气实体的 3 日预报 + 大字智能底栏（常态 4 格与活跃提醒右侧补位统一显示 **干燥箱湿度 + 酒柜中层温度 `wine_mid_temp`（与干燥箱同主色 `theme.accent`）+ 本机 CPU + 本机内存**；有活跃电器或超阈值告警时左侧显示 `16pt` 高亮大字提醒 pill；支持自动同步 HA `friendly_name` 与 `label:` 手动覆盖）；
   - `event_feed`（**方案 4 · 近期动态**）：去顶栏，左上 `54pt` 时钟与室外天气 + 右上最新 1 条焦点大卡（`19–21pt` 粗体 + 详情）+ 下方 3 条 `18–19pt` 大字历史时间线（已按 `(entity_id, title)` 跨分钟去重，如运行中的洗衣机仅保留最新剩余时间那一条）；
   - `now_playing`（**方案 1 · 网易云正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；通过常驻 Apple 签名 `/usr/bin/swift` 读取 `MediaRemote` 实时播放状态与只读 `sqlite_storage.sqlite3` 专辑封面；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页；`/api/sd/page/toggle` 支持在音乐自动覆盖主页时在 `now_playing` ↔ `event_feed` ↔ `desk_home` 间智能轮切）；
   - `night_clock`（极简夜钟页 **方案 1**：纯黑低眩光 `124pt` 极简超大号冷灰蓝时钟 + 日期星期 + 底部无框单行室外天气/温度/湿度），同时向后兼容 `overview` / `homelab` / `home_env` 页面类型；
   - **30s 静默事件唤醒机制**：默认轮询调整为 `30s`（天气预报 30 分钟），无像素变化跳过 USB 发送，Stream Deck 按键/MQTT 插播与插播到期倒计时精准唤醒，延迟零妥协；
   - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏）、`ChartOverlay`（双/三曲线 HA 历史时序插播，严格按调用方传入的 `color` 参数原样绘制曲线不做强行转色，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带双开关状态如 `USB:开 | 插座:关`，以及智能最小 Y 轴跨度 `min_span` 与 `phosphor`/`inverted`/`dark` 配色切换）
 - [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
-  - `collectors/ha_rest.py` 直接通过 HA `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 读取实时实体、历史时序及摄像头抓拍字节（`fetch_camera_snapshot`，含 `sensor.pc1_status`、`sensor.raspinfo` 等），自动翻译中文天气；
+  - `collectors/ha_rest.py` 直接通过 HA `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 读取实时实体、历史时序及摄像头抓拍字节（`fetch_camera_snapshot`，含远程主机与节点传感器），自动翻译中文天气；
   - `integrations/mqtt_ha.py` 自动注册英文实体 `Backlight`（`light.<device_id>_backlight`）、`Display Page`（`select.<device_id>_page`）、`Clear Overlay`（`button.<device_id>_clear_overlay`），并订阅 `{prefix}/chart`（历史曲线）与 `{prefix}/camera`（摄像头抓拍）。
 - [x] **内嵌 Streamable HTTP `/mcp` 端点（对齐 Stream Deck 8.0 MCP 形态）**：
   - `run_preview.py` 启动后在 `http://127.0.0.1:8765/mcp` 直接暴露 MCP（`mcp_config.json` 只需配置 `"url": "http://127.0.0.1:8765/mcp"`），同时保留 `scripts/run_mcp.py` `stdio` 代理模式。
@@ -46,12 +46,12 @@
 - [x] **Mac mini 实机与 Stream Deck XL 联调**：
   - 已在 Mac mini 上通过 `libusb` + `pyusb` 默认走 USB Bulk（`usb:1A86:5722`，免 `sudo`）跑通 `20%` 亮度真实 HA REST + MQTT 数据上屏；
   - 已新增 `/api/sd/*` 静默后台 GET 接口，并在 Stream Deck XL 上新建独立 `Turing Screen` 配置文件（17 个按键覆盖切页、亮度/熄屏、专注/会议/状态卡片插播、清除插播与返回导航）；
-  - 已落地 `NMB` 主配置按键与 HA 双向联动：`弱电箱`（`col 1, row 1`）保留实时温度显示并支持短按 `24h` / 长按 `72h` 温湿度曲线；`儿童房`（`col 2, row 1`）在树莓派 `/root/homeassistant/templates.yaml` 热重载原生模板实体 `sensor.kids_room_env`（备份 `/root/templates.yaml.bak-20261213`，未重启 `ha` 容器）实现单键双行温度+湿度并支持 `24h`/`72h` 曲线；`R3D`（`col 6, row 0`）支持短按 `24h` / 长按 `72h` `sensor.xiaoqiang_cpu_temp` + 弱电箱温度双曲线；`树莓派 / RaspInfo`（`col 1, row 0`）支持短按 `24h` / 长按 `72h` `sensor.cpu_temperature` + `sensor.ram_free` 空闲内存双曲线。
+  - 已落地主配置按键与 HA 双向联动：`弱电箱` 保留实时温度显示并支持短按 `24h` / 长按 `72h` 温湿度曲线；`儿童房` 通过 HA 原生模板实体 `sensor.kids_room_env` 实现单键双行温度+湿度并支持 `24h`/`72h` 曲线；路由（CPU 温度 + 弱电箱温度）与树莓派（CPU 温度 + 空闲内存）均支持 `24h`/`72h` 双曲线。
 - [x] **门前摄像头抓拍上屏与来人自动弹窗**：
-  - 树莓派 HA 已通过 HACS 安装 `Kosztyk/xiaomi_camera_native v0.3.19`（中国区使用小米浏览器 Cookie `passToken` 登录绕过账号密码验证码兼容问题），门前「摄像机 N1」（`xiaovv.camera.fjcam6`，`192.168.31.46`）设为 `Automatic` 清晰度 + `Original (no transcoding)` 经局域网 CS2 直连抓拍（约 `1.4s` 返回 `640×360` JPEG，10s 缓存），并在 HA 实体注册表热改名为英文 **`camera.front_door_n1`**；
+  - HA 接入家用摄像头（支持局域网 CS2 直连抓拍，约 `1.4s` 返回 `640×360` JPEG，10s 缓存），并在 HA 实体注册表改名为英文 **`camera.front_door_n1`**；
   - 小屏端新增 `fetch_camera_snapshot`、`show_ha_camera_snapshot`、MQTT `{prefix}/camera` 及 HTTP `POST /api/camera/ha`、`GET /api/sd/camera/ha`；
-  - Stream Deck `NMB` `(col 3, row 2)` 新增「门前画面」键（展示实体绑 `switch.xiaovv_cn_1176931334_fjcam6_on_p_2_1` 保持纯图标无背景图、避免 5 分钟后台唤醒；短按推 `20s` 再按关闭，长按强制刷新 `60s`）；
-  - 树莓派 `/root/homeassistant/automations.yaml`（备份 `/root/automations.yaml.bak-20261213`）热重载新增自动化 **`automation.front_door_motion_snapshot`**（监听 `event.xiaovv_cn_1176931334_fjcam6_object_motion_e_8_4`，仅在 `light.turing_35_desk_backlight == on` 且 `07:30–23:00` 触发，推送 `门前有人` 20s 弹窗 + 30s 冷却）；
+  - Stream Deck 主配置新增「门前画面」键（展示实体绑定对应 `switch.<camera_power>` 保持纯图标无背景图；短按推 `20s` 再按关闭，长按强制刷新 `60s`）；
+  - HA `automations.yaml` 新增自动化 **`automation.front_door_motion_snapshot`**（监听 `event.<camera_motion>`，仅在 `light.turing_35_desk_backlight == on` 且 `07:30–23:00` 触发，推送 `门前有人` 20s 弹窗 + 30s 冷却）；
   - **命名规范**：所有 HA 实体 ID、自动化 ID、MQTT 主题及代码标识符一律使用英文，禁止拼音。
   - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）与图表配色切换（`screen_set_chart_theme`），共 13 个 `screen_*` 工具。
 
@@ -175,7 +175,7 @@ flowchart TD
 ## 5. 迁移到 Mac mini 继续开发指南
 
 ### 5.1 代码迁移（建议在 Windows 先建 Git 仓库）
-在 Windows `l:\git\35inch` 目录建议先初始化 Git（`.gitignore` 已配好忽略 `.venv`、`__pycache__` 等）：
+在 Windows 项目本地目录建议先初始化 Git（`.gitignore` 已配好忽略 `.venv`、`__pycache__` 等）：
 ```powershell
 git init
 git add .

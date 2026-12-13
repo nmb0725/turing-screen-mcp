@@ -1,6 +1,6 @@
 # Turing 3.5" Smart Screen Serial Protocol (Rev A / V2)
 
-Reverse-engineered from `D:\35inchNEW\UsbMonitor.exe` and verified against live hardware (`USB\VID_1A86&PID_5722\USB35INCHIPSV2`).
+Reverse-engineered from the vendor Windows `UsbMonitor.exe` utility and verified against live hardware (`USB\VID_1A86&PID_5722\USB35INCHIPSV2`).
 
 ## 1. Hardware Identification & Transport
 

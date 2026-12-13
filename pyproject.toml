@@ -5,9 +5,18 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "turing-screen"
 version = "0.1.0"
-description = "Cross-platform driver and display engine for Turing Smart Screen 3.5-inch USB CDC displays"
+description = "Cross-platform driver, Home Assistant dashboard, and MCP server for Turing Smart Screen 3.5-inch USB CDC displays"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.10"
+keywords = [
+    "turing-smart-screen",
+    "usb-display",
+    "mcp",
+    "home-assistant",
+    "stream-deck",
+    "macos",
+]
 dependencies = [
     "pyserial>=3.5",
     "pyusb>=1.2",
@@ -26,6 +35,11 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/nmb0725/turing-screen-mcp"
+Repository = "https://github.com/nmb0725/turing-screen-mcp"
+Issues = "https://github.com/nmb0725/turing-screen-mcp/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

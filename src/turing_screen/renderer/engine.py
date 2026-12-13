@@ -315,7 +315,7 @@ class PageRenderer:
         )
 
         draw_card(draw, (246, 142, 468, 242), theme, top_accent_color=purple)
-        draw.text((258, 152), "PC1 · NMB-HOME-PC1", font=get_font(12, bold=True), fill=parse_color(theme.text_muted))
+        draw.text((258, 152), "Remote PC1", font=get_font(12, bold=True), fill=parse_color(theme.text_muted))
         pc1_cpu = state.get_sensor_str("pc1_cpu", "--")
         pc1_gpu = state.get_sensor_str("pc1_gpu", "--")
         pc1_mem = state.get_sensor_str("pc1_mem", "--")

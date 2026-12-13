@@ -560,7 +560,7 @@ def test_dynamic_ha_labels_and_periodic_sync():
     # 4. DisplayRuntime.poll_ha_once syncs friendly_name and refreshes recent events on rename
     cfg.ha_api = HaApiConfig(
         enabled=True,
-        url="http://192.168.31.5:8123",
+        url="http://192.168.1.10:8123",
         token="dummy-token",
         sync_friendly_names=True,
         entities=[
@@ -629,7 +629,7 @@ def test_clear_sensor_labels_units_and_truncation_backfill():
     #    while preserving explicit binding.label overrides
     cfg.ha_api = HaApiConfig(
         enabled=True,
-        url="http://192.168.31.5:8123",
+        url="http://192.168.1.10:8123",
         token="dummy-token",
         sync_friendly_names=True,
         entities=[

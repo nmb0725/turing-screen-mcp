@@ -1,24 +1,67 @@
-# Turing 3.5" Smart Screen Driver
+# Turing 3.5" Smart Screen Driver & MCP Server
 
-Cross-platform Python driver (`macOS` / `Windows` / `Linux`) for the 320×480 USB CDC 3.5-inch Turing Smart Screen (`VID 0x1A86`, `PID 0x5722`).
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![CI](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml)
 
-> **继续开发 / 迁移 Mac mini 必读**：完整的当前进度、架构设计、已解决的硬件坑与后续（HA/MQTT、远程推图、launchd 自启）开发蓝图请见 **[docs/PROJECT_HANDOFF.md](docs/PROJECT_HANDOFF.md)**。
+English | [简体中文](README.zh-CN.md)
 
-## Current Status
+Cross-platform Python driver (`macOS` / `Windows` / `Linux`), Home Assistant smart-home HUD, Stream Deck companion, and Model Context Protocol (**MCP**) server for the 3.5-inch `320×480` USB Turing Smart Screen (`VID 0x1A86`, `PID 0x5722`).
 
-- **Step 1**: Reverse-engineered serial protocol (`255` cold-boot handshake, `RGB565 LE`, `16×16` dirty-rect updates, CDC 64-byte packet boundary fix, full-frame coalescing, landscape-safe full-frame `to_black()`/`clear_white()` with dirty-rect reset before `screen_off()`) — **Done & verified on hardware**
-- **Step 2**: YAML multi-page dashboard renderer (`desk_home` with 4-slot drybox/wine-mid/host-CPU/host-MEM bottom bar & backfill, `event_feed` with cross-minute `(entity_id, title)` deduplication, `now_playing` with smart music toggle cycling, `night_clock` + legacy pages, platform-adaptive host memory via `vm_stat`/`psutil`/`MemAvailable`, dual Y-axis `ChartOverlay` preserving exact caller series colors) + FastAPI browser virtual screen preview — **Done**
-- **Step 3**: Home Assistant REST polling (`/api/states`, `/api/history/period`, and `/api/camera_proxy`) + MQTT Discovery (`light.<id>_backlight`, `select.<id>_page`, `button.<id>_clear_overlay` with English entity IDs + `{prefix}/chart`, `{prefix}/camera` & custom sensor topics) — **Done & verified live**
-- **Step 4**: Remote Display & Stream Deck HTTP API (`POST /api/notify`, `/api/card`, `/api/chart/ha`, `/api/camera/ha`, `/api/image`, `/api/sensor`, `/api/control` + silent `GET /api/sd/*` endpoints) — **Done & verified live**
-- **Step 5**: MCP Server (`scripts/run_mcp.py`, 13 `screen_*` tools including HA charts, camera snapshots & chart theme switching), USB auto-reconnect, Mac mini `launchd` template & `Dockerfile` — **Done**
+![UI Gallery](docs/images/gallery.png)
+
+---
+
+## Key Features
+
+- **Zero-`numpy` Cross-Platform Hardware Driver**: Pure Python `RGB565 LE` encoding, `16×16` dirty-rectangle incremental updates (`~100–320 ms` partial refresh vs `~2.0 s` full frame), automatic full-frame coalescing, USB disconnect auto-reconnect, and verified fixes for tricky hardware bugs (macOS `AppleUSBACMData` ZLP image corruption, 64-byte CDC packet boundary 29px shift, and landscape `TO_BLACK` 160px residue).
+- **4 Companion Dashboard Pages + Browser Virtual Preview**: Built-in `desk_home`, `event_feed`, `now_playing`, and `night_clock` (plus legacy system/homelab layouts) rendered with Pillow and previewable anytime in a browser with `--no-hardware`.
+- **Home Assistant Bidirectional Integration**: Direct REST polling (`/api/states`, `/api/history/period`, `/api/camera_proxy`) with automatic `friendly_name` syncing + MQTT Discovery (`light`, `select`, `button` entities + `{prefix}/notify`, `{prefix}/card`, `{prefix}/chart`, `{prefix}/camera`, `{prefix}/image` topics).
+- **Interactive Overlays (Charts, Camera Snapshots, Dynamic Cards)**: Up to 3-series dual-Y-axis history charts preserving exact caller colors (`phosphor`, `inverted`, and `dark` palettes), live camera snapshots, AI-rendered KPI cards, and full-screen alerts with repeat-press toggle-off.
+- **Native MCP Server (`/mcp` & `stdio`)**: Built-in Streamable HTTP MCP endpoint at `http://127.0.0.1:8765/mcp` exposing **13 `screen_*` tools** (including `screen_get_preview` returning screenshots so multimodal AI agents can visually verify the display).
+- **Stream Deck Silent Control (`/api/sd/*`)**: Background HTTP GET endpoints designed for Elgato Stream Deck's native Website action (`openInBrowser: false`) for instant, windowless page toggling, brightness, chart theme switching, and overlays.
+- **Platform-Adaptive System Metrics**: Consistent cross-platform CPU% (`psutil.cpu_percent`) and OS-aware memory sampling (macOS `vm_stat` matching Activity Monitor, Windows `psutil` matching Task Manager, Linux/Raspberry Pi `MemAvailable` excluding reclaimable cache).
+- **Optional macOS Desktop Enhancements**: Display/system sleep sync (full-frame pure-black clear before backlight off), `MediaRemote` + NetEase Cloud Music playback auto-switch, and a native Swift menu-bar launcher (`/Applications/Turing Screen.app`).
+
+---
+
+## Interface Screenshots
+
+All screenshots below are rendered directly at native `480×320` resolution using the built-in `PageRenderer`:
+
+| Desk Home (`desk_home`) | Event Timeline (`event_feed`) | Now Playing (`now_playing`) |
+| :---: | :---: | :---: |
+| ![Desk Home](docs/images/desk_home.png) | ![Event Timeline](docs/images/event_feed.png) | ![Now Playing](docs/images/now_playing.png) |
+| **Night Clock (`night_clock`)** | **History Chart · Phosphor (`phosphor`)** | **3-Zone Chart · Inverted (`inverted`)** |
+| ![Night Clock](docs/images/night_clock.png) | ![Dual-Axis Chart](docs/images/chart_phosphor.png) | ![Three-Series Chart](docs/images/chart_inverted.png) |
+
+---
+
+## Verified Hardware Notes & Pitfalls
+
+1. **Use a USB-A to USB-C Data Cable**: Turing 3.5" (`1A86:5722`) USB-C receptacles typically omit the 5.1kΩ CC pull-down resistors, so a direct USB-C to USB-C cable will not enumerate. Connect via a **USB-A to USB-C cable** (through a USB hub or monitor USB-A port).
+2. **macOS `AppleUSBACMData` ZLP Bypass**: Writing >1 KiB chunks to `/dev/cu.usbmodem*` on macOS triggers automatic Zero-Length Packets (ZLPs) that corrupt the display vertically. On macOS, `transport: auto` automatically selects direct **USB Bulk OUT** (`usb:1A86:5722` via `libusb` + `pyusb`, no `sudo` required).
+3. **CDC 64-Byte Header Isolation**: Sending the 6-byte `DISPLAY_BITMAP` header in the same write as RGB565 pixel bytes causes a 29-pixel horizontal shift on the first 64-byte USB packet. `driver.py` isolates every header write and locks this behavior in [tests/test_driver.py](tests/test_driver.py).
+4. **Landscape `TO_BLACK` Partial Clear**: Hardware opcode `103` (`TO_BLACK`) only clears the leftmost `320×320` region in `REVERSE_LANDSCAPE (480×320)`. `driver.py` blits a full `480×320` solid black frame and resets the dirty-rect tracker before `SCREEN_OFF (108)`.
+
+---
 
 ## Quick Start
 
-### macOS (Mac mini)
+### Virtual Preview Only (No Physical Screen Required)
 
-> **macOS hardware notes**:
-> - Turing 3.5" (`1A86:5722`) USB-C receptacles typically omit the 5.1kΩ CC pull-down resistors, so a direct C-to-C cable will not enumerate; connect via a **USB-A to USB-C data cable** (through a hub or monitor USB-A port).
-> - On macOS, `transport: auto` defaults to raw **USB Bulk** (`usb:1A86:5722` via `libusb` + `pyusb`, no `sudo` needed) to bypass `AppleUSBACMData` ZLP image corruption.
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -v
+
+python scripts/run_preview.py --no-hardware --host 0.0.0.0 --web-port 8765
+```
+
+Open `http://127.0.0.1:8765` in your browser to inspect live frames, switch pages, or test notifications and charts.
+
+### macOS (Apple Silicon / Intel)
 
 ```bash
 brew install libusb
@@ -27,20 +70,18 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -v
 
-# With screen plugged in (uses USB Bulk automatically on macOS):
+# Verify hardware connection (uses USB Bulk automatically on macOS)
 python scripts/selftest.py --brightness 20
 python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 ```
 
-### macOS Manual App Launcher (`/Applications/Turing Screen.app`)
-
-To launch the daemon manually from **Applications / Launchpad / Spotlight** instead of running a terminal command or `launchd` auto-start:
+**Optional macOS Menu-Bar App (`/Applications/Turing Screen.app`)**:
 
 ```bash
 bash scripts/install_macos_app.sh
 ```
 
-This builds a native menu-bar app at `/Applications/Turing Screen.app` (`LSUIElement`, single-instance guard, opens preview/logs, one-click log clear, start/stop/restart) and writes logs to `~/Library/Logs/turing-screen.log` with automatic truncation capping the file at **500 KB** (routine HTTP polling/access logs are suppressed unless `--verbose` is passed).
+Builds a native `LSUIElement` menu-bar launcher with single-instance protection, start/stop/restart controls, preview shortcut, and automatic `500 KB` log capping at `~/Library/Logs/turing-screen.log`.
 
 ### Windows
 
@@ -53,17 +94,34 @@ python -m venv .venv
 .\.venv\Scripts\python scripts\run_preview.py
 ```
 
-### Virtual Preview Only (No Physical Screen Required)
+### Linux / Raspberry Pi / Docker
 
 ```bash
-python scripts/run_preview.py --no-hardware
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 ```
 
-Open `http://127.0.0.1:8765` in your browser.
+Or check [Dockerfile](Dockerfile) and [deploy/com.turing.screen.plist.example](deploy/com.turing.screen.plist.example) for daemon templates.
 
-### MCP Server (AI & Stream Deck HUD)
+---
 
-When `scripts/run_preview.py` is running, the Streamable HTTP MCP endpoint is mounted directly at `/mcp` (same pattern as Stream Deck 8.0 MCP `http://127.0.0.1:29001/mcp`):
+## Configuration (Home Assistant & MQTT)
+
+Copy [config/config.example.yaml](config/config.example.yaml) to `config.yaml` (gitignored) to enable Home Assistant REST polling, MQTT Discovery, and custom entity bindings:
+
+- `ha_api.sync_friendly_names: true` automatically strips common integration suffixes from HA `attributes.friendly_name` and updates dashboard & timeline labels periodically without restarting.
+- Optional per-entity `label:` overrides take priority over HA's `friendly_name`.
+- Customize page order, weather bindings, and default theme (`phosphor`, `inverted`, `dark`) in `config.yaml` or [config/default_pages.yaml](config/default_pages.yaml).
+
+---
+
+## Integrations
+
+### 1. MCP Server (AI Desktop Status HUD)
+
+When `scripts/run_preview.py` is running, a Streamable HTTP MCP server is mounted directly at `/mcp`:
 
 ```json
 {
@@ -75,36 +133,45 @@ When `scripts/run_preview.py` is running, the Streamable HTTP MCP endpoint is mo
 }
 ```
 
-Or run via `stdio` proxy (`scripts/run_mcp.py --api-url http://127.0.0.1:8765`).
+Or run as a `stdio` proxy (`scripts/run_mcp.py --api-url http://127.0.0.1:8765`).
 
-### Stream Deck Integration (Silent HTTP GET)
+| Tool | Purpose |
+| :--- | :--- |
+| `screen_show_notice` | Show a temporary full-screen alert (`info` / `warn` / `alert`) |
+| `screen_render_card` | Dynamically render structured KPI cards + sparklines |
+| `screen_show_image` | Display any local image path or Base64 PNG/JPEG |
+| `screen_show_ha_chart` | Plot 1–3 Home Assistant history series + optional switch badges |
+| `screen_show_ha_camera` | Fetch and show a live HA camera snapshot (`/api/camera_proxy`) |
+| `screen_set_chart_theme` | Switch chart theme (`phosphor` / `inverted` / `dark` / `toggle`) |
+| `screen_clear_overlay` | Dismiss the active overlay immediately |
+| `screen_set_sensor` | Push custom sensor key-value metrics |
+| `screen_switch_page` | Switch active dashboard page |
+| `screen_set_brightness` | Adjust backlight brightness (`0..100`) |
+| `screen_set_power` | Power screen backlight on or off (with full-frame black clear) |
+| `screen_get_status` | Read device connection, active page, sensors, and system metrics |
+| `screen_get_preview` | Return current screen frame as Base64 PNG for visual inspection |
 
-Use Elgato Stream Deck's built-in **Website** action with **GET request in background** (`openInBrowser: false`) for instant, windowless control:
+### 2. Stream Deck Silent Control (`GET /api/sd/*`)
 
-- **Switch page**: `GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|toggle}` (`toggle` swaps between `?a=desk_home&b=event_feed` by default)
-- **Power**: `GET http://127.0.0.1:8765/api/sd/power/{on|off|toggle}`
-- **Brightness**: `GET http://127.0.0.1:8765/api/sd/brightness/{up|down|0..100}`
-- **Overlays**: `GET http://127.0.0.1:8765/api/sd/notify?title=...&body=...&level=warn&duration_sec=15`, `GET http://127.0.0.1:8765/api/sd/card/status`, `GET http://127.0.0.1:8765/api/sd/overlay/clear`
-- **History charts**: `POST http://127.0.0.1:8765/api/chart/ha` or `GET http://127.0.0.1:8765/api/sd/chart/ha?entity_id=...&entity_id2=...&hours=24` (or trigger via Home Assistant `mqtt.publish` to `turing_screen/desk/chart` from Stream Deck HA entity buttons for short-press 24h / long-press 72h dual Y-axis charts with repeat-press toggle-off)
-- **Camera snapshots**: `POST http://127.0.0.1:8765/api/camera/ha` or `GET http://127.0.0.1:8765/api/sd/camera/ha?entity_id=...` (or trigger via Home Assistant `mqtt.publish` to `turing_screen/desk/camera` with repeat-press toggle-off)
+Bind Elgato Stream Deck's built-in **Website** action with **GET request in background** (`openInBrowser: false`):
 
-### Pushing Notifications
+- **Switch / Toggle Page**: `GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|toggle}` (`toggle` alternates `?a=desk_home&b=event_feed` by default)
+- **Power & Brightness**: `GET .../api/sd/power/{on|off|toggle}` and `GET .../api/sd/brightness/{up|down|0..100}`
+- **Chart Theme Toggle**: `GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
+- **Charts & Cameras**: `GET .../api/sd/chart/ha?entity_id=...&hours=24`, `GET .../api/sd/camera/ha?entity_id=...`
+- **Overlays**: `GET .../api/sd/notify?title=...&body=...&level=warn&duration_sec=15`, `GET .../api/sd/card/status`, `GET .../api/sd/overlay/clear`
 
-External scripts, Home Assistant, or AI tools can push a full-screen temporary notice (auto-restores to the previous page after `duration_sec`) via any of these entry points:
+### 3. HTTP JSON & MQTT Notifications
 
-- **HTTP JSON**: `POST http://<mac-mini-ip>:8765/api/notify` with `{"title": "...", "body": "...", "level": "info|warn|error", "duration_sec": 10}`
-- **Silent HTTP GET**: `GET http://127.0.0.1:8765/api/sd/notify?title=...&body=...&level=warn&duration_sec=15`
-- **MQTT**: publish JSON (same fields) or plain text to `turing_screen/desk/notify`
-- **MCP Tool**: `screen_show_notice(title=..., body=..., level="info", duration_sec=10)`
+- **HTTP JSON**: `POST http://<host>:8765/api/notify` (plus `/api/card`, `/api/chart/ha`, `/api/camera/ha`, `/api/image`, `/api/control`)
+- **MQTT**: publish JSON or plain text to `turing_screen/desk/notify` (plus `/card`, `/chart`, `/camera`, `/image`)
 
-### Configuration
+---
 
-Copy [config/config.example.yaml](config/config.example.yaml) to `config.yaml` (gitignored) to enable MQTT/Home Assistant Discovery and customize pages.
+## Documentation & License
 
-## References
+- [docs/protocol.md](docs/protocol.md) — Complete reverse-engineered & hardware-verified serial protocol specification
+- [docs/PROJECT_HANDOFF.md](docs/PROJECT_HANDOFF.md) — Architecture, design notes, and hardware troubleshooting guide (Chinese)
+- [config/default_pages.yaml](config/default_pages.yaml) & [config/config.example.yaml](config/config.example.yaml) — Page layout and HA/MQTT configuration templates
 
-- [docs/PROJECT_HANDOFF.md](docs/PROJECT_HANDOFF.md) — Project progress, architecture, hardware lessons, Mac mini migration & deployment guide
-- [docs/protocol.md](docs/protocol.md) — Reverse-engineered & cross-verified Turing 3.5" serial protocol
-- [config/default_pages.yaml](config/default_pages.yaml) — Default dashboard pages, theme colors, and orientation config
-- [deploy/com.turing.screen.plist.example](deploy/com.turing.screen.plist.example) — macOS `launchd` auto-start template
-- [deploy/macos/TuringScreenApp.swift](deploy/macos/TuringScreenApp.swift) & [scripts/install_macos_app.sh](scripts/install_macos_app.sh) — macOS manual-launch menu bar app (`/Applications/Turing Screen.app`, 500 KB capped log)
+Licensed under the [MIT License](LICENSE).
