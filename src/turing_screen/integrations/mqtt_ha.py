@@ -159,6 +159,7 @@ class MqttHaBridge:
             (f"{self._prefix}/overlay/clear", 1),
             (f"{self._prefix}/notify", 1),
             (f"{self._prefix}/card", 1),
+            (f"{self._prefix}/chart", 1),
             (f"{self._prefix}/image", 1),
             (f"{self._prefix}/sensor/+", 0),
         ]
@@ -275,6 +276,25 @@ class MqttHaBridge:
                         chart_values=charts,
                         footer=str(data.get("footer", "")),
                         duration_sec=float(data.get("duration_sec", 15.0)),
+                    )
+            except Exception:
+                pass
+            return
+
+        if topic == f"{self._prefix}/chart":
+            try:
+                data = json.loads(text)
+                if isinstance(data, dict) and data.get("series"):
+                    self.runtime.show_ha_history_chart(
+                        title=str(data.get("title", "传感器趋势")),
+                        series_specs=list(data["series"]),
+                        hours=float(data.get("hours", 24.0)),
+                        duration_sec=float(data.get("duration_sec", 30.0)),
+                        status_entity_id=str(data.get("status_entity_id") or "") or None,
+                        status_label=str(data.get("status_label", "")),
+                        toggle=bool(data.get("toggle", True)),
+                        chart_key=str(data.get("chart_key") or "") or None,
+                        async_fetch=True,
                     )
             except Exception:
                 pass

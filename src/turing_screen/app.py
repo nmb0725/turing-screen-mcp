@@ -15,7 +15,7 @@ from .collectors.system import SystemCollector
 from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
 from .renderer.engine import PageRenderer
-from .state import AppState, CardItem
+from .state import AppState, CardItem, ChartOverlay, ChartSeries
 
 
 class DisplayRuntime:
@@ -315,3 +315,121 @@ class DisplayRuntime:
     def clear_overlay(self) -> None:
         self.state.clear_overlay()
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+
+    def show_chart(
+        self,
+        title: str,
+        series: list[ChartSeries],
+        start_ts: float,
+        end_ts: float,
+        hours: float = 24.0,
+        footer: str = "",
+        chart_key: str = "",
+        duration_sec: float = 30.0,
+    ) -> None:
+        self.state.show_chart(
+            title=title,
+            series=series,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            hours=hours,
+            footer=footer,
+            chart_key=chart_key,
+            duration_sec=duration_sec,
+        )
+        self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+
+    def show_ha_history_chart(
+        self,
+        title: str,
+        series_specs: list[dict[str, object]],
+        hours: float = 24.0,
+        duration_sec: float = 30.0,
+        status_entity_id: str | None = None,
+        status_label: str = "",
+        toggle: bool = True,
+        chart_key: str | None = None,
+        async_fetch: bool = True,
+    ) -> dict[str, object]:
+        """Fetch HA history (optionally async) and display a ChartOverlay; repeat press toggles off."""
+        clamped_hours = max(0.5, min(168.0, float(hours)))
+        clamped_duration = max(3.0, min(300.0, float(duration_sec)))
+        specs = [dict(s) for s in series_specs if isinstance(s, dict) and str(s.get("entity_id", "")).strip()][:2]
+        if not specs:
+            raise ValueError("At least one series with entity_id is required")
+
+        hours_str = f"{int(clamped_hours) if clamped_hours.is_integer() else clamped_hours:g}"
+        effective_key = chart_key or f"{','.join(str(s['entity_id']).strip() for s in specs)}:{hours_str}"
+
+        if toggle:
+            active = self.state.get_active_overlay()
+            if isinstance(active, ChartOverlay) and active.chart_key == effective_key:
+                self.clear_overlay()
+                return {"ok": True, "action": "cleared", "chart_key": effective_key}
+
+        def _load_and_show() -> None:
+            if self._ha_collector is None:
+                self.show_notice(
+                    title="无法加载曲线",
+                    body="Home Assistant REST API 未启用",
+                    level="warn",
+                    duration_sec=5.0,
+                )
+                return
+            try:
+                entity_ids = [str(s["entity_id"]).strip() for s in specs]
+                history = self._ha_collector.fetch_history(entity_ids, hours=clamped_hours)
+                end_ts = time.time()
+                start_ts = end_ts - clamped_hours * 3600.0
+
+                default_colors = ("#FBBF24", "#38BDF8")
+                chart_series: list[ChartSeries] = []
+                for idx, spec in enumerate(specs):
+                    eid = str(spec["entity_id"]).strip()
+                    dec_raw = spec.get("decimals")
+                    decimals = int(dec_raw) if dec_raw is not None else 1
+                    color = str(spec.get("color") or "").strip() or default_colors[idx % len(default_colors)]
+                    chart_series.append(
+                        ChartSeries(
+                            label=str(spec.get("label") or eid),
+                            unit=str(spec.get("unit") or ""),
+                            color=color,
+                            points=history.get(eid, []),
+                            decimals=decimals,
+                        )
+                    )
+
+                footer_parts = [f"近 {hours_str}h"]
+                if status_entity_id:
+                    st_val = self._ha_collector.fetch_entity_state(str(status_entity_id).strip())
+                    if st_val is not None:
+                        low = st_val.lower()
+                        mapped = "开" if low == "on" else ("关" if low == "off" else st_val)
+                        footer_parts.append(f"{status_label or '状态'}: {mapped}")
+                if toggle:
+                    footer_parts.append("再按可关闭")
+
+                self.show_chart(
+                    title=title,
+                    series=chart_series,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    hours=clamped_hours,
+                    footer=" · ".join(footer_parts),
+                    chart_key=effective_key,
+                    duration_sec=clamped_duration,
+                )
+            except Exception as exc:
+                self.show_notice(
+                    title="历史曲线获取失败",
+                    body=str(exc)[:120],
+                    level="warn",
+                    duration_sec=5.0,
+                )
+
+        if async_fetch:
+            threading.Thread(target=_load_and_show, name="turing-ha-chart", daemon=True).start()
+            return {"ok": True, "action": "loading", "chart_key": effective_key}
+
+        _load_and_show()
+        return {"ok": True, "action": "shown", "chart_key": effective_key}

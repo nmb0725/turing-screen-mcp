@@ -7,7 +7,7 @@ from PIL import Image
 from turing_screen.framebuffer import DirtyRectTracker
 from turing_screen.renderer import PageRenderer, load_config
 from turing_screen.renderer.config import DEFAULT_CONFIG_PATH
-from turing_screen.state import AppState, CardItem, SystemMetrics
+from turing_screen.state import AppState, CardItem, ChartSeries, SystemMetrics
 
 
 def _make_state() -> tuple:
@@ -92,6 +92,46 @@ def test_render_all_pages_and_overlays():
     img_photo = renderer.render(state, now=now)
     assert img_photo.size == (480, 320)
     assert img_photo.tobytes() != img_card.tobytes()
+
+    end_ts = now.timestamp()
+    start_ts = end_ts - 24 * 3600
+    state.show_chart(
+        title="弱电箱 · 近24h温湿度",
+        series=[
+            ChartSeries(
+                label="温度",
+                unit="°C",
+                color="#FBBF24",
+                decimals=1,
+                points=[(start_ts + 3600, 20.1), (start_ts + 43200, 20.8), (end_ts - 600, 20.4)],
+            ),
+            ChartSeries(
+                label="湿度",
+                unit="%",
+                color="#38BDF8",
+                decimals=0,
+                points=[(start_ts + 7200, 51.0), (end_ts - 1200, 57.0)],
+            ),
+        ],
+        start_ts=start_ts,
+        end_ts=end_ts,
+        hours=24.0,
+        footer="近 24h · 风扇: 关 · 再按可关闭",
+        chart_key="rack_env:24",
+        duration_sec=30.0,
+    )
+    img_chart = renderer.render(state, now=now)
+    assert img_chart.size == (480, 320)
+    assert img_chart.tobytes() != img_photo.tobytes()
+
+    state.show_chart(
+        title="空数据曲线",
+        series=[ChartSeries(label="温度", unit="°C", points=[])],
+        start_ts=start_ts,
+        end_ts=end_ts,
+        duration_sec=10.0,
+    )
+    assert renderer.render(state, now=now).size == (480, 320)
 
 
 def test_system_page_dirty_rect_is_compact_on_tick():

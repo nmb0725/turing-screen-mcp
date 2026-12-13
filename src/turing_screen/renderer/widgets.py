@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from typing import Sequence
+
 from PIL import ImageColor, ImageDraw
 
 from .config import ThemeConfig
@@ -183,6 +186,128 @@ def draw_sparkline(
         coords.append((px, py))
 
     draw.line(coords, fill=color, width=2)
+
+
+def _format_series_value(value: float, decimals: int) -> str:
+    if decimals <= 0:
+        return f"{round(value):.0f}"
+    return f"{value:.{decimals}f}"
+
+
+def draw_dual_axis_time_chart(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    series: Sequence[object],
+    start_ts: float,
+    end_ts: float,
+    theme: ThemeConfig,
+) -> None:
+    """Draw up to two time-series curves with independent left/right Y axes."""
+    x0, y0, x1, y1 = box
+    has_two = len(series) >= 2
+    left_pad = 40
+    right_pad = 38 if has_two else 10
+    top_pad = 8
+    bottom_pad = 18
+
+    px0 = x0 + left_pad
+    px1 = max(px0 + 10, x1 - right_pad)
+    py0 = y0 + top_pad
+    py1 = max(py0 + 10, y1 - bottom_pad)
+    pw = max(1, px1 - px0)
+    ph = max(1, py1 - py0)
+    mid_y = (py0 + py1) // 2
+    mid_x = (px0 + px1) // 2
+
+    guide_col = parse_color(theme.track_bg)
+    axis_col = parse_color(theme.card_border)
+    draw.line((px0, py0, px1, py0), fill=guide_col, width=1)
+    draw.line((px0, mid_y, px1, mid_y), fill=guide_col, width=1)
+    draw.line((px0, py1, px1, py1), fill=guide_col, width=1)
+    draw.line((mid_x, py0, mid_x, py1), fill=guide_col, width=1)
+    draw.line((px0, py0, px0, py1), fill=axis_col, width=1)
+    if has_two:
+        draw.line((px1, py0, px1, py1), fill=axis_col, width=1)
+
+    has_any = any(getattr(s, "points", None) for s in series[:2])
+    if not has_any:
+        draw_centered_text(
+            draw,
+            (px0 + px1) / 2,
+            (py0 + py1) / 2,
+            "暂无历史数据",
+            get_font(14, bold=False),
+            parse_color(theme.text_muted),
+        )
+        return
+
+    t_span = max(1.0, float(end_ts) - float(start_ts))
+    font_tick = get_font(10, bold=False)
+    card_bg_col = parse_color(theme.card_bg)
+
+    for idx, s in enumerate(series[:2]):
+        raw_pts = list(getattr(s, "points", []) or [])
+        if not raw_pts:
+            continue
+        vals = [float(v) for _, v in raw_pts]
+        vmin = min(vals)
+        vmax = max(vals)
+        span = vmax - vmin
+        pad = max(0.5, abs(vmin) * 0.02) if span < 1e-6 else max(0.2, span * 0.15)
+        lo = vmin - pad
+        hi = vmax + pad
+        y_span = max(1e-6, hi - lo)
+        decimals = int(getattr(s, "decimals", 1))
+        col = parse_color(str(getattr(s, "color", theme.accent)))
+
+        tick_vals = ((hi, py0 - 5), ((hi + lo) / 2, mid_y - 5), (lo, py1 - 6))
+        for tval, ty in tick_vals:
+            lbl = _format_series_value(tval, decimals)
+            lw, _ = text_size(draw, lbl, font_tick)
+            if idx == 0:
+                tx = max(x0, px0 - 4 - lw)
+            else:
+                tx = min(x1 - lw, px1 + 4)
+            draw.text((tx, ty), lbl, font=font_tick, fill=col)
+
+        plot_pts = list(raw_pts)
+        if len(plot_pts) == 1:
+            plot_pts = [(start_ts, plot_pts[0][1]), (end_ts, plot_pts[0][1])]
+        elif plot_pts[-1][0] < end_ts:
+            plot_pts.append((end_ts, plot_pts[-1][1]))
+
+        def _to_xy(ts: float, val: float) -> tuple[float, float]:
+            clamped_t = max(start_ts, min(end_ts, float(ts)))
+            tx = px0 + pw * ((clamped_t - start_ts) / t_span)
+            ratio = max(0.0, min(1.0, (float(val) - lo) / y_span))
+            ty = py1 - ratio * ph
+            return (tx, ty)
+
+        coords = [_to_xy(ts, val) for ts, val in plot_pts]
+        draw.line(coords, fill=col, width=2, joint="curve")
+
+        if len(raw_pts) <= 40:
+            for ts, val in raw_pts[:-1]:
+                vx, vy = _to_xy(ts, val)
+                draw.ellipse((vx - 2, vy - 2, vx + 2, vy + 2), fill=col)
+
+        ex, ey = coords[-1]
+        draw.ellipse((ex - 3, ey - 3, ex + 3, ey + 3), fill=col, outline=card_bg_col, width=1)
+
+    if t_span <= 24.5 * 3600:
+        left_lbl = datetime.fromtimestamp(start_ts).strftime("%H:%M")
+        mid_lbl = datetime.fromtimestamp(start_ts + t_span / 2).strftime("%H:%M")
+    else:
+        left_lbl = datetime.fromtimestamp(start_ts).strftime("%m-%d")
+        mid_lbl = datetime.fromtimestamp(start_ts + t_span / 2).strftime("%m-%d")
+    right_lbl = "现在"
+
+    muted_col = parse_color(theme.text_muted)
+    draw.text((px0, py1 + 4), left_lbl, font=font_tick, fill=muted_col)
+    mw, _ = text_size(draw, mid_lbl, font_tick)
+    draw.text((mid_x - mw / 2, py1 + 4), mid_lbl, font=font_tick, fill=muted_col)
+    rw, _ = text_size(draw, right_lbl, font_tick)
+    draw.text((px1 - rw, py1 + 4), right_lbl, font=font_tick, fill=muted_col)
 
 
 def wrap_text(

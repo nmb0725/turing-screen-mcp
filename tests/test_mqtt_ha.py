@@ -95,3 +95,20 @@ def test_mqtt_bridge_handle_messages():
 
     bridge.handle_message("turing_screen/desk/overlay/clear", b"PRESS")
     assert runtime.state.snapshot_status()["overlay_active"] is False
+
+    with patch.object(runtime, "show_ha_history_chart", return_value={"ok": True, "action": "loading"}) as mock_chart:
+        bridge.handle_message(
+            "turing_screen/desk/chart",
+            json.dumps(
+                {
+                    "title": "弱电箱 · 近24h温湿度",
+                    "hours": 24,
+                    "duration_sec": 30,
+                    "chart_key": "rack_env:24",
+                    "series": [{"entity_id": "sensor.rack_t", "label": "温度", "unit": "°C"}],
+                }
+            ).encode("utf-8"),
+        )
+    mock_chart.assert_called_once()
+    assert mock_chart.call_args.kwargs["hours"] == 24.0
+    assert mock_chart.call_args.kwargs["chart_key"] == "rack_env:24"
