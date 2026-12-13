@@ -80,6 +80,31 @@ class CardOverlay:
     expires_at: float | None = None
 
 
+@dataclass(slots=True)
+class ChartSeries:
+    """Single historical time-series line inside a ChartOverlay."""
+
+    label: str
+    unit: str = ""
+    color: str = "#FBBF24"
+    points: list[tuple[float, float]] = field(default_factory=list)
+    decimals: int = 1
+
+
+@dataclass(slots=True)
+class ChartOverlay:
+    """Temporary dual-axis time-series chart overlay."""
+
+    title: str
+    series: list[ChartSeries] = field(default_factory=list)
+    start_ts: float = 0.0
+    end_ts: float = 0.0
+    hours: float = 24.0
+    footer: str = ""
+    chart_key: str = ""
+    expires_at: float | None = None
+
+
 class AppState:
     """Thread-safe state container shared between background loops and HTTP/MQTT handlers."""
 
@@ -111,7 +136,7 @@ class AppState:
 
         self.brightness = max(0, min(100, int(brightness)))
         self.screen_on = bool(screen_on)
-        self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | None = None
+        self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | None = None
 
         self.last_present_stats: PresentStats | None = None
         self.hardware_connected: bool = False
@@ -211,11 +236,35 @@ class AppState:
                 expires_at=exp,
             )
 
+    def show_chart(
+        self,
+        title: str,
+        series: list[ChartSeries],
+        start_ts: float,
+        end_ts: float,
+        hours: float = 24.0,
+        footer: str = "",
+        chart_key: str = "",
+        duration_sec: float | None = 30.0,
+    ) -> None:
+        with self._lock:
+            exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
+            self.overlay = ChartOverlay(
+                title=title,
+                series=list(series),
+                start_ts=float(start_ts),
+                end_ts=float(end_ts),
+                hours=float(hours),
+                footer=footer,
+                chart_key=chart_key,
+                expires_at=exp,
+            )
+
     def clear_overlay(self) -> None:
         with self._lock:
             self.overlay = None
 
-    def get_active_overlay(self, now_ts: float | None = None) -> NoticeOverlay | ImageOverlay | CardOverlay | None:
+    def get_active_overlay(self, now_ts: float | None = None) -> NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | None:
         with self._lock:
             if self.overlay is None:
                 return None
@@ -236,6 +285,8 @@ class AppState:
                 overlay_type = "image"
             elif isinstance(overlay, CardOverlay):
                 overlay_type = "card"
+            elif isinstance(overlay, ChartOverlay):
+                overlay_type = "chart"
             return {
                 "active_page_id": self.active_page_id,
                 "page_ids": list(self.page_ids),

@@ -2,6 +2,8 @@
 
 import base64
 import io
+import time
+from unittest.mock import MagicMock
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -146,3 +148,56 @@ def test_stream_deck_get_endpoints():
 
     assert client.get("/api/sd/overlay/clear").status_code == 200
     assert client.get("/api/status").json()["overlay_active"] is False
+
+
+def test_ha_history_chart_endpoints():
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    now = time.time()
+    mock_collector = MagicMock()
+    mock_collector.fetch_history.return_value = {
+        "sensor.rack_t": [(now - 3600, 20.1), (now - 300, 20.4)],
+        "sensor.rack_h": [(now - 3600, 53.0), (now - 300, 57.0)],
+    }
+    mock_collector.fetch_entity_state.return_value = "off"
+    runtime._ha_collector = mock_collector
+
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+
+    payload = {
+        "title": "弱电箱 · 近24h温湿度",
+        "hours": 24,
+        "duration_sec": 30,
+        "status_entity_id": "switch.rack_fan",
+        "status_label": "风扇",
+        "chart_key": "rack_env:24",
+        "series": [
+            {"entity_id": "sensor.rack_t", "label": "温度", "unit": "°C", "color": "#FBBF24", "decimals": 1},
+            {"entity_id": "sensor.rack_h", "label": "湿度", "unit": "%", "color": "#38BDF8", "decimals": 0},
+        ],
+    }
+    res1 = client.post("/api/chart/ha", json=payload)
+    assert res1.status_code == 200
+    assert res1.json()["action"] == "shown"
+    assert client.get("/api/status").json()["overlay_type"] == "chart"
+
+    # Second call with same chart_key toggles off the overlay
+    res2 = client.post("/api/chart/ha", json=payload)
+    assert res2.status_code == 200
+    assert res2.json()["action"] == "cleared"
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # Stream Deck GET endpoint
+    sd_res = client.get(
+        "/api/sd/chart/ha",
+        params={
+            "entity_id": "sensor.rack_t",
+            "entity_id2": "sensor.rack_h",
+            "title": "弱电箱",
+            "hours": 24,
+            "chart_key": "rack_sd",
+        },
+    )
+    assert sd_res.status_code == 200
+    time.sleep(0.1)
+    assert client.get("/api/status").json()["overlay_type"] == "chart"

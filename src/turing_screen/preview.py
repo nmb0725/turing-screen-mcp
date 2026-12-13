@@ -76,6 +76,25 @@ class ControlRequest(BaseModel):
     auto_rotate: bool | None = None
 
 
+class HaChartSeriesRequest(BaseModel):
+    entity_id: str
+    label: str = ""
+    unit: str = ""
+    color: str = ""
+    decimals: int = 1
+
+
+class HaChartRequest(BaseModel):
+    title: str = "传感器趋势"
+    series: list[HaChartSeriesRequest] = Field(default_factory=list)
+    hours: float = Field(default=24.0, ge=0.5, le=168.0)
+    duration_sec: float = Field(default=30.0, ge=3.0, le=300.0)
+    status_entity_id: str | None = None
+    status_label: str = ""
+    toggle: bool = True
+    chart_key: str | None = None
+
+
 _INDEX_HTML = """<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -533,6 +552,77 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
             duration_sec=12.0,
         )
         return {"ok": True}
+
+    @app.post("/api/chart/ha")
+    def api_chart_ha(req: HaChartRequest) -> dict[str, object]:
+        try:
+            return runtime.show_ha_history_chart(
+                title=req.title,
+                series_specs=[s.model_dump() for s in req.series],
+                hours=req.hours,
+                duration_sec=req.duration_sec,
+                status_entity_id=req.status_entity_id,
+                status_label=req.status_label,
+                toggle=req.toggle,
+                chart_key=req.chart_key,
+                async_fetch=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sd/chart/ha")
+    def sd_chart_ha(
+        entity_id: str,
+        entity_id2: str = "",
+        title: str = "传感器趋势",
+        label1: str = "数值1",
+        unit1: str = "",
+        color1: str = "#FBBF24",
+        decimals1: int = 1,
+        label2: str = "数值2",
+        unit2: str = "",
+        color2: str = "#38BDF8",
+        decimals2: int = 0,
+        hours: float = 24.0,
+        duration_sec: float = 30.0,
+        status_entity_id: str = "",
+        status_label: str = "",
+        toggle: bool = True,
+        chart_key: str = "",
+    ) -> dict[str, object]:
+        specs: list[dict[str, object]] = [
+            {
+                "entity_id": entity_id,
+                "label": label1,
+                "unit": unit1,
+                "color": color1,
+                "decimals": decimals1,
+            }
+        ]
+        if entity_id2.strip():
+            specs.append(
+                {
+                    "entity_id": entity_id2,
+                    "label": label2,
+                    "unit": unit2,
+                    "color": color2,
+                    "decimals": decimals2,
+                }
+            )
+        try:
+            return runtime.show_ha_history_chart(
+                title=title,
+                series_specs=specs,
+                hours=hours,
+                duration_sec=duration_sec,
+                status_entity_id=status_entity_id or None,
+                status_label=status_label,
+                toggle=toggle,
+                chart_key=chart_key or None,
+                async_fetch=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Mount Streamable HTTP MCP server at /mcp (aligned with Stream Deck MCP http://127.0.0.1:29001/mcp)
     app.mount("/", mcp_subapp)

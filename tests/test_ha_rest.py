@@ -53,3 +53,35 @@ def test_ha_rest_collector_fetch_all():
         result = HaRestCollector(cfg).fetch_all()
 
     assert result == {"weather_desc": "阴", "pi_temp": "46.2"}
+
+
+def test_ha_rest_collector_fetch_history_and_state():
+    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    hist_resp = MagicMock()
+    hist_resp.json.return_value = [
+        [
+            {"entity_id": "sensor.rack_t", "state": "20.5", "last_changed": "2026-12-13T01:00:00Z"},
+            {"entity_id": "sensor.rack_t", "state": "unavailable", "last_changed": "2026-12-13T02:00:00Z"},
+            {"entity_id": "sensor.rack_t", "state": "20.1", "last_changed": "2026-12-13T00:30:00+00:00"},
+        ],
+        [
+            {"entity_id": "sensor.rack_h", "state": "55", "last_updated": "2026-12-13T01:30:00Z"},
+        ],
+    ]
+    state_resp = MagicMock()
+    state_resp.json.return_value = {"entity_id": "switch.rack_fan", "state": "off"}
+
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.get.side_effect = [hist_resp, state_resp]
+
+    with patch("turing_screen.collectors.ha_rest.httpx.Client", return_value=mock_client):
+        collector = HaRestCollector(cfg)
+        hist = collector.fetch_history(["sensor.rack_t", "sensor.rack_h"], hours=24.0)
+        fan = collector.fetch_entity_state("switch.rack_fan")
+
+    assert len(hist["sensor.rack_t"]) == 2
+    assert hist["sensor.rack_t"][0][1] == 20.1
+    assert hist["sensor.rack_t"][1][1] == 20.5
+    assert hist["sensor.rack_h"][0][1] == 55.0
+    assert fan == "off"

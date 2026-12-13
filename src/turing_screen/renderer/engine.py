@@ -7,12 +7,13 @@ import time
 
 from PIL import Image, ImageDraw, ImageOps
 
-from ..state import AppState, CardOverlay, ImageOverlay, NoticeOverlay
+from ..state import AppState, CardOverlay, ChartOverlay, ImageOverlay, NoticeOverlay
 from .config import AppConfig, PageConfig, SensorSlotConfig
 from .fonts import get_font
 from .widgets import (
     draw_card,
     draw_centered_text,
+    draw_dual_axis_time_chart,
     draw_progress_bar,
     draw_ring_gauge,
     draw_sparkline,
@@ -59,6 +60,8 @@ class PageRenderer:
             return self._render_notice_overlay(overlay, width, height)
         if isinstance(overlay, CardOverlay):
             return self._render_card_overlay(overlay, width, height)
+        if isinstance(overlay, ChartOverlay):
+            return self._render_chart_overlay(overlay, width, height)
 
         page = self._pages_by_id.get(state.active_page_id) or self.config.pages[0]
         if page.type == "overview":
@@ -668,5 +671,89 @@ class PageRenderer:
 
         if overlay.footer:
             draw.text((14, height - 24), overlay.footer[:54], font=get_font(12, bold=False), fill=parse_color(theme.text_muted))
+
+        return img
+
+    def _render_chart_overlay(self, overlay: ChartOverlay, width: int, height: int) -> Image.Image:
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        rem_txt = (
+            f"{max(0, int(round(overlay.expires_at - time.time())))}s"
+            if overlay.expires_at is not None
+            else "CHART"
+        )
+        draw_top_bar(
+            draw,
+            width,
+            overlay.title,
+            rem_txt,
+            theme,
+            badge_text="HA",
+            badge_color=parse_color(theme.ok),
+        )
+
+        visible_series = overlay.series[:2]
+        if visible_series:
+            font_lbl = get_font(11, bold=False)
+            font_val = get_font(22, bold=True)
+            font_unit = get_font(12, bold=False)
+            font_stat = get_font(11, bold=False)
+            muted = parse_color(theme.text_muted)
+            primary = parse_color(theme.text_primary)
+
+            if len(visible_series) == 1:
+                boxes = [(12, 34, width - 12, 84)]
+            else:
+                mid_gap = 12
+                half_w = (width - 24 - mid_gap) // 2
+                boxes = [
+                    (12, 34, 12 + half_w, 84),
+                    (12 + half_w + mid_gap, 34, width - 12, 84),
+                ]
+
+            for s, (x0, y0, x1, y1) in zip(visible_series, boxes):
+                scol = parse_color(s.color)
+                draw_card(draw, (x0, y0, x1, y1), theme, accent_color=scol)
+                draw.text((x0 + 14, y0 + 6), s.label[:14], font=font_lbl, fill=muted)
+
+                if s.points:
+                    vals = [v for _, v in s.points]
+                    cur_v = vals[-1]
+                    hi_v = max(vals)
+                    lo_v = min(vals)
+                    fmt = (lambda v, d=s.decimals: f"{round(v):.0f}" if d <= 0 else f"{v:.{d}f}")
+                    cur_str = fmt(cur_v)
+                    hi_str = f"高 {fmt(hi_v)}{s.unit}"
+                    lo_str = f"低 {fmt(lo_v)}{s.unit}"
+                else:
+                    cur_str = "--"
+                    hi_str = "高 --"
+                    lo_str = "低 --"
+
+                draw.text((x0 + 14, y0 + 20), cur_str, font=font_val, fill=primary)
+                if s.unit:
+                    vw, _ = text_size(draw, cur_str, font_val)
+                    draw.text((x0 + 17 + vw, y0 + 27), s.unit, font=font_unit, fill=scol)
+
+                hw, _ = text_size(draw, hi_str, font_stat)
+                lw, _ = text_size(draw, lo_str, font_stat)
+                draw.text((x1 - 10 - hw, y0 + 10), hi_str, font=font_stat, fill=muted)
+                draw.text((x1 - 10 - lw, y0 + 28), lo_str, font=font_stat, fill=muted)
+
+        chart_top = 90 if visible_series else 36
+        draw_card(draw, (12, chart_top, width - 12, 294), theme)
+        draw_dual_axis_time_chart(
+            draw,
+            (18, chart_top + 6, width - 18, 290),
+            visible_series,
+            overlay.start_ts,
+            overlay.end_ts,
+            theme,
+        )
+
+        if overlay.footer:
+            draw.text((14, 298), overlay.footer[:62], font=get_font(12, bold=False), fill=parse_color(theme.text_muted))
 
         return img

@@ -35,18 +35,22 @@
   - `homelab`（设备与机房：树莓派 CPU/磁盘、R3D 路由温度、GCP 流量/配额、弱电箱温度/门前功率）
   - `home_env`（家居环境：儿童房温湿度、干燥箱湿度、酒柜温度、博世洗衣机倒计时）
   - `night_clock`（极简夜钟页：纯黑低眩光大号时间 + 夜间核心温湿度）
-  - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`
+  - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`、`ChartOverlay`（双 Y 轴 HA 历史时序曲线插播，支持真实时间戳横轴、极值摘要卡、重复按压开关与附带状态如风扇开/关）
 - [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
-  - `collectors/ha_rest.py` 直接通过 HA `/api/states` 读取任意 `entity_id` / 嵌套属性（含 `sensor.pc1_status`、`sensor.raspinfo` 等），自动翻译中文天气；
-  - `integrations/mqtt_ha.py` 自动注册英文实体 `Backlight`（`light.<device_id>_backlight`）、`Display Page`（`select.<device_id>_page`）、`Clear Overlay`（`button.<device_id>_clear_overlay`）。
+  - `collectors/ha_rest.py` 直接通过 HA `/api/states` 与 `/api/history/period` 读取实时实体及历史时序（含 `sensor.pc1_status`、`sensor.raspinfo` 等），自动翻译中文天气；
+  - `integrations/mqtt_ha.py` 自动注册英文实体 `Backlight`（`light.<device_id>_backlight`）、`Display Page`（`select.<device_id>_page`）、`Clear Overlay`（`button.<device_id>_clear_overlay`），并订阅 `{prefix}/chart` 接收 HA 历史曲线请求。
 - [x] **内嵌 Streamable HTTP `/mcp` 端点（对齐 Stream Deck 8.0 MCP 形态）**：
   - `run_preview.py` 启动后在 `http://127.0.0.1:8765/mcp` 直接暴露 MCP（`mcp_config.json` 只需配置 `"url": "http://127.0.0.1:8765/mcp"`），同时保留 `scripts/run_mcp.py` `stdio` 代理模式。
 - [x] **自动重连与部署模板**：`app.py` 支持 USB 断线自动重连并恢复画面，提供 `deploy/com.turing.screen.plist.example` 与 `Dockerfile`。
 - [x] **Mac mini 实机与 Stream Deck XL 联调**：
   - 已在 Mac mini 上通过 `libusb` + `pyusb` 默认走 USB Bulk（`usb:1A86:5722`，免 `sudo`）跑通 `20%` 亮度真实 HA REST + MQTT 数据上屏；
-  - 已新增 `/api/sd/*` 静默后台 GET 接口，并在 Stream Deck XL 上新建独立 `Turing Screen` 配置文件（17 个按键覆盖切页、亮度/熄屏、专注/会议/状态卡片插播、清除插播与返回导航）。
+  - 已新增 `/api/sd/*` 静默后台 GET 接口，并在 Stream Deck XL 上新建独立 `Turing Screen` 配置文件（17 个按键覆盖切页、亮度/熄屏、专注/会议/状态卡片插播、清除插播与返回导航）；
+  - 已落地 `NMB` 主配置按键与 HA 双向联动：`弱电箱` 按键（`col 1, row 1`）保留实时温度显示，新增短按 `24h` / 长按 `72h` 温湿度双 Y 轴曲线（含风扇状态与再按关闭）；`儿童房` 按键（`col 2, row 1`）在树莓派 `/root/homeassistant/templates.yaml` 热重载新增原生模板实体 `sensor.kids_room_env`（备份 `/root/templates.yaml.bak-20261213`，未重启 `ha` 容器保持内存历史库）实现单键两行同时显示温度+湿度，并同样支持短按 `24h` / 长按 `72h` 曲线。
 
 ### 待完成（仅剩可选收尾）
+- [ ] **（可选）门前摄像头抓拍上屏**：
+  - 已核实现状：门前 `摄像机 N1`（`xiaovv.camera.fjcam6`，`did: 1176931334`，`192.168.31.46`，设置无 RTSP）与异地备用 `小米智能摄像机 3 3K`（`xiaomi.camera.069a03`，`did: 1192036279`，`192.168.50.45`）在 `xiaomi_home v0.5.0` 下仅提供控制项与移动/人形事件（无 `camera.*` 实体）；`xiaomi_miot v1.1.6` 需保留门外插座 `chuangmi.plug.v3`（`119949955`）以获取实时瓦数，但其对 `fjcam6` 免费云存抓拍/分片（`FREE_HOME_SUR_DEFAULT_STORE_ID`）返回 `500` / `x-xiaomi-status-code: 400` 无法解图。
+  - 后续路线：优先在 HACS 尝试 `Kosztyk/xiaomi_camera_native`（局域网 CS2/MISS P2P 按需抓拍、空闲断开、不转码对 Pi 4B 负载极低）；若 `fjcam6` 不兼容则用 `miiot/micam`（基础版无 GPU Miloco + go2rtc，可部署在 Mac mini 零占用 Pi）；或先直接用 `xiaomi_home` 门前画面变动事件触发小屏文字提醒。
 - [ ] **启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）
 - [ ] **（可选）Mac 息屏/睡眠联动熄屏**：监听 macOS 息屏与睡眠事件，同步关闭图灵小屏与 Stream Deck XL 背光
 - [ ] **（可选）注册 MCP 客户端**：将 `http://127.0.0.1:8765/mcp` 挂载到日常使用的 AI 客户端
@@ -107,13 +111,13 @@ flowchart TD
 | [src/turing_screen/discovery.py](../src/turing_screen/discovery.py) | 跨平台串口扫描（优先匹配 `VID=0x1A86, PID=0x5722` 及 `USB35INCHIPSV2` 标记） |
 | [src/turing_screen/framebuffer.py](../src/turing_screen/framebuffer.py) | 16×16 瓦片 `DirtyRectTracker`，行列合并脏矩形 |
 | [src/turing_screen/driver.py](../src/turing_screen/driver.py) | 线程安全 `TuringScreen` 驱动，含 `255` 冷启动序列、CDC 分包与大面积合并全刷 |
-| [src/turing_screen/state.py](../src/turing_screen/state.py) | 线程安全 `AppState`（系统指标、历史趋势、传感器键值、页面与插播过期控制） |
+| [src/turing_screen/state.py](../src/turing_screen/state.py) | 线程安全 `AppState`（系统指标、历史趋势、传感器键值、页面与插播过期控制、`ChartOverlay`） |
 | [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS/Windows/Linux 自适应根磁盘路径与网络速率） |
-| [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states` 实体直连轮询器（支持属性提取、缩放、中文天气翻译） |
-| [src/turing_screen/integrations/mqtt_ha.py](../src/turing_screen/integrations/mqtt_ha.py) | HA MQTT Discovery 自动注册（`light`/`select`/`button`）与通知/卡片/图片主题订阅 |
-| [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（双机主屏/机房/家居/夜钟与动态卡片） |
+| [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states` 与 `/api/history/period` 直连采集器（属性提取、缩放、中文天气、历史曲线） |
+| [src/turing_screen/integrations/mqtt_ha.py](../src/turing_screen/integrations/mqtt_ha.py) | HA MQTT Discovery 自动注册（`light`/`select`/`button`）与通知/卡片/曲线/图片主题订阅 |
+| [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（双机主屏/机房/家居/夜钟、动态卡片与双 Y 轴历史曲线） |
 | [src/turing_screen/app.py](../src/turing_screen/app.py) | `DisplayRuntime` 主运行时（采集、HA/MQTT 联动、PNG 预览缓存与 USB 自动重连） |
-| [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/api/*` 推图控制接口及内嵌 `/mcp` 端点 |
+| [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/api/*` 与 `/api/sd/*` 控制及曲线接口、内嵌 `/mcp` 端点 |
 | [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 10 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
 | [scripts/selftest.py](../scripts/selftest.py) | 硬件自检脚本（彩条、边框、亮度、息屏、脏矩形基准测试） |
 | [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`） |
