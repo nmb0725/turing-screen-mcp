@@ -118,3 +118,31 @@ def test_embedded_streamable_http_mcp_endpoint():
         tools = {t["name"] for t in list_resp.json()["result"]["tools"]}
         assert "screen_render_card" in tools
         assert "screen_get_preview" in tools
+
+
+def test_stream_deck_get_endpoints():
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+
+    assert client.get("/api/sd/page/next").json()["active_page_id"] == "homelab"
+    assert client.get("/api/sd/page/overview").json()["active_page_id"] == "overview"
+    assert client.get("/api/sd/page/nonexistent").status_code == 404
+
+    assert client.get("/api/sd/power/toggle").json()["screen_on"] is False
+    assert client.get("/api/sd/power/on").json()["screen_on"] is True
+    assert client.get("/api/sd/power/invalid").status_code == 400
+
+    assert client.get("/api/sd/brightness/down").json()["brightness"] == 35
+    assert client.get("/api/sd/brightness/20").json()["brightness"] == 20
+    assert client.get("/api/sd/brightness/up").json()["brightness"] == 35
+    assert client.get("/api/sd/brightness/999").status_code == 400
+
+    assert client.get("/api/sd/notify?title=ON%20AIR&body=Focus&level=warn&duration_sec=10").status_code == 200
+    assert client.get("/api/status").json()["overlay_type"] == "notice"
+
+    assert client.get("/api/sd/card/status").status_code == 200
+    assert client.get("/api/status").json()["overlay_type"] == "card"
+
+    assert client.get("/api/sd/overlay/clear").status_code == 200
+    assert client.get("/api/status").json()["overlay_active"] is False
