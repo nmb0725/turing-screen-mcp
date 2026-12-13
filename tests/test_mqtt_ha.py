@@ -34,9 +34,19 @@ def test_build_discovery_messages():
     assert "homeassistant/button/desk_35/clear_overlay/config" in msgs
 
     light = msgs["homeassistant/light/desk_35/backlight/config"]
+    assert light["name"] == "Backlight"
+    assert light["default_entity_id"] == "light.desk_35_backlight"
     assert light["brightness_scale"] == 100
     assert light["command_topic"] == "turing_screen/desk/backlight/set"
-    assert msgs["homeassistant/select/desk_35/page/config"]["options"] == ["overview", "system", "night_clock"]
+
+    select = msgs["homeassistant/select/desk_35/page/config"]
+    assert select["name"] == "Display Page"
+    assert select["default_entity_id"] == "select.desk_35_page"
+    assert select["options"] == ["overview", "system", "night_clock"]
+
+    btn = msgs["homeassistant/button/desk_35/clear_overlay/config"]
+    assert btn["name"] == "Clear Overlay"
+    assert btn["default_entity_id"] == "button.desk_35_clear_overlay"
 
 
 def test_mqtt_bridge_handle_messages():

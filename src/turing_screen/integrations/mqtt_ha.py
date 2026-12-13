@@ -52,7 +52,8 @@ def build_discovery_messages(cfg: MqttConfig, page_ids: list[str]) -> list[tuple
     avail = f"{prefix}/availability"
 
     light_cfg = {
-        "name": "背光与亮度",
+        "name": "Backlight",
+        "default_entity_id": f"light.{dev_id}_backlight",
         "unique_id": f"{dev_id}_backlight",
         "command_topic": f"{prefix}/backlight/set",
         "state_topic": f"{prefix}/backlight/state",
@@ -65,7 +66,8 @@ def build_discovery_messages(cfg: MqttConfig, page_ids: list[str]) -> list[tuple
         "device": device_block,
     }
     select_cfg = {
-        "name": "显示页面",
+        "name": "Display Page",
+        "default_entity_id": f"select.{dev_id}_page",
         "unique_id": f"{dev_id}_page",
         "command_topic": f"{prefix}/page/set",
         "state_topic": f"{prefix}/page/state",
@@ -74,7 +76,8 @@ def build_discovery_messages(cfg: MqttConfig, page_ids: list[str]) -> list[tuple
         "device": device_block,
     }
     clear_btn_cfg = {
-        "name": "清除插播",
+        "name": "Clear Overlay",
+        "default_entity_id": f"button.{dev_id}_clear_overlay",
         "unique_id": f"{dev_id}_clear_overlay",
         "command_topic": f"{prefix}/overlay/clear",
         "payload_press": "PRESS",

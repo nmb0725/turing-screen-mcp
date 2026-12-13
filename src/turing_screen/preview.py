@@ -443,6 +443,97 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
             runtime.state.auto_rotate = req.auto_rotate
         return runtime.state.snapshot_status()
 
+    # Silent GET endpoints for Elgato Stream Deck native Website (openInBrowser=false) actions
+    @app.get("/api/sd/page/{page_id}")
+    def sd_page(page_id: str) -> dict[str, object]:
+        if page_id == "next":
+            active = runtime.next_page()
+        else:
+            try:
+                active = runtime.set_page(page_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "active_page_id": active}
+
+    @app.get("/api/sd/power/{action}")
+    def sd_power(action: str) -> dict[str, object]:
+        act = action.strip().lower()
+        if act == "on":
+            on = runtime.set_power(True)
+        elif act == "off":
+            on = runtime.set_power(False)
+        elif act == "toggle":
+            on = runtime.set_power(not runtime.state.screen_on)
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported power action: {action}")
+        return {"ok": True, "screen_on": on}
+
+    @app.get("/api/sd/brightness/{level}")
+    def sd_brightness(level: str) -> dict[str, object]:
+        lv = level.strip().lower()
+        if lv == "up":
+            val = runtime.set_brightness(min(100, runtime.state.brightness + 15))
+        elif lv == "down":
+            val = runtime.set_brightness(max(5, runtime.state.brightness - 15))
+        else:
+            try:
+                num = int(lv)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid brightness level: {level}") from exc
+            if not 0 <= num <= 100:
+                raise HTTPException(status_code=400, detail=f"Brightness out of range 0..100: {num}")
+            val = runtime.set_brightness(num)
+        return {"ok": True, "brightness": val}
+
+    @app.get("/api/sd/overlay/clear")
+    def sd_clear_overlay() -> dict[str, bool]:
+        runtime.clear_overlay()
+        return {"ok": True}
+
+    @app.get("/api/sd/notify")
+    def sd_notify(
+        title: str = "Stream Deck",
+        body: str = "",
+        level: str = "info",
+        duration_sec: float = 10.0,
+    ) -> dict[str, bool]:
+        runtime.show_notice(
+            title=title,
+            body=body,
+            level=level,
+            duration_sec=max(1.0, min(300.0, float(duration_sec))),
+        )
+        return {"ok": True}
+
+    @app.get("/api/sd/card/status")
+    def sd_card_status() -> dict[str, bool]:
+        st = runtime.state.snapshot_status()
+        sys_info = st.get("system", {})
+        sensors = st.get("sensors", {})
+        items = [
+            CardItem(label="Mac CPU", value=str(sys_info.get("cpu_percent", "--")), unit="%"),
+            CardItem(label="Mac 内存", value=str(sys_info.get("mem_percent", "--")), unit="%"),
+            CardItem(
+                label="PC1 负载",
+                value=f"{sensors.get('pc1_cpu', '--')}/{sensors.get('pc1_gpu', '--')}",
+                unit="%",
+            ),
+            CardItem(
+                label="室外天气",
+                value=f"{sensors.get('weather_temp', '--')}° {sensors.get('weather_desc', '--')}",
+                unit="",
+            ),
+            CardItem(label="儿童房", value=str(sensors.get("kids_temp", "--")), unit="°C"),
+            CardItem(label="弱电箱", value=str(sensors.get("rack_temp", "--")), unit="°C"),
+        ]
+        runtime.show_card(
+            title="桌面状态速览",
+            items=items,
+            footer="Triggered by Stream Deck",
+            duration_sec=12.0,
+        )
+        return {"ok": True}
+
     # Mount Streamable HTTP MCP server at /mcp (aligned with Stream Deck MCP http://127.0.0.1:29001/mcp)
     app.mount("/", mcp_subapp)
     return app

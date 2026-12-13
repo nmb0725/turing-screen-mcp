@@ -38,13 +38,18 @@
   - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`
 - [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
   - `collectors/ha_rest.py` 直接通过 HA `/api/states` 读取任意 `entity_id` / 嵌套属性（含 `sensor.pc1_status`、`sensor.raspinfo` 等），自动翻译中文天气；
-  - `integrations/mqtt_ha.py` 自动注册背光 `light`、切页 `select`、清除插播 `button`。
+  - `integrations/mqtt_ha.py` 自动注册英文实体 `Backlight`（`light.<device_id>_backlight`）、`Display Page`（`select.<device_id>_page`）、`Clear Overlay`（`button.<device_id>_clear_overlay`）。
 - [x] **内嵌 Streamable HTTP `/mcp` 端点（对齐 Stream Deck 8.0 MCP 形态）**：
   - `run_preview.py` 启动后在 `http://127.0.0.1:8765/mcp` 直接暴露 MCP（`mcp_config.json` 只需配置 `"url": "http://127.0.0.1:8765/mcp"`），同时保留 `scripts/run_mcp.py` `stdio` 代理模式。
 - [x] **自动重连与部署模板**：`app.py` 支持 USB 断线自动重连并恢复画面，提供 `deploy/com.turing.screen.plist.example` 与 `Dockerfile`。
+- [x] **Mac mini 实机与 Stream Deck XL 联调**：
+  - 已在 Mac mini 上通过 `libusb` + `pyusb` 默认走 USB Bulk（`usb:1A86:5722`，免 `sudo`）跑通 `20%` 亮度真实 HA REST + MQTT 数据上屏；
+  - 已新增 `/api/sd/*` 静默后台 GET 接口，并在 Stream Deck XL 上新建独立 `Turing Screen` 配置文件（17 个按键覆盖切页、亮度/熄屏、专注/会议/状态卡片插播、清除插播与返回导航）。
 
-### 待完成（仅剩 Mac mini 上机收尾）
-- [ ] **Mac mini 迁移实测**：在 Mac mini 上安装依赖、跑通 `pytest` 与 `/dev/cu.usbmodem*` 实机测试、启用 `launchd` 开机自启，并将 Stream Deck 按键与 MCP 客户端挂载到小屏。
+### 待完成（仅剩可选收尾）
+- [ ] **启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）
+- [ ] **（可选）Mac 息屏/睡眠联动熄屏**：监听 macOS 息屏与睡眠事件，同步关闭图灵小屏与 Stream Deck XL 背光
+- [ ] **（可选）注册 MCP 客户端**：将 `http://127.0.0.1:8765/mcp` 挂载到日常使用的 AI 客户端
 
 ---
 
