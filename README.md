@@ -4,6 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/nmb0725/turing-screen-mcp)](https://github.com/nmb0725/turing-screen-mcp/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+![Author](https://img.shields.io/badge/author-NMB-7c3aed)
 
 English | [简体中文](README.zh-CN.md)
 
