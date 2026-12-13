@@ -29,14 +29,14 @@
 - [x] **串口协议逆向与官方校对**：完整还原并核验 [protocol.md](protocol.md)，包含官方 `255` 冷启动探测与唤醒序列。
 - [x] **跨平台底层串口驱动**：自动串口发现（`VID=0x1A86`, `PID=0x5722` + `V2` 识别）、线程安全控制、16×16 网格脏矩形追踪、纯 Python 无 `numpy` 的 `RGB565 LE` 编码、以及 **>60% / >12 块脏矩形自动合并单帧全刷提速**。
 - [x] **真机硬件问题排查与修复**：已在 Windows `COM4` 实机上发现并彻底解决 **USB CDC 64 字节包边界 29 像素错位** 与 **桌面支架 180° 倒置（修正为 `reverse_landscape`）** 两个底层坑。
-- [x] **跨平台系统采集器**：基于 `psutil` 采集主机名、OS 平台、CPU/内存/磁盘、网络上下行速率与运行时长（兼容 macOS / Windows / Linux）。
+- [x] **跨平台系统采集器**：基于 `psutil` 采集主机名、OS 平台、CPU（全平台统一 `cpu_percent`）、**平台自适应内存**（`sample_platform_memory()`：macOS 读 `vm_stat` 对齐活动监视器 `App + Wired + Compressed`，Windows 对齐任务管理器 `psutil`，Linux/树莓派按 `MemAvailable` 排除可回收缓存）、磁盘、网络上下行速率与运行时长。
 - [x] **YAML 声明式多页面渲染引擎（定位为 Stream Deck 扩展屏）**：
-  - `desk_home`（**方案 C · 默认主页**）：去顶栏释放顶部空间（仅 HA 断连时浮出黄色 `OFFLINE` 角标），大号 `100pt` `HH:MM` 无秒时钟 + `20pt` 日期星期 + `38pt` 当前温度与 `16pt` 粗体 `weather.forecast_wo_de_jia` 3 日预报 + 大字智能底栏（常态显示 `26pt` **干燥箱湿度 + 酒柜上/中/底三层纯温度（不显示酒柜湿度）**；有活跃电器或超阈值告警时左侧显示 `16pt` 高亮大字提醒 pill，右侧按剩余空间以 `15pt`/`22pt` 补位干燥箱湿度与酒柜三层纯温度；支持自动同步 HA `friendly_name` 与 `label:` 手动覆盖）；
-  - `event_feed`（**方案 4 · 近期动态**）：去顶栏，左上 `54pt` 时钟与室外天气 + 右上最新 1 条焦点大卡（`19–21pt` 粗体 + 详情）+ 下方 3 条 `18–19pt` 大字历史时间线（门前移动、风扇启停、洗衣完成等）；
-  - `now_playing`（**方案 1 · 网易云正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；通过常驻 Apple 签名 `/usr/bin/swift` 读取 `MediaRemote` 实时播放状态与只读 `sqlite_storage.sqlite3` 专辑封面；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页）；
+  - `desk_home`（**方案 C · 默认主页**）：去顶栏释放顶部空间（仅 HA 断连时浮出黄色 `OFFLINE` 角标），大号 `100pt` `HH:MM` 无秒时钟 + `20pt` 日期星期 + `38pt` 当前温度与 `16pt` 粗体 `weather.forecast_wo_de_jia` 3 日预报 + 大字智能底栏（常态 4 格与活跃提醒右侧补位统一显示 **干燥箱湿度 + 酒柜中层温度 `wine_mid_temp`（与干燥箱同主色 `theme.accent`）+ 本机 CPU + 本机内存**；有活跃电器或超阈值告警时左侧显示 `16pt` 高亮大字提醒 pill；支持自动同步 HA `friendly_name` 与 `label:` 手动覆盖）；
+  - `event_feed`（**方案 4 · 近期动态**）：去顶栏，左上 `54pt` 时钟与室外天气 + 右上最新 1 条焦点大卡（`19–21pt` 粗体 + 详情）+ 下方 3 条 `18–19pt` 大字历史时间线（已按 `(entity_id, title)` 跨分钟去重，如运行中的洗衣机仅保留最新剩余时间那一条）；
+  - `now_playing`（**方案 1 · 网易云正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；通过常驻 Apple 签名 `/usr/bin/swift` 读取 `MediaRemote` 实时播放状态与只读 `sqlite_storage.sqlite3` 专辑封面；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页；`/api/sd/page/toggle` 支持在音乐自动覆盖主页时在 `now_playing` ↔ `event_feed` ↔ `desk_home` 间智能轮切）；
   - `night_clock`（极简夜钟页 **方案 1**：纯黑低眩光 `124pt` 极简超大号冷灰蓝时钟 + 日期星期 + 底部无框单行室外天气/温度/湿度），同时向后兼容 `overview` / `homelab` / `home_env` 页面类型；
   - **30s 静默事件唤醒机制**：默认轮询调整为 `30s`（天气预报 30 分钟），无像素变化跳过 USB 发送，Stream Deck 按键/MQTT 插播与插播到期倒计时精准唤醒，延迟零妥协；
-  - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏）、`ChartOverlay`（双 Y 轴 HA 历史时序曲线插播，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带状态如风扇开/关，以及智能最小 Y 轴跨度 `min_span`：`≥35°C` 设备温度 ≥12°C、室温 ≥8°C、湿度 ≥15%、内存 ≥120MB，支持单曲线覆盖，避免小幅波动被拉满跳动）
+  - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏）、`ChartOverlay`（双/三曲线 HA 历史时序插播，严格按调用方传入的 `color` 参数原样绘制曲线不做强行转色，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带双开关状态如 `USB:开 | 插座:关`，以及智能最小 Y 轴跨度 `min_span` 与 `phosphor`/`inverted`/`dark` 配色切换）
 - [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
   - `collectors/ha_rest.py` 直接通过 HA `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 读取实时实体、历史时序及摄像头抓拍字节（`fetch_camera_snapshot`，含 `sensor.pc1_status`、`sensor.raspinfo` 等），自动翻译中文天气；
   - `integrations/mqtt_ha.py` 自动注册英文实体 `Backlight`（`light.<device_id>_backlight`）、`Display Page`（`select.<device_id>_page`）、`Clear Overlay`（`button.<device_id>_clear_overlay`），并订阅 `{prefix}/chart`（历史曲线）与 `{prefix}/camera`（摄像头抓拍）。
@@ -55,7 +55,7 @@
   - **命名规范**：所有 HA 实体 ID、自动化 ID、MQTT 主题及代码标识符一律使用英文，禁止拼音。
   - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）与图表配色切换（`screen_set_chart_theme`），共 13 个 `screen_*` 工具。
 
-- [x] **Mac 息屏/睡眠联动熄屏**：通过 `collectors/sleep_macos.py`（`/usr/bin/swift` 监听 `NSWorkspace` 息屏/睡眠/唤醒 + `CGDisplayIsAsleep` 兜底，`display.sleep_with_host: true`）在 Mac 息屏/休眠时自动熄屏，唤醒时仅恢复此前自动关闭的背光
+- [x] **Mac 息屏/睡眠联动熄屏**：通过 `collectors/sleep_macos.py`（`/usr/bin/swift` 监听 `NSWorkspace` 息屏/睡眠/唤醒 + `CGDisplayIsAsleep` 兜底，`display.sleep_with_host: true`）在 Mac 息屏/休眠时先推整屏纯黑帧（`to_black()` + `_tracker.reset()`）再执行 `screen_off()` 关闭背光并停刷，唤醒时仅恢复此前自动关闭的背光并强制整屏重绘
 - [x] **注册 MCP 到 Antigravity**：已将 `http://127.0.0.1:8765/mcp` 挂载至 `~/.gemini/config/mcp_config.json`（`turing-screen`）
 - [x] **macOS 应用程序手动启动器**：新增 `deploy/macos/TuringScreenApp.swift` 与 `scripts/install_macos_app.sh`，生成 `/Applications/Turing Screen.app` 菜单栏应用（手动点击启动、单实例防冲突、状态/预览/启停/重启/查看及清空日志），默认抑制 `uvicorn`/`httpx` 常规访问轮询刷屏（可通过 `--verbose` 恢复），并将 `~/Library/Logs/turing-screen.log` 实时截断限制在 `<= 500,000` 字节（500 KB）以内
 
@@ -119,7 +119,7 @@ flowchart TD
 | [src/turing_screen/framebuffer.py](../src/turing_screen/framebuffer.py) | 16×16 瓦片 `DirtyRectTracker`，行列合并脏矩形 |
 | [src/turing_screen/driver.py](../src/turing_screen/driver.py) | 线程安全 `TuringScreen` 驱动，含 `255` 冷启动序列、CDC 分包与大面积合并全刷 |
 | [src/turing_screen/state.py](../src/turing_screen/state.py) | 线程安全 `AppState`（系统指标、历史趋势、传感器键值、页面与插播过期控制、`ImageOverlay.overlay_key`、`ChartOverlay`） |
-| [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS/Windows/Linux 自适应根磁盘路径与网络速率） |
+| [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS `vm_stat` / Windows `psutil` / Linux `MemAvailable` 自适应内存口径与磁盘/网络速率） |
 | [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连采集器（属性提取、缩放、中文天气、历史曲线、摄像头抓拍） |
 | [src/turing_screen/collectors/media_macos.py](../src/turing_screen/collectors/media_macos.py) | macOS `MediaRemote` 播放状态 + 网易云音乐只读 `sqlite_storage.sqlite3` 专辑封面采集器 |
 | [src/turing_screen/collectors/sleep_macos.py](../src/turing_screen/collectors/sleep_macos.py) | macOS `NSWorkspace` + `CGDisplayIsAsleep` 息屏/睡眠/唤醒监听模块 |
@@ -135,7 +135,7 @@ flowchart TD
 | [deploy/macos/TuringScreenApp.swift](../deploy/macos/TuringScreenApp.swift) | macOS 手动点击启动菜单栏 App 源码（含 500 KB 日志自动截断） |
 | [scripts/install_macos_app.sh](../scripts/install_macos_app.sh) | 编译生成图标并安装 `/Applications/Turing Screen.app` 的脚本 |
 | [Dockerfile](../Dockerfile) | 轻量 Python 3.12 容器构建模板（可选树莓派/Linux 部署） |
-| [tests/](../tests/) | 10 个测试模块（50 条用例）：`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py` |
+| [tests/](../tests/) | 11 个测试模块（57 条用例）：`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py`、`test_system.py` |
 
 ---
 
@@ -160,6 +160,9 @@ flowchart TD
    - **解决**：`transport: auto` 在 macOS 下默认优先走 **`libusb` + `pyusb` 直写 USB Bulk OUT 端点 `0x03`**（`claim_interface(1)`，免 `sudo`，`4096 B` 对齐分块），已在 Mac mini 真机 `20%` 亮度实测完全清晰（全帧 ~1.93s，脏矩形平均 ~101ms）。
 7. **Type-C to Type-C 直连不通**
    - 图灵 3.5 寸小屏 Type-C 母座通常缺 5.1kΩ CC 下拉电阻，直插 Mac mini C 口无反应；需改用 **USB-A to C 数据线**经由带 USB-A 口的 Hub 或显示器 Hub 连接。
+8. **横屏下硬件 `TO_BLACK (103)` / `CLEAR (102)` 仅清左侧 `320×320` 区域**
+   - **现象**：在 `REVERSE_LANDSCAPE`（`480×320`）下单独下发 6 字节 `Command.TO_BLACK (103)`，右侧 `160px` 会残留原画面。
+   - **解决**：`driver.py` 中的 `to_black()` 与 `clear_white()` 已改为推送整屏 `480×320` 纯黑/纯白 `DISPLAY_BITMAP` 帧并调用 `self._tracker.reset()` 重置脏矩形缓存，已由 `tests/test_driver.py` 锁定回归。
 
 ### 4.2 实测性能基准（Windows `COM4` `USB35INCHIPSV2`）
 - **整帧全刷（480×320）**：`307,206 bytes`，约 `2.0s`

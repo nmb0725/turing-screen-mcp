@@ -45,6 +45,28 @@ def _metric_color(percent: float, theme) -> tuple[int, int, int]:
     return parse_color(theme.accent)
 
 
+def _fit_wrapped_lines(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    sizes: tuple[int, ...],
+    max_width: float,
+    max_lines: int,
+    *,
+    bold: bool = True,
+):
+    """Pick the largest font size in `sizes` whose wrapped lines fit without undue truncation."""
+    raw = str(text or "")
+    compact_len = len(raw.replace(" ", ""))
+    for sz in sizes:
+        font = get_font(sz, bold=bold)
+        lines = wrap_text(draw, raw, font, max_width, max_lines=max_lines)
+        full_len = sum(len(line) for line in lines)
+        if full_len >= compact_len - 2 or sz == sizes[-1]:
+            return font, sz, lines
+    font = get_font(sizes[-1], bold=bold)
+    return font, sizes[-1], wrap_text(draw, raw, font, max_width, max_lines=max_lines)
+
+
 def _truncate_text_to_width(draw: ImageDraw.ImageDraw, text: str, font, max_width: float) -> str:
     """Truncate text cleanly with an ellipsis so long HA friendly names fit within fixed slots."""
     raw = str(text or "")
@@ -99,7 +121,7 @@ class PageRenderer:
 
         page = self._pages_by_id.get(state.active_page_id) or self.config.pages[0]
         if page.type == "desk_home":
-            if state.media_auto_active and self.config.media.auto_switch:
+            if state.media_auto_active and not state.media_auto_suppressed and self.config.media.auto_switch:
                 return self._render_now_playing_page(page, state, dt, width, height, auto_mode=True)
             return self._render_desk_home_page(page, state, dt, width, height)
         if page.type == "event_feed":
@@ -618,37 +640,62 @@ class PageRenderer:
             accent = parse_color(theme.accent)
             tag = "远程通知"
 
-        card = (22, 24, width - 22, height - 24)
-        draw.rounded_rectangle(card, radius=14, fill=parse_color(theme.card_bg), outline=accent, width=2)
-        # Header banner inside card
-        draw.rounded_rectangle((24, 26, width - 24, 68), radius=12, fill=accent)
-        draw.rectangle((24, 52, width - 24, 68), fill=accent)
+        # Option 1: full-bleed card with 8px left accent bar, 34pt title, 23pt body, and countdown progress strip
+        draw_card(draw, (10, 10, width - 10, height - 10), theme, accent_color=accent, radius=12)
 
-        font_tag = get_font(16, bold=True)
-        draw.text((40, 36), tag, font=font_tag, fill=(11, 16, 32))
+        f_tag = get_font(17, bold=True)
+        tw_tag, _ = text_size(draw, tag, f_tag)
+        pill_x0, pill_y0 = 30, 24
+        pill_x1 = pill_x0 + tw_tag + 26
+        pill_y1 = pill_y0 + 34
+        draw.rounded_rectangle((pill_x0, pill_y0, pill_x1, pill_y1), radius=10, fill=accent)
+        draw_centered_text(draw, (pill_x0 + pill_x1) / 2, (pill_y0 + pill_y1) / 2, tag, f_tag, (11, 16, 32))
 
-        if overlay.expires_at is not None:
-            rem = max(0, int(round(overlay.expires_at - time.time())))
-            rem_txt = f"{rem}s 后恢复"
-            rw, _ = text_size(draw, rem_txt, get_font(13, bold=True))
-            draw.text((width - 40 - rw, 38), rem_txt, font=get_font(13, bold=True), fill=(11, 16, 32))
+        now_ts = time.time()
+        has_expiry = overlay.expires_at is not None
+        if has_expiry:
+            rem = max(0, int(round(overlay.expires_at - now_ts)))
+            f_rem = get_font(24, bold=True)
+            f_rem_sub = get_font(14, bold=True)
+            rem_num = f"{rem}s"
+            sub_txt = "后恢复"
+            sw, _ = text_size(draw, sub_txt, f_rem_sub)
+            draw_text_exact(draw, width - 26, 43, sub_txt, f_rem_sub, parse_color(theme.text_muted), anchor="rm")
+            draw_text_exact(draw, width - 26 - sw - 6, 42, rem_num, f_rem, accent, anchor="rm")
 
-        font_title = get_font(24, bold=True)
-        font_body = get_font(18, bold=False)
+        draw.line((30, 72, width - 26, 72), fill=parse_color(theme.card_border), width=1)
 
-        title_lines = wrap_text(draw, overlay.title, font_title, width - 84, max_lines=2)
+        max_text_w = float(width - 58)
+        f_title, sz_title, title_lines = _fit_wrapped_lines(
+            draw, overlay.title, (34, 30, 26), max_text_w, max_lines=2, bold=True
+        )
         ty = 86
+        line_step_t = sz_title + 8
         for line in title_lines:
-            draw.text((40, ty), line, font=font_title, fill=parse_color(theme.text_primary))
-            ty += 32
+            draw_text_exact(draw, 30, ty, line, f_title, parse_color(theme.text_primary), anchor="lt")
+            ty += line_step_t
 
-        draw.line((40, ty + 6, width - 40, ty + 6), fill=parse_color(theme.card_border), width=1)
-
-        body_lines = wrap_text(draw, overlay.body, font_body, width - 84, max_lines=5)
-        by = ty + 20
+        max_body_lines = 3 if len(title_lines) <= 2 else 2
+        f_body, sz_body, body_lines = _fit_wrapped_lines(
+            draw, overlay.body, (23, 21, 19), max_text_w, max_lines=max_body_lines, bold=False
+        )
+        by = ty + 10
+        body_bottom_limit = 278 if has_expiry else 298
+        line_step_b = sz_body + 10
         for line in body_lines:
-            draw.text((40, by), line, font=font_body, fill=parse_color(theme.text_muted))
-            by += 26
+            if by + sz_body > body_bottom_limit:
+                break
+            draw_text_exact(draw, 30, by, line, f_body, parse_color("#CBD5E1"), anchor="lt")
+            by += line_step_b
+
+        if has_expiry:
+            bar_x0, bar_y0, bar_x1, bar_y1 = 30, 288, width - 26, 296
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=4, fill=parse_color(theme.track_bg))
+            rem_f = max(0.0, overlay.expires_at - now_ts)
+            total_f = overlay.duration_sec if (overlay.duration_sec and overlay.duration_sec > 0) else max(rem_f, 1.0)
+            ratio = max(0.0, min(1.0, rem_f / total_f))
+            fill_x1 = max(bar_x0 + 8, int(bar_x0 + (bar_x1 - bar_x0) * ratio))
+            draw.rounded_rectangle((bar_x0, bar_y0, fill_x1, bar_y1), radius=4, fill=accent)
 
         return img
 
@@ -656,24 +703,58 @@ class PageRenderer:
         theme = self.config.theme
         canvas = Image.new("RGB", (width, height), (0, 0, 0))
         has_bar = bool(overlay.caption or overlay.expires_at is not None)
-        bar_h = 30 if has_bar else 0
+        if not has_bar:
+            fitted = ImageOps.contain(overlay.image, (width, height), method=Image.Resampling.LANCZOS)
+            canvas.paste(fitted, ((width - fitted.width) // 2, (height - fitted.height) // 2))
+            return canvas
+
+        # Option 3: 50px bold top bar + 16:9 zero-crop image below
+        bar_h = 50
         avail_h = max(1, height - bar_h)
         fitted = ImageOps.contain(overlay.image, (width, avail_h), method=Image.Resampling.LANCZOS)
         ox = (width - fitted.width) // 2
-        oy = (avail_h - fitted.height) // 2
+        oy = bar_h + (avail_h - fitted.height) // 2
         canvas.paste(fitted, (ox, oy))
 
-        if has_bar:
-            draw = ImageDraw.Draw(canvas)
-            draw.rectangle((0, height - bar_h, width - 1, height - 1), fill=parse_color(theme.top_bar_bg))
-            font_sm = get_font(13, bold=False)
-            if overlay.caption:
-                draw.text((12, height - 23), overlay.caption[:44], font=font_sm, fill=parse_color(theme.text_primary))
-            if overlay.expires_at is not None:
-                rem = max(0, int(round(overlay.expires_at - time.time())))
-                rem_txt = f"{rem}s"
-                rw, _ = text_size(draw, rem_txt, font_sm)
-                draw.text((width - rw - 12, height - 23), rem_txt, font=font_sm, fill=parse_color(theme.accent))
+        draw = ImageDraw.Draw(canvas)
+        is_cam = overlay.overlay_key.startswith("camera:") or any(
+            k in overlay.caption for k in ("门前", "摄像", "抓拍", "CAM")
+        )
+        badge = "CAM" if is_cam else "IMG"
+        bar_accent = parse_color(theme.warn if is_cam else theme.accent)
+
+        draw.rectangle((0, 0, width - 1, bar_h - 1), fill=parse_color(theme.top_bar_bg))
+        draw.line((0, bar_h, width - 1, bar_h), fill=bar_accent, width=2)
+
+        f_badge = get_font(15, bold=True)
+        bw, _ = text_size(draw, badge, f_badge)
+        bx0, by0, bx1, by1 = 12, 11, 12 + bw + 18, bar_h - 11
+        draw.rounded_rectangle((bx0, by0, bx1, by1), radius=8, fill=bar_accent)
+        draw_centered_text(draw, (bx0 + bx1) / 2, bar_h / 2, badge, f_badge, (11, 16, 32))
+
+        right_bound = width - 12
+        if overlay.expires_at is not None:
+            rem = max(0, int(round(overlay.expires_at - time.time())))
+            rem_txt = f"{rem}s"
+            f_rem = get_font(20, bold=True)
+            rw, _ = text_size(draw, rem_txt, f_rem)
+            rx1 = width - 12
+            rx0 = rx1 - rw - 24
+            draw.rounded_rectangle(
+                (rx0, 9, rx1, bar_h - 9),
+                radius=10,
+                fill=parse_color(theme.card_bg),
+                outline=parse_color(theme.accent),
+                width=1,
+            )
+            draw_centered_text(draw, (rx0 + rx1) / 2, bar_h / 2, rem_txt, f_rem, parse_color(theme.accent))
+            right_bound = rx0 - 10
+
+        if overlay.caption:
+            f_cap = get_font(22, bold=True)
+            cap_fit = _truncate_text_to_width(draw, overlay.caption, f_cap, max(60.0, float(right_bound - bx1 - 14)))
+            draw_text_exact(draw, bx1 + 12, bar_h / 2, cap_fit, f_cap, parse_color(theme.text_primary), anchor="lm")
+
         return canvas
 
     def _render_card_overlay(self, overlay: CardOverlay, width: int, height: int) -> Image.Image:
@@ -1128,7 +1209,7 @@ class PageRenderer:
     def _draw_env_zone_columns(
         self,
         draw: ImageDraw.ImageDraw,
-        zones: list[tuple[str, str, str | None]],
+        zones: list[tuple[str, str, str | None] | tuple[str, str, str | None, tuple[int, int, int] | None]],
         x0: float,
         x1: float,
         theme,
@@ -1149,7 +1230,9 @@ class PageRenderer:
             f_wine_h = get_font(14, bold=True)
             gap = 2
 
-        for idx, (lbl, primary_v, hum_v) in enumerate(zones):
+        for idx, item in enumerate(zones):
+            lbl, primary_v, hum_v = item[0], item[1], item[2]
+            explicit_col = item[3] if len(item) >= 4 else None
             if idx > 0:
                 dx = int(round(x0 + idx * col_w))
                 draw.line((dx, 236, dx, 300), fill=parse_color(theme.card_border), width=1)
@@ -1158,7 +1241,10 @@ class PageRenderer:
             lbl_fit = _truncate_text_to_width(draw, lbl, f_col_lbl, max(12.0, col_w - lbl_pad))
             draw_centered_text(draw, cx_col, 246, lbl_fit, f_col_lbl, parse_color(theme.text_muted))
             if hum_v is None:
-                val_col = parse_color(theme.accent) if primary_v.endswith("%") else parse_color(theme.text_primary)
+                if explicit_col is not None:
+                    val_col = explicit_col
+                else:
+                    val_col = parse_color(theme.accent) if primary_v.endswith("%") else parse_color(theme.text_primary)
                 val_font = f_dry_val
                 if text_size(draw, primary_v, val_font)[0] > col_w - 6:
                     val_font = get_font(20, bold=True)
@@ -1299,13 +1385,22 @@ class PageRenderer:
                 parse_color(theme.text_muted),
             )
 
-        # Bottom smart bar: large alert pills + temp-only backfill when active; 4-col drybox hum + wine temp-only when idle
+        # Bottom smart bar: large alert pills + backfill when active; 4-col drybox hum + wine_mid temp + host CPU + host MEM when idle
         alerts = self._collect_active_alerts(state)
         bar_accent = parse_color(alerts[0][2]) if alerts else parse_color(theme.accent)
         draw_card(draw, (10, 224, width - 10, height - 8), theme, accent_color=bar_accent)
 
         dry_val = state.get_sensor_str("drybox_hum", "--")
         dry_txt = f"{dry_val}%" if dry_val != "--" else "--"
+        wm = state.get_sensor_str("wine_mid_temp", "--")
+        wine_txt = f"{wm}°" if wm != "--" else "--"
+        wine_lbl = state.get_sensor_label("wine_mid_temp", "酒柜")
+        cpu_pct = float(state.system.cpu_percent)
+        mem_pct = float(state.system.mem_percent)
+        cpu_txt = f"{cpu_pct:.0f}%"
+        mem_txt = f"{mem_pct:.0f}%"
+        cpu_col = _metric_color(cpu_pct, theme)
+        mem_col = _metric_color(mem_pct, theme)
 
         if alerts:
             cx = 22
@@ -1334,14 +1429,11 @@ class PageRenderer:
                 dry_num = self._parse_float_safe(dry_val)
                 dry_alerting = dry_num is not None and dry_num > 60.0
                 compact_dry = f"{dry_num:.0f}%" if dry_num is not None else dry_txt
-                wt = state.get_sensor_str("wine_top_temp", "--")
-                wm = state.get_sensor_str("wine_mid_temp", "--")
-                wb = state.get_sensor_str("wine_bot_temp", "--")
-                candidates: list[tuple[str, str, str]] = [
-                    ("drybox_hum", state.get_sensor_label("drybox_hum", "干燥箱"), compact_dry),
-                    ("wine_top_temp", state.get_sensor_label("wine_top_temp", "酒柜上"), f"{wt}°" if wt != "--" else "--"),
-                    ("wine_mid_temp", state.get_sensor_label("wine_mid_temp", "酒柜中"), f"{wm}°" if wm != "--" else "--"),
-                    ("wine_bot_temp", state.get_sensor_label("wine_bot_temp", "酒柜底"), f"{wb}°" if wb != "--" else "--"),
+                candidates: list[tuple[str, str, str, tuple[int, int, int]]] = [
+                    ("drybox_hum", state.get_sensor_label("drybox_hum", "干燥箱"), compact_dry, parse_color(theme.accent)),
+                    ("wine_mid_temp", wine_lbl, wine_txt, parse_color(theme.accent)),
+                    ("host_cpu", "CPU", cpu_txt, cpu_col),
+                    ("host_mem", "内存", mem_txt, mem_col),
                 ]
                 if dry_alerting:
                     candidates = [c for c in candidates if c[0] != "drybox_hum"]
@@ -1351,20 +1443,17 @@ class PageRenderer:
                     draw.line((div_x, 236, div_x, 300), fill=parse_color(theme.card_border), width=1)
                     self._draw_env_zone_columns(
                         draw,
-                        [(lbl, pv, None) for _, lbl, pv in candidates[:n_fit]],
+                        [(lbl, pv, None, col) for _, lbl, pv, col in candidates[:n_fit]],
                         backfill_x0,
                         col_x1,
                         theme,
                     )
         else:
-            wt = state.get_sensor_str("wine_top_temp", "--")
-            wm = state.get_sensor_str("wine_mid_temp", "--")
-            wb = state.get_sensor_str("wine_bot_temp", "--")
             zones = [
-                (state.get_sensor_label("drybox_hum", "干燥箱"), dry_txt, None),
-                (state.get_sensor_label("wine_top_temp", "酒柜上"), f"{wt}°" if wt != "--" else "--", None),
-                (state.get_sensor_label("wine_mid_temp", "酒柜中"), f"{wm}°" if wm != "--" else "--", None),
-                (state.get_sensor_label("wine_bot_temp", "酒柜底"), f"{wb}°" if wb != "--" else "--", None),
+                (state.get_sensor_label("drybox_hum", "干燥箱"), dry_txt, None, parse_color(theme.accent)),
+                (wine_lbl, wine_txt, None, parse_color(theme.accent)),
+                ("CPU", cpu_txt, None, cpu_col),
+                ("内存", mem_txt, None, mem_col),
             ]
             self._draw_env_zone_columns(draw, zones, 18, width - 14, theme)
 

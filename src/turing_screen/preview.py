@@ -486,9 +486,19 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
 
     # Silent GET endpoints for Elgato Stream Deck native Website (openInBrowser=false) actions
     @app.get("/api/sd/page/{page_id}")
-    def sd_page(page_id: str) -> dict[str, object]:
+    def sd_page(page_id: str, a: str = "desk_home", b: str = "event_feed") -> dict[str, object]:
         if page_id == "next":
             active = runtime.next_page()
+        elif page_id == "toggle":
+            try:
+                active = runtime.toggle_page(a, b)
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return {
+                "ok": True,
+                "active_page_id": active,
+                "media_auto_suppressed": runtime.state.media_auto_suppressed,
+            }
         else:
             try:
                 active = runtime.set_page(page_id)

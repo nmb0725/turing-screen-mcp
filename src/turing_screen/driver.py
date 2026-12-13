@@ -389,15 +389,23 @@ class TuringScreen:
             self._tracker.reset()
 
     def clear_white(self) -> None:
-        """Hardware clear screen to white."""
+        """Clear the entire screen to white using a full-frame bitmap blit (landscape-safe)."""
         with self._lock:
-            self._send_command(Command.CLEAR, sleep_after=0.01)
+            img = Image.new("RGB", self.dimensions, (255, 255, 255))
+            self.present(img, force_full=True)
             self._tracker.reset()
 
     def to_black(self) -> None:
-        """Hardware clear screen to black."""
+        """Clear the entire screen to black using a full-frame bitmap blit.
+
+        Hardware opcode `Command.TO_BLACK` (103) only clears a 320x320 square in
+        landscape mode on Turing 3.5" Rev A/V2 firmware, leaving the rightmost
+        160px uncleared. Blitting a full 480x320 solid black frame guarantees the
+        entire panel is cleared.
+        """
         with self._lock:
-            self._send_command(Command.TO_BLACK, sleep_after=0.01)
+            img = Image.new("RGB", self.dimensions, (0, 0, 0))
+            self.present(img, force_full=True)
             self._tracker.reset()
 
     def clear(self, color: tuple[int, int, int] = (0, 0, 0)) -> None:

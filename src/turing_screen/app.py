@@ -352,6 +352,8 @@ class DisplayRuntime:
 
         self.state.set_media(media)
         self.state.media_auto_active = next_auto
+        if not next_auto:
+            self.state.media_auto_suppressed = False
         return (
             media.is_playing,
             media.title,
@@ -439,6 +441,7 @@ class DisplayRuntime:
                 if not media.is_playing and media.stopped_at is not None:
                     if (t0 - media.stopped_at) >= self.config.media.return_delay_sec:
                         self.state.media_auto_active = False
+                        self.state.media_auto_suppressed = False
             try:
                 self.render_once(push_hardware=True, sample_system=True, force_full=reconnected)
             except Exception:
@@ -453,7 +456,12 @@ class DisplayRuntime:
                 active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
                 showing_playing_music = media.is_playing and (
                     active_page.type == "now_playing"
-                    or (active_page.type == "desk_home" and self.state.media_auto_active and self.config.media.auto_switch)
+                    or (
+                        active_page.type == "desk_home"
+                        and self.state.media_auto_active
+                        and not self.state.media_auto_suppressed
+                        and self.config.media.auto_switch
+                    )
                 )
                 if showing_playing_music:
                     play_wait = max(0.2, float(self.config.media.playing_refresh_interval_sec) - elapsed)
@@ -499,6 +507,7 @@ class DisplayRuntime:
             return self._latest_png
 
     def set_page(self, page_id: str) -> str:
+        self.state.media_auto_suppressed = False
         res = self.state.set_page(page_id)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
@@ -511,6 +520,41 @@ class DisplayRuntime:
         self._notify_state_listeners()
         self.wake_loop()
         return res
+
+    def toggle_page(self, page_a: str = "desk_home", page_b: str = "event_feed") -> str:
+        """Toggle between page_a and page_b; when music auto-covers desk_home, cycle music -> page_b -> desk_home -> music."""
+        if page_a not in self.state.page_ids:
+            raise ValueError(f"Unknown page id: {page_a}")
+        if page_b not in self.state.page_ids:
+            raise ValueError(f"Unknown page id: {page_b}")
+
+        a_cfg = self.renderer._pages_by_id.get(page_a)
+        music_covers_a = bool(
+            a_cfg is not None
+            and a_cfg.type == "desk_home"
+            and self.state.media_auto_active
+            and self.config.media.auto_switch
+        )
+        if music_covers_a:
+            if self.state.active_page_id == page_b:
+                self.state.media_auto_suppressed = True
+                res = self.state.set_page(page_a)
+                self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+                self._notify_state_listeners()
+                self.wake_loop()
+                return res
+            if self.state.active_page_id == page_a and self.state.media_auto_suppressed:
+                self.state.media_auto_suppressed = False
+                self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+                self._notify_state_listeners()
+                self.wake_loop()
+                return page_a
+            self.state.media_auto_suppressed = False
+            return self.set_page(page_b)
+
+        self.state.media_auto_suppressed = False
+        target = page_a if self.state.active_page_id == page_b else page_b
+        return self.set_page(target)
 
     def set_brightness(self, percent: int) -> int:
         clamped = max(0, min(100, int(percent)))
@@ -556,6 +600,7 @@ class DisplayRuntime:
                     self._screen.screen_on()
                     self._screen.set_brightness(self.state.brightness)
                 else:
+                    self._screen.to_black()
                     self._screen.screen_off()
             except Exception:
                 self.disconnect_hardware()

@@ -48,6 +48,7 @@ class NoticeOverlay:
     body: str
     level: str = "info"  # info | warn | alert
     expires_at: float | None = None
+    duration_sec: float | None = None
 
 
 @dataclass(slots=True)
@@ -199,6 +200,7 @@ class AppState:
         self.entity_labels: dict[str, str] = {}
         self.media: MediaPlaybackState = MediaPlaybackState()
         self.media_auto_active: bool = False
+        self.media_auto_suppressed: bool = False
 
         self.last_present_stats: PresentStats | None = None
         self.hardware_connected: bool = False
@@ -316,7 +318,8 @@ class AppState:
     ) -> None:
         with self._lock:
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
-            self.overlay = NoticeOverlay(title=title, body=body, level=level, expires_at=exp)
+            dur = float(duration_sec) if exp is not None else None
+            self.overlay = NoticeOverlay(title=title, body=body, level=level, expires_at=exp, duration_sec=dur)
 
     def show_image(
         self,
@@ -412,11 +415,11 @@ class AppState:
 
     @staticmethod
     def _dedupe_sort_events(events: list[HomeEvent], max_items: int) -> list[HomeEvent]:
-        seen: set[tuple[str, str, int]] = set()
+        seen: set[tuple[str, str]] = set()
         ordered = sorted(events, key=lambda e: e.timestamp, reverse=True)
         out: list[HomeEvent] = []
         for ev in ordered:
-            sig = (ev.entity_id, ev.title, int(ev.timestamp // 60))
+            sig = (ev.entity_id, ev.title)
             if sig in seen:
                 continue
             seen.add(sig)
@@ -475,6 +478,7 @@ class AppState:
                 "media_title": self.media.title,
                 "media_artist": self.media.artist,
                 "media_auto_active": self.media_auto_active,
+                "media_auto_suppressed": self.media_auto_suppressed,
                 "recent_events_count": len(self.recent_events),
                 "forecast_days": len(self.weather_forecast),
                 "sensors": {k: v.value for k, v in self.sensors.items()},

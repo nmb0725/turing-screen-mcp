@@ -75,3 +75,30 @@ def test_runtime_host_sleep_and_wake_preserves_manual_power_intent():
     rt.set_power(True)
     rt.handle_host_wake()
     assert rt.state.screen_on is True
+
+
+def test_sleep_clears_to_black_before_screen_off():
+    from unittest.mock import MagicMock
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=False,
+    )
+    mock_screen = MagicMock()
+    rt._screen = mock_screen
+    rt.state.hardware_connected = True
+
+    rt.handle_host_sleep()
+    sleep_calls = [c[0] for c in mock_screen.mock_calls]
+    assert sleep_calls == ["to_black", "screen_off"]
+
+    mock_screen.reset_mock()
+    rt.handle_host_wake()
+    wake_calls = [c[0] for c in mock_screen.mock_calls]
+    assert wake_calls == ["screen_on", "set_brightness", "present"]
+    assert mock_screen.present.call_args.kwargs.get("force_full") is True

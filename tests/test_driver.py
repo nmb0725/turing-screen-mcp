@@ -256,3 +256,40 @@ def test_non_macos_auto_transport_uses_serial():
         assert dev.port == "/dev/ttyACM0"
         assert screen._active_transport == "serial"
         screen.close()
+
+
+def test_to_black_blits_full_landscape_black_frame():
+    fake_dev = DetectedDevice(
+        port="COM4",
+        vid=0x1A86,
+        pid=0x5722,
+        serial_number="USB35INCHIPSV2",
+        description="USB Serial Device",
+        hwid="USB\\VID_1A86&PID_5722\\USB35INCHIPSV2",
+        is_v2=True,
+    )
+    fake_serial = _FakeSerial()
+
+    with (
+        patch("turing_screen.driver.find_device", return_value=fake_dev),
+        patch("turing_screen.driver.serial.Serial", return_value=fake_serial),
+    ):
+        screen = TuringScreen(
+            port="COM4",
+            orientation=Orientation.REVERSE_LANDSCAPE,
+            header_delay=0.0,
+            post_bitmap_delay=0.0,
+            write_chunk_size=65536,
+            flush_each_chunk=False,
+        )
+        screen.connect()
+        screen.to_black()
+        assert len(fake_serial.writes[0]) == 6
+        assert fake_serial.writes[0][5] == Command.DISPLAY_BITMAP
+        assert b"".join(fake_serial.writes[1:]) == b"\x00" * (480 * 320 * 2)
+
+        # Dirty-rect tracker must be reset so the next frame does a full blit.
+        fake_serial.writes.clear()
+        stats = screen.present(Image.new("RGB", (480, 320), (0, 0, 0)))
+        assert stats.full_frame is True
+        assert stats.bytes_sent == 6 + 480 * 320 * 2

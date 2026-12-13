@@ -374,7 +374,17 @@ class HaRestCollector:
                 )
 
         events.sort(key=lambda e: e.timestamp, reverse=True)
-        return events[: max(0, int(limit))]
+        deduped: list[HomeEvent] = []
+        seen: set[tuple[str, str]] = set()
+        for ev in events:
+            sig = (ev.entity_id, ev.title)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            deduped.append(ev)
+            if len(deduped) >= max(0, int(limit)):
+                break
+        return deduped
 
     def fetch_history(
         self,

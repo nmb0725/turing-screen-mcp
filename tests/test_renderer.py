@@ -684,36 +684,46 @@ def test_clear_sensor_labels_units_and_truncation_backfill():
     assert clipped.endswith("…")
     assert probe_draw.textlength(clipped, font=f13) <= 80.0
 
-    # 4. desk_home alert backfill and idle both show drybox + wine temp-only columns (no wine humidity)
+    # 4. desk_home alert backfill and idle both show drybox + wine_mid temp + host CPU + host MEM (no wine humidity)
     _, s_a = _make_state()
     s_a.set_sensor("washer_left", "50")
-    s_a.set_sensor("wine_top_temp", "10.6")
-    s_a.set_sensor("wine_top_hum", "59")
+    s_a.set_sensor("wine_mid_temp", "13.0")
+    s_a.set_sensor("wine_mid_hum", "56")
     _, s_b = _make_state()
     s_b.set_sensor("washer_left", "50")
-    s_b.set_sensor("wine_top_temp", "18.8")
-    s_b.set_sensor("wine_top_hum", "59")
+    s_b.set_sensor("wine_mid_temp", "18.8")
+    s_b.set_sensor("wine_mid_hum", "56")
     _, s_c = _make_state()
     s_c.set_sensor("washer_left", "50")
-    s_c.set_sensor("wine_top_temp", "18.8")
-    s_c.set_sensor("wine_top_hum", "88")
+    s_c.set_sensor("wine_mid_temp", "18.8")
+    s_c.set_sensor("wine_mid_hum", "88")
+    _, s_d = _make_state()
+    s_d.set_sensor("washer_left", "50")
+    s_d.set_sensor("wine_mid_temp", "18.8")
+    s_d.update_system(SystemMetrics(hostname="mac", platform_name="macOS", cpu_percent=72.0, mem_percent=89.0))
     img_a = renderer.render(s_a, now=now)
     img_b = renderer.render(s_b, now=now)
     img_c = renderer.render(s_c, now=now)
+    img_d = renderer.render(s_d, now=now)
     assert img_a.crop((10, 224, 470, 312)).tobytes() != img_b.crop((10, 224, 470, 312)).tobytes()
     assert img_b.crop((10, 224, 470, 312)).tobytes() == img_c.crop((10, 224, 470, 312)).tobytes()
+    assert img_b.crop((10, 224, 470, 312)).tobytes() != img_d.crop((10, 224, 470, 312)).tobytes()
 
     _, s_idle_1 = _make_state()
-    s_idle_1.set_sensor("wine_top_temp", "10.6")
-    s_idle_1.set_sensor("wine_top_hum", "59")
+    s_idle_1.set_sensor("wine_mid_temp", "13.0")
+    s_idle_1.set_sensor("wine_mid_hum", "56")
     _, s_idle_2 = _make_state()
-    s_idle_2.set_sensor("wine_top_temp", "18.8")
-    s_idle_2.set_sensor("wine_top_hum", "59")
+    s_idle_2.set_sensor("wine_mid_temp", "18.8")
+    s_idle_2.set_sensor("wine_mid_hum", "56")
     _, s_idle_3 = _make_state()
-    s_idle_3.set_sensor("wine_top_temp", "18.8")
-    s_idle_3.set_sensor("wine_top_hum", "88")
+    s_idle_3.set_sensor("wine_mid_temp", "18.8")
+    s_idle_3.set_sensor("wine_mid_hum", "88")
+    _, s_idle_4 = _make_state()
+    s_idle_4.set_sensor("wine_mid_temp", "18.8")
+    s_idle_4.update_system(SystemMetrics(hostname="mac", platform_name="macOS", cpu_percent=78.0, mem_percent=91.0))
     assert renderer.render(s_idle_1, now=now).crop((10, 224, 470, 312)).tobytes() != renderer.render(s_idle_2, now=now).crop((10, 224, 470, 312)).tobytes()
     assert renderer.render(s_idle_2, now=now).crop((10, 224, 470, 312)).tobytes() == renderer.render(s_idle_3, now=now).crop((10, 224, 470, 312)).tobytes()
+    assert renderer.render(s_idle_2, now=now).crop((10, 224, 470, 312)).tobytes() != renderer.render(s_idle_4, now=now).crop((10, 224, 470, 312)).tobytes()
 
     # 5. Two alerts with long HA names both appear as pills (not prematurely dropped)
     _, s_two = _make_state()
@@ -777,3 +787,36 @@ def test_chart_series_color_preserves_caller_color():
         for idx, c in enumerate(colors):
             for count in (1, 2, 3):
                 assert resolve_chart_series_color(c, pal, idx, count) == parse_color(c)
+
+
+def test_notice_option1_and_camera_option3_overlays():
+    cfg, state = _make_state()
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 13, 21, 15, 0)
+
+    # Notice Option 1: stores duration_sec and renders across info/warn/alert and persistent mode
+    for lv, dur in (("info", 15.0), ("warn", 20.0), ("alert", 10.0), ("warn", 0.0)):
+        state.show_notice("博世洗衣机已完成", "阳台洗衣程序已结束，请及时取出晾晒。", level=lv, duration_sec=dur)
+        ov = state.get_active_overlay()
+        assert ov is not None
+        assert ov.duration_sec == (dur if dur > 0 else None)
+        n_img = renderer.render(state, now=now)
+        assert n_img.size == (480, 320)
+
+    # Camera Option 3: 50px top bar + 16:9 image below (no bottom bar)
+    green_cam = Image.new("RGB", (640, 360), (20, 180, 90))
+    state.show_image(green_cam, caption="门前有人 · 21:05", duration_sec=18.0, overlay_key="camera:camera.front_door_n1")
+    cam_img = renderer.render(state, now=now)
+    assert cam_img.size == (480, 320)
+    # Top 50px bar uses dark theme.top_bar_bg (#101626), not camera green
+    assert cam_img.getpixel((240, 4)) == (16, 22, 38)
+    # Below y=50, 480x270 image fills cleanly down to bottom row without bottom bar
+    assert cam_img.getpixel((240, 60)) == (20, 180, 90)
+    assert cam_img.getpixel((240, 310)) == (20, 180, 90)
+
+    # Raw 480x320 full-bleed mode when caption="" and duration_sec=0
+    state.show_image(green_cam, caption="", duration_sec=0.0)
+    raw_img = renderer.render(state, now=now)
+    assert raw_img.size == (480, 320)
+    assert raw_img.getpixel((240, 10)) == (0, 0, 0)
+    assert raw_img.getpixel((240, 160)) == (20, 180, 90)

@@ -262,3 +262,54 @@ def test_load_config_event_entities_null_and_list(tmp_path):
         "switch.fan": "",
         "event.door": "",
     }
+
+
+def test_recent_events_dedupes_repeated_washer_and_entity_titles():
+    from turing_screen.state import AppState, HomeEvent
+
+    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    hist_resp = MagicMock()
+    hist_resp.json.return_value = [
+        [
+            {"entity_id": "sensor.washer_left_time", "state": "50", "last_changed": "2026-12-13T10:00:00+00:00"},
+            {"entity_id": "sensor.washer_left_time", "state": "49", "last_changed": "2026-12-13T10:01:00+00:00"},
+            {"entity_id": "sensor.washer_left_time", "state": "48", "last_changed": "2026-12-13T10:02:00+00:00"},
+            {"entity_id": "sensor.washer_left_time", "state": "47", "last_changed": "2026-12-13T10:03:00+00:00"},
+            {"entity_id": "sensor.washer_left_time", "state": "0", "last_changed": "2026-12-13T10:50:00+00:00"},
+        ],
+        [
+            {"entity_id": "switch.rack_fan", "state": "off", "last_changed": "2026-12-13T09:00:00+00:00"},
+            {"entity_id": "switch.rack_fan", "state": "on", "last_changed": "2026-12-13T09:30:00+00:00"},
+        ],
+    ]
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.get.return_value = hist_resp
+
+    with patch("turing_screen.collectors.ha_rest.httpx.Client", return_value=mock_client):
+        events = HaRestCollector(cfg).fetch_recent_events(
+            {"sensor.washer_left_time": "洗衣机", "switch.rack_fan": "弱电箱风扇"},
+            hours=24.0,
+            limit=12,
+        )
+
+    assert len(events) == 3
+    titles = [ev.title for ev in events]
+    assert titles == ["洗衣机 · 洗涤已完成", "洗衣机 · 运行中", "弱电箱风扇 · 已开启"]
+    assert events[1].detail == "剩余 47"
+
+    state = AppState()
+    state.set_recent_events(events)
+    state.push_event(
+        HomeEvent(
+            timestamp=events[1].timestamp + 120.0,
+            title="洗衣机 · 运行中",
+            detail="剩余 45",
+            level="info",
+            entity_id="sensor.washer_left_time",
+        )
+    )
+    latest = state.get_recent_events(limit=10)
+    running = [ev for ev in latest if ev.title == "洗衣机 · 运行中"]
+    assert len(running) == 1
+    assert running[0].detail == "剩余 45"

@@ -11,6 +11,7 @@ from PIL import Image
 from turing_screen.app import DisplayRuntime
 from turing_screen.preview import create_app
 from turing_screen.renderer.config import DEFAULT_CONFIG_PATH, load_config
+from turing_screen.state import MediaPlaybackState
 
 
 def test_virtual_preview_and_public_api_endpoints():
@@ -133,6 +134,11 @@ def test_stream_deck_get_endpoints():
 
     assert client.get("/api/sd/page/next").json()["active_page_id"] == "event_feed"
     assert client.get("/api/sd/page/desk_home").json()["active_page_id"] == "desk_home"
+    assert client.get("/api/sd/page/toggle").json()["active_page_id"] == "event_feed"
+    assert client.get("/api/sd/page/toggle").json()["active_page_id"] == "desk_home"
+    assert client.get("/api/sd/page/toggle?a=desk_home&b=night_clock").json()["active_page_id"] == "night_clock"
+    assert client.get("/api/sd/page/toggle?a=desk_home&b=night_clock").json()["active_page_id"] == "desk_home"
+    assert client.get("/api/sd/page/toggle?a=desk_home&b=missing_page").status_code == 404
     assert client.get("/api/sd/page/nonexistent").status_code == 404
 
     assert client.get("/api/sd/power/toggle").json()["screen_on"] is False
@@ -152,6 +158,27 @@ def test_stream_deck_get_endpoints():
 
     assert client.get("/api/sd/overlay/clear").status_code == 200
     assert client.get("/api/status").json()["overlay_active"] is False
+
+    # 3-way toggle while music auto-covers desk_home: music -> event_feed -> desk_home(suppressed) -> music
+    client.get("/api/sd/page/desk_home")
+    runtime.state.set_media(MediaPlaybackState(is_playing=True, title="Test Song", artist="Artist", duration_sec=120.0, elapsed_sec=10.0))
+    runtime.state.media_auto_active = True
+    music_png = runtime.render_once(push_hardware=False, sample_system=False)
+
+    t1 = client.get("/api/sd/page/toggle").json()
+    assert t1["active_page_id"] == "event_feed"
+    assert t1["media_auto_suppressed"] is False
+
+    t2 = client.get("/api/sd/page/toggle").json()
+    assert t2["active_page_id"] == "desk_home"
+    assert t2["media_auto_suppressed"] is True
+    home_png = runtime.render_once(push_hardware=False, sample_system=False)
+    assert home_png.tobytes() != music_png.tobytes()
+
+    t3 = client.get("/api/sd/page/toggle").json()
+    assert t3["active_page_id"] == "desk_home"
+    assert t3["media_auto_suppressed"] is False
+    assert runtime.render_once(push_hardware=False, sample_system=False).tobytes() == music_png.tobytes()
 
 
 def test_ha_history_chart_endpoints():
@@ -400,8 +427,10 @@ def test_runtime_media_auto_switch_and_overlay_remaining_wakeup():
     runtime.poll_media_once(now_mono=105.0)
     assert runtime.state.media_auto_active is True  # still inside 15s grace window
 
+    runtime.state.media_auto_suppressed = True
     assert runtime.poll_media_once(now_mono=121.0) is True
     assert runtime.state.media_auto_active is False
+    assert runtime.state.media_auto_suppressed is False
 
     runtime.show_notice("门前有人", "测试倒计时唤醒", duration_sec=2.0)
     rem = runtime.state.get_overlay_remaining_sec()
