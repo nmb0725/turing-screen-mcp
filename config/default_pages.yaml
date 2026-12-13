@@ -1,5 +1,6 @@
 display:
   port: auto
+  transport: auto  # auto: USB Bulk on macOS, serial on Windows/Linux
   orientation: reverse_landscape
   brightness: 50
   mirror: false

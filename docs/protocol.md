@@ -9,7 +9,7 @@ The device exposes a standard **USB CDC ACM** virtual serial port (`usbser.sys` 
 | Platform | Typical Device Node | Hardware Identifiers |
 | :--- | :--- | :--- |
 | Windows | `COMx` (e.g. `COM4`) | `USB\VID_1A86&PID_5722\USB35INCHIPSV2` |
-| macOS | `/dev/cu.usbmodem*` | `VID=0x1A86`, `PID=0x5722`, `Serial=USB35INCHIPSV2` |
+| macOS | `usb:1A86:5722` (USB Bulk, default) or `/dev/cu.usbmodem*` | `VID=0x1A86`, `PID=0x5722`, `Serial=USB35INCHIPSV2` |
 | Linux | `/dev/ttyACM*` | `VID=0x1A86`, `PID=0x5722`, `Serial=USB35INCHIPSV2` |
 
 ### Serial Port Parameters
@@ -123,6 +123,7 @@ Examples:
 ## 6. USB CDC Packet Boundary & Dirty-Rectangle Optimization
 
 - **Critical 64-Byte USB CDC Packet Boundary**: Even on `USB35INCHIPSV2` devices, **never** concatenate the 6-byte `DISPLAY_BITMAP (197)` header and pixel payload into a single `write()`. USB Full-Speed CDC bulk packets are 64 bytes: if header + pixels share the first USB packet, the display MCU consumes bytes `0..5` as the command and discards the remaining `64 - 6 = 58` bytes (`29` pixels), shifting the image horizontally and causing wrap-around artifacts. Always write the 6-byte header as a separate serial write, pause `~10ms`, then write the RGB565 pixel payload, followed by `~10ms`.
+- **macOS `AppleUSBACMData` ZLP Corruption & Raw USB Bulk Workaround**: On macOS, writing pixel payloads through `/dev/cu.usbmodem*` triggers `AppleUSBACMData` to emit a zero-length packet (ZLP) after 64-byte-aligned writes, which the `1A86:5722` firmware draws as a duplicate packet (causing ~20% vertical stretching and sheared lines). Under `transport="auto"` on macOS, the driver bypasses the serial TTY layer by claiming CDC Data Interface `1` directly via `libusb` + `pyusb` (no root/detach required) and writing `4096 B` (64-byte-aligned) chunks to Bulk OUT endpoint `0x03`.
 - **Dirty-Rectangle Refresh**: Full-screen updates transmit `480 × 320 × 2 = 307,200` bytes. By dividing the frame buffer into `16 × 16` tiles, merging dirty regions into compact rectangles, and sending only changed regions via `DISPLAY_BITMAP (197)`, typical dashboard updates drop to a few kilobytes with sub-20ms transfer latency (plus `20ms` per-rect header/post pacing).
 
 ## 7. Cold-Boot Initialization Sequence

@@ -16,14 +16,19 @@ Cross-platform Python driver (`macOS` / `Windows` / `Linux`) for the 320×480 US
 
 ### macOS (Mac mini)
 
+> **macOS hardware notes**:
+> - Turing 3.5" (`1A86:5722`) USB-C receptacles typically omit the 5.1kΩ CC pull-down resistors, so a direct C-to-C cable will not enumerate; connect via a **USB-A to USB-C data cable** (through a hub or monitor USB-A port).
+> - On macOS, `transport: auto` defaults to raw **USB Bulk** (`usb:1A86:5722` via `libusb` + `pyusb`, no `sudo` needed) to bypass `AppleUSBACMData` ZLP image corruption.
+
 ```bash
+brew install libusb
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -v
 
-# With screen plugged in (/dev/cu.usbmodem*):
-python scripts/selftest.py
+# With screen plugged in (uses USB Bulk automatically on macOS):
+python scripts/selftest.py --brightness 20
 python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 ```
 

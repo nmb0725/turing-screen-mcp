@@ -26,6 +26,7 @@ class DisplayRuntime:
         config: AppConfig | None = None,
         enable_hardware: bool = True,
         port: str | None = None,
+        transport: str | None = None,
         enable_mqtt: bool = True,
         enable_ha_api: bool = True,
         reconnect_interval_sec: float = 5.0,
@@ -33,6 +34,7 @@ class DisplayRuntime:
         self.config = config or load_config()
         self.enable_hardware = enable_hardware
         self.port_override = port
+        self.transport_override = transport
         self.enable_mqtt = enable_mqtt
         self.enable_ha_api = enable_ha_api
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
@@ -79,10 +81,12 @@ class DisplayRuntime:
         if target_port.lower() in ("none", "off", "virtual"):
             return False
 
+        target_transport = self.transport_override or self.config.display.transport
         try:
             screen = TuringScreen(
                 port=target_port,
                 orientation=self.config.display.orientation,
+                transport=target_transport,
             )
             dev = screen.initialize(
                 orientation=self.config.display.orientation,

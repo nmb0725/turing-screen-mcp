@@ -135,6 +135,11 @@ flowchart TD
    - 对用户当前屏幕物理支架摆放而言，`Orientation.REVERSE_LANDSCAPE`（寄存器枚举 `3` / 载荷 `103`）才是正向横屏，`config/default_pages.yaml` 与 `selftest.py` 已默认采用该方向。
 5. **无 `numpy` 纯 Python `RGB565 LE` 编码**
    - 兼容 Python 3.10–3.14 及 macOS Apple Silicon，避免二进制轮子与交叉编译问题；全帧编码在 50ms 内完成，局部脏矩形编码 <2ms。
+6. **macOS `AppleUSBACMData` ZLP 花屏坑（Mac mini 已实测解决）**
+   - **现象**：macOS 通过 `/dev/cu.usbmodem*` 写像素时，`AppleUSBACMData` 在 64 字节对齐块后会自动补发零长度包（ZLP），单片机将其当作重复包重画，导致画面纵向拉长 ~20% 并出现周期性错行。
+   - **解决**：`transport: auto` 在 macOS 下默认优先走 **`libusb` + `pyusb` 直写 USB Bulk OUT 端点 `0x03`**（`claim_interface(1)`，免 `sudo`，`4096 B` 对齐分块），已在 Mac mini 真机 `20%` 亮度实测完全清晰（全帧 ~1.93s，脏矩形平均 ~101ms）。
+7. **Type-C to Type-C 直连不通**
+   - 图灵 3.5 寸小屏 Type-C 母座通常缺 5.1kΩ CC 下拉电阻，直插 Mac mini C 口无反应；需改用 **USB-A to C 数据线**经由带 USB-A 口的 Hub 或显示器 Hub 连接。
 
 ### 4.2 实测性能基准（Windows `COM4` `USB35INCHIPSV2`）
 - **整帧全刷（480×320）**：`307,206 bytes`，约 `2.0s`
@@ -159,7 +164,8 @@ git commit -m "feat: step 1-2 cross-platform driver, 255 handshake, renderer & p
 在 Mac mini 终端进入项目目录：
 
 ```bash
-# 1. 创建虚拟环境并安装依赖（macOS 自带系统字体 PingFang.ttc，自动适配中文）
+# 1. 安装 libusb，创建虚拟环境并安装依赖（macOS 自带系统字体 PingFang.ttc，自动适配中文）
+brew install libusb
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
@@ -167,11 +173,11 @@ pip install -e ".[dev]"
 # 2. 运行单元测试（无需插屏幕）
 pytest -v
 
-# 3. 插上 3.5 寸小屏，查看识别到的串口设备（通常为 /dev/cu.usbmodem...）
+# 3. 插上 3.5 寸小屏（经 USB-A 口 + A-to-C 数据线），查看识别到的设备（macOS 默认自动走 usb:1A86:5722）
 ls /dev/cu.usbmodem*
 
 # 4. 运行硬件自检（验证 macOS 下点亮、RGB 色彩、亮度与脏矩形刷新）
-python scripts/selftest.py
+python scripts/selftest.py --brightness 20
 
 # 5. 运行多页面看板 + 浏览器预览（加 --host 0.0.0.0 可在局域网其他电脑/手机访问 Mac mini 的 8765 端口）
 python scripts/run_preview.py --host 0.0.0.0 --web-port 8765

@@ -86,6 +86,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Turing 3.5\" multi-page display, HTTP API & MQTT daemon")
     parser.add_argument("--config", default=None, help="Path to YAML config (defaults to config.yaml if present)")
     parser.add_argument("--port", default=None, help="Serial port override (e.g. COM4, /dev/cu.usbmodem..., or auto)")
+    parser.add_argument(
+        "--transport",
+        choices=["auto", "usb", "serial"],
+        default=None,
+        help="Transport override: auto (USB bulk on macOS, serial elsewhere), usb, or serial",
+    )
     parser.add_argument("--no-hardware", action="store_true", help="Run virtual browser preview only without serial port")
     parser.add_argument("--no-mqtt", action="store_true", help="Disable MQTT/HA integration even if enabled in config")
     parser.add_argument("--host", default="127.0.0.1", help="Web/API bind host (default: 127.0.0.1)")
@@ -98,6 +104,7 @@ def main() -> int:
         config=cfg,
         enable_hardware=not args.no_hardware,
         port=args.port,
+        transport=args.transport,
         enable_mqtt=not args.no_mqtt,
     )
 

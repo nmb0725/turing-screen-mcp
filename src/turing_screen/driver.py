@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes.util
+import logging
+import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -9,7 +13,7 @@ from dataclasses import dataclass
 import serial
 from PIL import Image
 
-from .discovery import DetectedDevice, find_device
+from .discovery import TURING_PID, TURING_VID, DetectedDevice, find_device
 from .framebuffer import DirtyRectTracker
 from .protocol import (
     DEFAULT_BAUDRATE,
@@ -22,6 +26,32 @@ from .protocol import (
     encode_orientation,
     image_to_rgb565_le,
 )
+
+
+USB_CDC_DATA_INTERFACE = 1
+USB_BULK_OUT_ENDPOINT = 0x03
+USB_BULK_CHUNK_SIZE = 4096  # exact multiple of 64-byte USB Full-Speed bulk packet
+
+logger = logging.getLogger(__name__)
+
+
+def _get_libusb_backend():
+    """Locate Homebrew/system libusb-1.0 backend for PyUSB."""
+    import usb.backend.libusb1
+
+    candidates = (
+        "/opt/homebrew/lib/libusb-1.0.dylib",
+        "/usr/local/lib/libusb-1.0.dylib",
+        "/opt/local/lib/libusb-1.0.dylib",
+    )
+
+    def _find_lib(name: str) -> str | None:
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        return ctypes.util.find_library(name)
+
+    return usb.backend.libusb1.get_backend(find_library=_find_lib)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +79,15 @@ class TuringScreen:
         post_bitmap_delay: float = 0.01,
         full_frame_area_threshold: float = 0.60,
         full_frame_rect_threshold: int = 12,
+        write_chunk_size: int | None = None,
+        flush_each_chunk: bool | None = None,
+        chunk_delay: float = 0.0,
+        transport: str = "auto",
     ) -> None:
+        transport_mode = str(transport or "auto").strip().lower()
+        if transport_mode not in ("auto", "usb", "serial"):
+            raise ValueError(f"Unsupported transport mode: {transport!r}")
+
         self._preferred_port = port
         self._orientation = orientation
         self._baudrate = baudrate
@@ -59,9 +97,24 @@ class TuringScreen:
         self._post_bitmap_delay = post_bitmap_delay
         self._full_frame_area_threshold = full_frame_area_threshold
         self._full_frame_rect_threshold = full_frame_rect_threshold
+        self._transport_mode = transport_mode
+
+        is_darwin = sys.platform == "darwin"
+        default_chunk = 512 if is_darwin else 65536
+        default_flush_each = is_darwin
+        self._write_chunk_size = max(
+            64, int(default_chunk if write_chunk_size is None else write_chunk_size)
+        )
+        self._flush_each_chunk = bool(
+            default_flush_each if flush_each_chunk is None else flush_each_chunk
+        )
+        self._chunk_delay = max(0.0, float(chunk_delay))
 
         self._lock = threading.RLock()
         self._serial: serial.Serial | None = None
+        self._usb_dev = None
+        self._usb_out_ep: int = USB_BULK_OUT_ENDPOINT
+        self._active_transport: str | None = None
         self._device: DetectedDevice | None = None
         self._tracker = DirtyRectTracker(tile_size=tile_size)
 
@@ -75,7 +128,9 @@ class TuringScreen:
     @property
     def is_connected(self) -> bool:
         with self._lock:
-            return self._serial is not None and self._serial.is_open
+            return (self._serial is not None and self._serial.is_open) or (
+                self._usb_dev is not None
+            )
 
     @property
     def device(self) -> DetectedDevice | None:
@@ -92,36 +147,120 @@ class TuringScreen:
         with self._lock:
             return self._orientation.dimensions
 
+    def _connect_usb_bulk(self) -> DetectedDevice:
+        import usb.core
+        import usb.util
+
+        backend = _get_libusb_backend()
+        dev = usb.core.find(idVendor=TURING_VID, idProduct=TURING_PID, backend=backend)
+        if dev is None:
+            raise RuntimeError(
+                f"No Turing 3.5-inch USB display found ({TURING_VID:04X}:{TURING_PID:04X})"
+            )
+
+        try:
+            if dev.is_kernel_driver_active(USB_CDC_DATA_INTERFACE):
+                dev.detach_kernel_driver(USB_CDC_DATA_INTERFACE)
+        except (usb.core.USBError, NotImplementedError):
+            # macOS denies detaching AppleUSBCDC without root, but claiming interface 1 works anyway.
+            pass
+
+        usb.util.claim_interface(dev, USB_CDC_DATA_INTERFACE)
+
+        out_ep = USB_BULK_OUT_ENDPOINT
+        try:
+            cfg = dev.get_active_configuration()
+            intf = cfg[(USB_CDC_DATA_INTERFACE, 0)]
+            ep_desc = usb.util.find_descriptor(
+                intf,
+                custom_match=lambda e: (
+                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                ),
+            )
+            if ep_desc is not None:
+                out_ep = int(ep_desc.bEndpointAddress)
+        except Exception:
+            out_ep = USB_BULK_OUT_ENDPOINT
+
+        serial_no = "USB35INCHIPSV2"
+        try:
+            if getattr(dev, "iSerialNumber", 0):
+                fetched = usb.util.get_string(dev, dev.iSerialNumber)
+                if fetched:
+                    serial_no = fetched
+        except Exception:
+            pass
+
+        self._usb_dev = dev
+        self._usb_out_ep = out_ep
+        self._active_transport = "usb"
+        self._device = DetectedDevice(
+            port=f"usb:{TURING_VID:04X}:{TURING_PID:04X}",
+            vid=TURING_VID,
+            pid=TURING_PID,
+            serial_number=serial_no,
+            description="UsbMonitor (USB Bulk)",
+            hwid=f"USB VID:PID={TURING_VID:04X}:{TURING_PID:04X} EP=0x{out_ep:02X}",
+            is_v2=True,
+        )
+        self._tracker.reset()
+        return self._device
+
+    def _connect_serial(self) -> DetectedDevice:
+        dev = find_device(self._preferred_port)
+        if dev is None:
+            raise RuntimeError(
+                f"No Turing 3.5-inch display found (preferred_port={self._preferred_port!r})"
+            )
+
+        ser = serial.Serial(
+            port=dev.port,
+            baudrate=self._baudrate,
+            bytesize=serial.EIGHTBITS,
+            parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+            timeout=self._read_timeout,
+            write_timeout=self._write_timeout,
+        )
+        ser.dtr = True
+        ser.rts = True
+        if hasattr(ser, "reset_input_buffer"):
+            ser.reset_input_buffer()
+        if hasattr(ser, "reset_output_buffer"):
+            ser.reset_output_buffer()
+        self._serial = ser
+        self._active_transport = "serial"
+        self._device = dev
+        self._tracker.reset()
+        return dev
+
     def connect(self) -> DetectedDevice:
-        """Open serial connection to the screen and initialize orientation."""
+        """Open transport connection (USB bulk on macOS auto, or serial) to the screen."""
         with self._lock:
-            if self._serial is not None and self._serial.is_open and self._device is not None:
+            if self.is_connected and self._device is not None:
                 return self._device
 
-            dev = find_device(self._preferred_port)
-            if dev is None:
-                raise RuntimeError(
-                    f"No Turing 3.5-inch display found (preferred_port={self._preferred_port!r})"
-                )
+            if self._transport_mode == "usb":
+                return self._connect_usb_bulk()
 
-            ser = serial.Serial(
-                port=dev.port,
-                baudrate=self._baudrate,
-                bytesize=serial.EIGHTBITS,
-                parity=serial.PARITY_NONE,
-                stopbits=serial.STOPBITS_ONE,
-                timeout=self._read_timeout,
-                write_timeout=self._write_timeout,
-            )
-            ser.dtr = True
-            ser.rts = True
-            self._serial = ser
-            self._device = dev
-            self._tracker.reset()
-            return dev
+            if (
+                self._transport_mode == "auto"
+                and sys.platform == "darwin"
+                and self._preferred_port.lower() == "auto"
+            ):
+                try:
+                    return self._connect_usb_bulk()
+                except Exception as exc:
+                    logger.warning(
+                        "USB bulk transport unavailable on macOS (%s); falling back to serial",
+                        exc,
+                    )
+                    return self._connect_serial()
+
+            return self._connect_serial()
 
     def close(self) -> None:
-        """Close the serial port cleanly."""
+        """Close the active serial or USB bulk connection cleanly."""
         with self._lock:
             if self._serial is not None:
                 try:
@@ -129,6 +268,25 @@ class TuringScreen:
                         self._serial.close()
                 finally:
                     self._serial = None
+            if self._usb_dev is not None:
+                try:
+                    import usb.util
+
+                    try:
+                        usb.util.release_interface(self._usb_dev, USB_CDC_DATA_INTERFACE)
+                    except Exception:
+                        pass
+                    try:
+                        self._usb_dev.attach_kernel_driver(USB_CDC_DATA_INTERFACE)
+                    except Exception:
+                        pass
+                    try:
+                        usb.util.dispose_resources(self._usb_dev)
+                    except Exception:
+                        pass
+                finally:
+                    self._usb_dev = None
+            self._active_transport = None
             self._tracker.reset()
 
     def reconnect(self) -> DetectedDevice:
@@ -137,24 +295,48 @@ class TuringScreen:
             self.close()
             return self.connect()
 
+    def _require_connection(self) -> DetectedDevice:
+        if not self.is_connected or self._device is None:
+            raise RuntimeError("TuringScreen is not connected; call connect() first")
+        return self._device
+
     def _require_serial(self) -> tuple[serial.Serial, DetectedDevice]:
         if self._serial is None or not self._serial.is_open or self._device is None:
-            raise RuntimeError("TuringScreen is not connected; call connect() first")
+            raise RuntimeError("TuringScreen serial port is not connected; call connect() first")
         return self._serial, self._device
 
     def _write_all(self, data: bytes) -> None:
+        self._require_connection()
+        if self._usb_dev is not None:
+            total = len(data)
+            sent = 0
+            timeout_ms = max(5000, int(self._write_timeout * 1000))
+            view = memoryview(data)
+            while sent < total:
+                chunk = bytes(view[sent : sent + USB_BULK_CHUNK_SIZE])
+                n = self._usb_dev.write(self._usb_out_ep, chunk, timeout=timeout_ms)
+                if not n:
+                    raise RuntimeError("USB bulk write returned 0 bytes")
+                sent += n
+            return
+
         ser, _ = self._require_serial()
         total = len(data)
         sent = 0
-        # Chunk writes at 64 KiB for predictable USB CDC buffer behavior across OSes.
-        chunk_size = 65536
+        # On macOS AppleUSBACMData, writes >1 KiB without per-chunk drain can drop/corrupt TX ring bytes.
+        chunk_size = self._write_chunk_size
         view = memoryview(data)
         while sent < total:
             n = ser.write(view[sent : sent + chunk_size])
             if not n:
                 raise serial.SerialTimeoutException("Serial write returned 0 bytes")
             sent += n
-        ser.flush()
+            if self._flush_each_chunk:
+                ser.flush()
+                if self._chunk_delay > 0:
+                    time.sleep(self._chunk_delay)
+        if not self._flush_each_chunk:
+            ser.flush()
 
     def _send_command(self, cmd: Command, sleep_after: float = 0.0) -> None:
         with self._lock:
@@ -183,6 +365,7 @@ class TuringScreen:
             time.sleep(0.10)
             # Wake with max brightness (raw 0 -> 100%) and SCREEN_ON
             self._write_all(encode_brightness(100))
+            time.sleep(0.01)
             self._write_all(encode_command(Command.SCREEN_ON))
             time.sleep(0.10)
             self._write_all(encode_mirror(mirror))
@@ -265,7 +448,7 @@ class TuringScreen:
     def blit_region(self, img: Image.Image, x: int, y: int) -> int:
         """Upload a rectangular image region at (x, y) and return bytes written."""
         with self._lock:
-            _, dev = self._require_serial()
+            self._require_connection()
             width, height = img.size
             if width <= 0 or height <= 0:
                 return 0
