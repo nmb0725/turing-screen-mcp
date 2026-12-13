@@ -7,6 +7,7 @@ display:
   brightness: 50
   refresh_interval_sec: 1.0
   auto_rotate: false
+  sleep_with_host: true
 
 mqtt:
   enabled: true
@@ -26,10 +27,13 @@ ha_api:
   url: "http://192.168.1.10:8123"
   token: "YOUR_HA_LONG_LIVED_TOKEN"
   poll_interval_sec: 10.0
+  sync_friendly_names: true
+  event_entities: {}
   entities:
     weather_desc:
       entity_id: "weather.forecast_home"
       translate_weather: true
+      # label: "天气"  # Optional manual display name override (takes priority over HA friendly_name)
     weather_temp:
       entity_id: "weather.forecast_home"
       attribute: "temperature"

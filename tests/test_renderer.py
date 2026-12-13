@@ -512,3 +512,251 @@ def test_chart_overlay_phosphor_and_inverted_themes():
     img_dual_pill_s5 = renderer.render(state, now=now)
     assert img_dual_pill_s5.size == (480, 320)
     assert img_dual_pill_s5.tobytes() != img_dual_pill_s4.tobytes()
+
+
+def test_dynamic_ha_labels_and_periodic_sync():
+    from unittest.mock import MagicMock, patch
+    from turing_screen.app import DisplayRuntime
+    from turing_screen.renderer.config import HaApiConfig, HaEntityBinding
+
+    cfg, state = _make_state()
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 13, 18, 40, 0)
+
+    # 1. AppState.set_sensor preserves existing label on value-only update and refreshes on new label
+    state.set_sensor("washer_left", "15", label="波轮洗衣机")
+    assert state.get_sensor_label("washer_left") == "波轮洗衣机"
+    state.set_sensor("washer_left", "12")
+    assert state.get_sensor_label("washer_left") == "波轮洗衣机"
+    state.set_sensor("washer_left", "10", label="滚筒洗衣机")
+    assert state.get_sensor_label("washer_left") == "滚筒洗衣机"
+
+    # 2. _collect_active_alerts uses dynamic labels & deduplicates identical blanket names
+    state.set_sensor("blanket_main", "on", label="主卧电热毯")
+    state.set_sensor("blanket_plug", "on", label="主卧电热毯")
+    alerts_same = renderer._collect_active_alerts(state)
+    assert [a[0] for a in alerts_same].count("主卧电热毯 · 开启中") == 1
+    assert any(a[0] == "滚筒洗衣机 · 剩 10" for a in alerts_same)
+
+    state.set_sensor("blanket_plug", "on", label="次卧电热毯插座")
+    alerts_diff = renderer._collect_active_alerts(state)
+    assert any(a[0] == "主卧电热毯 · 开启中" for a in alerts_diff)
+    assert any(a[0] == "次卧电热毯插座 · 开启中" for a in alerts_diff)
+
+    # 3. Idle 4-col bar & active alert pills respond to label changes and handle long names
+    state_idle_a = _make_state()[1]
+    img_idle_a = renderer.render(state_idle_a, now=now)
+    state_idle_b = _make_state()[1]
+    state_idle_b.set_sensor("drybox_hum", "52.1", label="客厅防潮箱")
+    img_idle_b = renderer.render(state_idle_b, now=now)
+    assert img_idle_a.tobytes() != img_idle_b.tobytes()
+
+    state_long = _make_state()[1]
+    state_long.set_sensor("washer_left", "25", label="这是一个非常非常长的HomeAssistant设备名称测试超长截断")
+    state_long.set_sensor("rack_fan", "on", label="弱电箱超静音风扇设备")
+    img_long = renderer.render(state_long, now=now)
+    assert img_long.size == (480, 320)
+
+    # 4. DisplayRuntime.poll_ha_once syncs friendly_name and refreshes recent events on rename
+    cfg.ha_api = HaApiConfig(
+        enabled=True,
+        url="http://192.168.31.5:8123",
+        token="dummy-token",
+        sync_friendly_names=True,
+        entities=[
+            HaEntityBinding(key="washer_left", entity_id="sensor.washer_left"),
+            HaEntityBinding(key="blanket_main", entity_id="switch.blanket"),
+        ],
+        event_entities={"switch.blanket": "本地默认电热毯"},
+    )
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_ha_api=True, enable_media=False)
+
+    states_poll_1 = (
+        {"washer_left": "20", "blanket_main": "on"},
+        {
+            "sensor.washer_left": {"entity_id": "sensor.washer_left", "state": "20", "attributes": {"friendly_name": "阳台洗衣机  洗衣机 剩余时间"}},
+            "switch.blanket": {"entity_id": "switch.blanket", "state": "on", "attributes": {"friendly_name": "主卧电热毯  开关 开关"}},
+        },
+    )
+    states_poll_2 = (
+        {"washer_left": "19", "blanket_main": "on"},
+        {
+            "sensor.washer_left": {"entity_id": "sensor.washer_left", "state": "19", "attributes": {"friendly_name": "洗烘一体机  洗衣机 剩余时间"}},
+            "switch.blanket": {"entity_id": "switch.blanket", "state": "on", "attributes": {"friendly_name": "次卧热毯  开关 开关"}},
+        },
+    )
+
+    with patch.object(rt._ha_collector, "fetch_all_with_states", side_effect=[states_poll_1, states_poll_2]), \
+         patch.object(rt._ha_collector, "fetch_recent_events", return_value=[]) as mock_fetch_events:
+        rt.poll_ha_once(render=False)
+        assert rt.state.get_sensor_label("washer_left") == "阳台洗衣机"
+        assert rt.state.get_entity_label("switch.blanket") == "主卧电热毯"
+        assert mock_fetch_events.call_count == 0
+
+        rt.poll_ha_once(render=False)
+        assert rt.state.get_sensor_label("washer_left") == "洗烘一体机"
+        assert rt.state.get_entity_label("switch.blanket") == "次卧热毯"
+        assert mock_fetch_events.call_count == 1
+        passed_labels = mock_fetch_events.call_args[0][0]
+        assert passed_labels["switch.blanket"] == "次卧热毯"
+
+    snap = rt.state.snapshot_status()
+    assert snap["sensor_labels"]["washer_left"] == "洗烘一体机"
+    assert snap["entity_labels"]["switch.blanket"] == "次卧热毯"
+
+
+def test_clear_sensor_labels_units_and_truncation_backfill():
+    from unittest.mock import patch
+    from PIL import ImageDraw
+    from turing_screen.app import DisplayRuntime
+    from turing_screen.renderer.config import HaApiConfig, HaEntityBinding
+    from turing_screen.renderer.engine import _truncate_text_to_width
+
+    cfg, state = _make_state()
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 13, 18, 40, 0)
+
+    # 1. set_sensor preserves on None and clears on ""
+    state.set_sensor("k1", "10", unit="%", label="干燥箱")
+    state.set_sensor("k1", "12")
+    assert state.get_sensor_label("k1") == "干燥箱"
+    assert state.sensors["k1"].unit == "%"
+    state.set_sensor("k1", "14", unit="", label="")
+    assert state.get_sensor_label("k1", "fallback") == "fallback"
+    assert state.sensors["k1"].unit == ""
+
+    # 2. poll_ha_once clears stale sensor & entity labels on empty friendly_name or sync_friendly_names=False,
+    #    while preserving explicit binding.label overrides
+    cfg.ha_api = HaApiConfig(
+        enabled=True,
+        url="http://192.168.31.5:8123",
+        token="dummy-token",
+        sync_friendly_names=True,
+        entities=[
+            HaEntityBinding(key="washer_left", entity_id="sensor.washer_left"),
+            HaEntityBinding(key="rack_temp", entity_id="sensor.rack_temp", label="固定弱电箱"),
+        ],
+        event_entities={"switch.blanket": "默认电热毯"},
+    )
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_ha_api=True, enable_media=False)
+    poll_with_names = (
+        {"washer_left": "20", "rack_temp": "24.0"},
+        {
+            "sensor.washer_left": {"entity_id": "sensor.washer_left", "state": "20", "attributes": {"friendly_name": "阳台洗衣机"}},
+            "sensor.rack_temp": {"entity_id": "sensor.rack_temp", "state": "24.0", "attributes": {"friendly_name": "HA弱电箱"}},
+            "switch.blanket": {"entity_id": "switch.blanket", "state": "on", "attributes": {"friendly_name": "HA电热毯"}},
+        },
+    )
+    poll_cleared = (
+        {"washer_left": "18", "rack_temp": "24.2"},
+        {
+            "sensor.washer_left": {"entity_id": "sensor.washer_left", "state": "18", "attributes": {}},
+            "sensor.rack_temp": {"entity_id": "sensor.rack_temp", "state": "24.2", "attributes": {}},
+            "switch.blanket": {"entity_id": "switch.blanket", "state": "on", "attributes": {}},
+        },
+    )
+    with patch.object(rt._ha_collector, "fetch_all_with_states", side_effect=[poll_with_names, poll_cleared]), \
+         patch.object(rt._ha_collector, "fetch_recent_events", return_value=[]):
+        rt.poll_ha_once(render=False)
+        assert rt.state.get_sensor_label("washer_left") == "阳台洗衣机"
+        assert rt.state.get_sensor_label("rack_temp") == "固定弱电箱"
+        assert rt.state.get_entity_label("switch.blanket") == "HA电热毯"
+
+        rt.poll_ha_once(render=False)
+        assert rt.state.get_sensor_label("washer_left", "洗衣机") == "洗衣机"
+        assert rt.state.get_sensor_label("rack_temp") == "固定弱电箱"
+        assert rt.state.get_entity_label("switch.blanket") == ""
+
+    rt.config.ha_api.sync_friendly_names = False
+    with patch.object(rt._ha_collector, "fetch_all_with_states", return_value=poll_with_names), \
+         patch.object(rt._ha_collector, "fetch_recent_events", return_value=[]):
+        rt.poll_ha_once(render=False)
+        assert rt.state.get_sensor_label("washer_left", "洗衣机") == "洗衣机"
+        assert rt.state.get_sensor_label("rack_temp") == "固定弱电箱"
+        assert rt.state.get_entity_label("switch.blanket") == ""
+
+    # 3. _truncate_text_to_width narrow fallback & max_width check
+    probe_img = Image.new("RGB", (480, 320))
+    probe_draw = ImageDraw.Draw(probe_img)
+    f13 = get_font(13, bold=True)
+    assert _truncate_text_to_width(probe_draw, "洗衣机 · 剩 25", f13, 3.0) == "…"
+    clipped = _truncate_text_to_width(probe_draw, "这是一个非常长的设备名称用于宽度测试", f13, 80.0)
+    assert clipped.endswith("…")
+    assert probe_draw.textlength(clipped, font=f13) <= 80.0
+
+    # 4. desk_home alert mode backfills drybox + wine temp-only columns (no wine humidity), while idle shows temp+hum
+    _, s_a = _make_state()
+    s_a.set_sensor("washer_left", "50")
+    s_a.set_sensor("wine_top_temp", "10.6")
+    s_a.set_sensor("wine_top_hum", "59")
+    _, s_b = _make_state()
+    s_b.set_sensor("washer_left", "50")
+    s_b.set_sensor("wine_top_temp", "18.8")
+    s_b.set_sensor("wine_top_hum", "59")
+    _, s_c = _make_state()
+    s_c.set_sensor("washer_left", "50")
+    s_c.set_sensor("wine_top_temp", "18.8")
+    s_c.set_sensor("wine_top_hum", "88")
+    img_a = renderer.render(s_a, now=now)
+    img_b = renderer.render(s_b, now=now)
+    img_c = renderer.render(s_c, now=now)
+    assert img_a.crop((10, 224, 470, 312)).tobytes() != img_b.crop((10, 224, 470, 312)).tobytes()
+    assert img_b.crop((10, 224, 470, 312)).tobytes() == img_c.crop((10, 224, 470, 312)).tobytes()
+
+    _, s_idle_1 = _make_state()
+    s_idle_1.set_sensor("wine_top_temp", "10.6")
+    _, s_idle_2 = _make_state()
+    s_idle_2.set_sensor("wine_top_temp", "18.8")
+    assert renderer.render(s_idle_1, now=now).crop((10, 224, 470, 312)).tobytes() != renderer.render(s_idle_2, now=now).crop((10, 224, 470, 312)).tobytes()
+
+    # 5. Two alerts with long HA names both appear as pills (not prematurely dropped)
+    _, s_two = _make_state()
+    s_two.set_sensor("washer_left", "25", label="阳台洗烘一体超级大洗衣机")
+    s_two.set_sensor("blanket_main", "on", label="主卧室双人智能恒温电热毯")
+    with patch.object(renderer, "_draw_status_pill", wraps=renderer._draw_status_pill) as spy_pill:
+        img_two = renderer.render(s_two, now=now)
+    assert img_two.size == (480, 320)
+    assert spy_pill.call_count == 2
+    for call in spy_pill.call_args_list:
+        px = call.args[1]
+        assert px < 480 - 24
+
+    # 6. overview page renders cleanly with long HA labels
+    s_two.set_page("overview") if "overview" in s_two.page_ids else None
+    ov_page = PageConfig(id="overview", title="总览", type="overview")
+    ov_renderer = PageRenderer(
+        cfg.__class__(
+            display=cfg.display,
+            theme=cfg.theme,
+            mqtt=cfg.mqtt,
+            ha_api=cfg.ha_api,
+            media=cfg.media,
+            pages=[ov_page],
+            demo_sensors=cfg.demo_sensors,
+        )
+    )
+    ov_state = AppState(page_ids=["overview"], active_page_id="overview", demo_sensors=cfg.demo_sensors)
+    ov_state.set_sensor("rack_temp", "24.5", label="弱电箱超级无敌长名称温度传感器测试")
+    assert ov_renderer.render(ov_state, now=now).size == (480, 320)
+
+
+def test_night_clock_option1_minimal_outdoor_weather():
+    cfg, state_a = _make_state()
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 13, 23, 42, 0)
+
+    state_a.set_page("night_clock")
+    state_a.set_sensor("weather_desc", "多云")
+    state_a.set_sensor("weather_temp", "18.5")
+    state_a.set_sensor("weather_hum", "65")
+    img_a = renderer.render(state_a, now=now)
+    assert img_a.size == (480, 320)
+
+    _, state_b = _make_state()
+    state_b.set_page("night_clock")
+    state_b.set_sensor("weather_desc", "雷阵雨转晴")
+    state_b.set_sensor("weather_temp", "-3.2")
+    state_b.set_sensor("weather_hum", "82")
+    img_b = renderer.render(state_b, now=now)
+    assert img_b.size == (480, 320)
+    assert img_a.crop((14, 225, 466, 280)).tobytes() != img_b.crop((14, 225, 466, 280)).tobytes()

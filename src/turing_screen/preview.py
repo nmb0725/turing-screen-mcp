@@ -64,8 +64,8 @@ class ImageBase64Request(BaseModel):
 class SensorRequest(BaseModel):
     key: str
     value: str
-    unit: str = ""
-    label: str = ""
+    unit: str | None = None
+    label: str | None = None
 
 
 class ControlRequest(BaseModel):

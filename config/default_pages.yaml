@@ -8,6 +8,7 @@ display:
   refresh_interval_sec: 30.0
   auto_rotate: false
   rotate_interval_sec: 15.0
+  sleep_with_host: true
 
 theme:
   bg: "#0D111C"
@@ -43,6 +44,7 @@ ha_api:
   poll_interval_sec: 30.0
   weather_entity_id: ""
   forecast_interval_sec: 1800.0
+  sync_friendly_names: true
   event_entities: {}
   entities: {}
 
@@ -116,10 +118,7 @@ pages:
   - id: night_clock
     title: "极简夜钟"
     type: night_clock
-    slots:
-      - key: kids_temp
-        label: "儿童房"
-        unit: "°C"
-      - key: drybox_hum
-        label: "干燥箱"
-        unit: "%"
+    weather:
+      city_key: weather_city
+      temp_key: weather_temp
+      desc_key: weather_desc

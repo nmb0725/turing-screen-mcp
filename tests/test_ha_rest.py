@@ -5,7 +5,13 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 import pytest
 
-from turing_screen.collectors.ha_rest import HaRestCollector, extract_ha_value, format_ha_state_event
+from turing_screen.collectors.ha_rest import (
+    HaRestCollector,
+    clean_ha_friendly_name,
+    extract_ha_friendly_name,
+    extract_ha_value,
+    format_ha_state_event,
+)
 from turing_screen.renderer.config import HaApiConfig, HaEntityBinding
 
 
@@ -199,3 +205,60 @@ def test_ha_rest_collector_forecast_and_events():
     assert any("洗涤已完成" in ev.title for ev in events)
     assert format_ha_state_event("switch.rack_fan", "风扇", "on", prev_state="off") == ("风扇 · 已开启", "设备运行中", "info")
     assert format_ha_state_event("switch.rack_fan", "风扇", "off", prev_state=None) is None
+
+
+def test_clean_and_extract_ha_friendly_name():
+    assert clean_ha_friendly_name("洗衣机  洗衣机 剩余时间") == "洗衣机"
+    assert clean_ha_friendly_name("电热毯  电热毯 开关") == "电热毯"
+    assert clean_ha_friendly_name("电热毯  开关 开关") == "电热毯"
+    assert clean_ha_friendly_name("弱电箱风扇  开关 开关") == "弱电箱风扇"
+    assert clean_ha_friendly_name("干燥箱  温湿度传感器 湿度") == "干燥箱"
+    assert clean_ha_friendly_name("酒柜上层  温湿度传感器 温度") == "酒柜上层"
+    assert clean_ha_friendly_name("摄像机 N1  AI检测 识别到画面变动") == "摄像机 N1"
+    assert clean_ha_friendly_name("门外插座 开关") == "门外插座"
+    assert clean_ha_friendly_name("门外插座 电源") == "门外插座"
+    assert clean_ha_friendly_name("我的自定义洗衣机") == "我的自定义洗衣机"
+    assert clean_ha_friendly_name("XiaoQiang CPU Temp") == "XiaoQiang CPU Temp"
+    assert clean_ha_friendly_name("Bedroom Switch") == "Bedroom"
+    assert clean_ha_friendly_name("开关") == "开关"
+    assert clean_ha_friendly_name(None) == ""
+    assert clean_ha_friendly_name("   ") == ""
+
+    assert extract_ha_friendly_name({"entity_id": "sensor.x", "attributes": {"friendly_name": "波轮洗衣机  洗衣机 剩余时间"}}) == "波轮洗衣机"
+    assert extract_ha_friendly_name({"entity_id": "sensor.x", "attributes": {}}) == ""
+    assert extract_ha_friendly_name(None) == ""
+
+
+def test_load_config_event_entities_null_and_list(tmp_path):
+    from turing_screen.renderer.config import load_config
+
+    dict_cfg = tmp_path / "dict.yaml"
+    dict_cfg.write_text(
+        "ha_api:\n"
+        "  event_entities:\n"
+        "    ' switch.fan ': null\n"
+        "    event.door: '  Door Cam  '\n"
+        "    null: ignored\n",
+        encoding="utf-8",
+    )
+    loaded_dict = load_config(dict_cfg)
+    assert loaded_dict.ha_api.event_entities == {
+        "switch.fan": "",
+        "event.door": "Door Cam",
+    }
+
+    list_cfg = tmp_path / "list.yaml"
+    list_cfg.write_text(
+        "ha_api:\n"
+        "  event_entities:\n"
+        "    - ' switch.fan '\n"
+        "    - null\n"
+        "    - '   '\n"
+        "    - event.door\n",
+        encoding="utf-8",
+    )
+    loaded_list = load_config(list_cfg)
+    assert loaded_list.ha_api.event_entities == {
+        "switch.fan": "",
+        "event.door": "",
+    }

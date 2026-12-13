@@ -25,6 +25,7 @@ class DisplayConfig:
     refresh_interval_sec: float = 1.0
     auto_rotate: bool = False
     rotate_interval_sec: float = 15.0
+    sleep_with_host: bool = True
 
 
 @dataclass(slots=True)
@@ -101,6 +102,7 @@ class HaEntityBinding:
     decimals: int | None = None
     fallback: str = "--"
     translate_weather: bool = False
+    label: str = ""
 
 
 @dataclass(slots=True)
@@ -113,6 +115,7 @@ class HaApiConfig:
     weather_entity_id: str = ""
     forecast_interval_sec: float = 1800.0
     event_entities: dict[str, str] = field(default_factory=dict)
+    sync_friendly_names: bool = True
 
 
 @dataclass(slots=True)
@@ -185,6 +188,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         refresh_interval_sec=max(0.2, float(disp_raw.get("refresh_interval_sec", 1.0))),
         auto_rotate=bool(disp_raw.get("auto_rotate", False)),
         rotate_interval_sec=max(2.0, float(disp_raw.get("rotate_interval_sec", 15.0))),
+        sleep_with_host=bool(disp_raw.get("sleep_with_host", True)),
     )
 
     th_raw = raw_data.get("theme", {}) or {}
@@ -294,15 +298,25 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
                         decimals=int(item["decimals"]) if item.get("decimals") is not None else None,
                         fallback=str(item.get("fallback", "--")),
                         translate_weather=bool(item.get("translate_weather", False)),
+                        label=str(item.get("label", "") or "").strip(),
                     )
                 )
 
     ev_ent_raw = ha_raw.get("event_entities", {}) or {}
-    event_entities = (
-        {str(k): str(v) for k, v in ev_ent_raw.items() if str(k).strip()}
-        if isinstance(ev_ent_raw, dict)
-        else {}
-    )
+    if isinstance(ev_ent_raw, dict):
+        event_entities = {
+            str(k).strip(): ("" if v is None else str(v).strip())
+            for k, v in ev_ent_raw.items()
+            if k is not None and str(k).strip()
+        }
+    elif isinstance(ev_ent_raw, list):
+        event_entities = {
+            str(k).strip(): ""
+            for k in ev_ent_raw
+            if k is not None and str(k).strip()
+        }
+    else:
+        event_entities = {}
     ha_api = HaApiConfig(
         enabled=bool(ha_raw.get("enabled", False)),
         url=str(ha_raw.get("url", "http://127.0.0.1:8123")).rstrip("/"),
@@ -312,6 +326,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         weather_entity_id=str(ha_raw.get("weather_entity_id", "") or "").strip(),
         forecast_interval_sec=max(60.0, float(ha_raw.get("forecast_interval_sec", 1800.0))),
         event_entities=event_entities,
+        sync_friendly_names=bool(ha_raw.get("sync_friendly_names", True)),
     )
 
     media_raw = raw_data.get("media", {}) or {}

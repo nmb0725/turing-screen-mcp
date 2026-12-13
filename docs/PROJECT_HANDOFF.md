@@ -31,10 +31,10 @@
 - [x] **真机硬件问题排查与修复**：已在 Windows `COM4` 实机上发现并彻底解决 **USB CDC 64 字节包边界 29 像素错位** 与 **桌面支架 180° 倒置（修正为 `reverse_landscape`）** 两个底层坑。
 - [x] **跨平台系统采集器**：基于 `psutil` 采集主机名、OS 平台、CPU/内存/磁盘、网络上下行速率与运行时长（兼容 macOS / Windows / Linux）。
 - [x] **YAML 声明式多页面渲染引擎（定位为 Stream Deck 扩展屏）**：
-  - `desk_home`（**方案 A · 默认主页**）：大号 `HH:MM` 无秒时钟 + 天气预报（`weather.forecast_wo_de_jia` 3 日预报）+ 智能底栏（常态显示 **干燥箱湿度 + 酒柜上/中/底三层温湿度**，出现活跃电器或超阈值告警时自动切换高亮提示）；顶部 `HA` 状态仅在断连时显示黄色 `OFFLINE`；
-  - `event_feed`（**方案 B · 近期动态**）：左侧时钟与今明天气 + 右侧最近 4 条带时间戳的家居动作时间线（门前移动、风扇启停、洗衣完成等）；
-  - `now_playing`（**方案 C · 网易云正在播放**）：通过常驻 Apple 签名 `/usr/bin/swift` 读取 `MediaRemote` 实时播放状态与只读 `sqlite_storage.sqlite3` 专辑封面；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页）；
-  - `night_clock`（极简夜钟页：纯黑低眩光大号时间 + 夜间核心温湿度），同时向后兼容 `overview` / `homelab` / `home_env` 页面类型；
+  - `desk_home`（**方案 C · 默认主页**）：去顶栏释放顶部空间（仅 HA 断连时浮出黄色 `OFFLINE` 角标），大号 `100pt` `HH:MM` 无秒时钟 + `20pt` 日期星期 + `38pt` 当前温度与 `16pt` 粗体 `weather.forecast_wo_de_jia` 3 日预报 + 大字智能底栏（常态显示 `21–26pt` **干燥箱湿度 + 酒柜上/中/底三层温湿度**；有活跃电器或超阈值告警时左侧显示 `16pt` 高亮大字提醒 pill，右侧按剩余空间以 `15pt`/`22pt` 仅补位干燥箱湿度与酒柜三层纯温度，不挤入湿度；支持自动同步 HA `friendly_name` 与 `label:` 手动覆盖）；
+  - `event_feed`（**方案 4 · 近期动态**）：去顶栏，左上 `54pt` 时钟与室外天气 + 右上最新 1 条焦点大卡（`19–21pt` 粗体 + 详情）+ 下方 3 条 `18–19pt` 大字历史时间线（门前移动、风扇启停、洗衣完成等）；
+  - `now_playing`（**方案 1 · 网易云正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；通过常驻 Apple 签名 `/usr/bin/swift` 读取 `MediaRemote` 实时播放状态与只读 `sqlite_storage.sqlite3` 专辑封面；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页）；
+  - `night_clock`（极简夜钟页 **方案 1**：纯黑低眩光 `124pt` 极简超大号冷灰蓝时钟 + 日期星期 + 底部无框单行室外天气/温度/湿度），同时向后兼容 `overview` / `homelab` / `home_env` 页面类型；
   - **30s 静默事件唤醒机制**：默认轮询调整为 `30s`（天气预报 30 分钟），无像素变化跳过 USB 发送，Stream Deck 按键/MQTT 插播与插播到期倒计时精准唤醒，延迟零妥协；
   - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏）、`ChartOverlay`（双 Y 轴 HA 历史时序曲线插播，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带状态如风扇开/关，以及智能最小 Y 轴跨度 `min_span`：`≥35°C` 设备温度 ≥12°C、室温 ≥8°C、湿度 ≥15%、内存 ≥120MB，支持单曲线覆盖，避免小幅波动被拉满跳动）
 - [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
@@ -55,10 +55,11 @@
   - **命名规范**：所有 HA 实体 ID、自动化 ID、MQTT 主题及代码标识符一律使用英文，禁止拼音。
   - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）与图表配色切换（`screen_set_chart_theme`），共 13 个 `screen_*` 工具。
 
-### 待完成（仅剩可选收尾）
+- [x] **Mac 息屏/睡眠联动熄屏**：通过 `collectors/sleep_macos.py`（`/usr/bin/swift` 监听 `NSWorkspace` 息屏/睡眠/唤醒 + `CGDisplayIsAsleep` 兜底，`display.sleep_with_host: true`）在 Mac 息屏/休眠时自动熄屏，唤醒时仅恢复此前自动关闭的背光
+- [x] **注册 MCP 到 Antigravity**：已将 `http://127.0.0.1:8765/mcp` 挂载至 `~/.gemini/config/mcp_config.json`（`turing-screen`）
+
+### 待完成（仅剩可选暂缓项）
 - [ ] **（暂缓）启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）
-- [ ] **（可选）Mac 息屏/睡眠联动熄屏**：监听 macOS 息屏与睡眠事件，同步关闭图灵小屏与 Stream Deck XL 背光
-- [ ] **（暂缓）注册 MCP 客户端**：将 `http://127.0.0.1:8765/mcp` 挂载到日常使用的 AI 客户端
 
 ---
 

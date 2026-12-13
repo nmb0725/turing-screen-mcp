@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import math
+import re
 from typing import Any
 
 import httpx
@@ -33,6 +34,59 @@ _FORECAST_WEATHER_ZH: dict[str, str] = {
     **_WEATHER_ZH,
     "rainy": "小雨",
 }
+
+_ZH_NAME_SUFFIXES: tuple[str, ...] = (
+    "温湿度传感器",
+    "相对湿度",
+    "剩余时间",
+    "电源开关",
+    "开关",
+    "电源",
+    "温度",
+    "湿度",
+    "功耗",
+    "功率",
+    "电量",
+    "状态",
+)
+_EN_NAME_SUFFIX_RE = re.compile(r"\s+(?:switch|temperature|humidity|power|status)$", re.IGNORECASE)
+
+
+def clean_ha_friendly_name(raw_name: str | None) -> str:
+    """Normalize HA `friendly_name` by stripping Xiaomi/integration service & attribute suffixes."""
+    text = str(raw_name or "").strip()
+    if not text:
+        return ""
+
+    parts = re.split(r"\s{2,}", text, maxsplit=1)
+    candidate = parts[0].strip() or text
+
+    while True:
+        trimmed = candidate
+        for suffix in _ZH_NAME_SUFFIXES:
+            sep_suffix = f" {suffix}"
+            if trimmed.endswith(sep_suffix) and len(trimmed) > len(sep_suffix):
+                trimmed = trimmed[: -len(sep_suffix)].strip()
+                break
+        if trimmed == candidate:
+            m = _EN_NAME_SUFFIX_RE.search(trimmed)
+            if m and m.start() > 0:
+                trimmed = trimmed[: m.start()].strip()
+        if trimmed == candidate or not trimmed:
+            break
+        candidate = trimmed
+
+    return candidate or text
+
+
+def extract_ha_friendly_name(entity_state: dict[str, Any] | None) -> str:
+    """Extract and clean `attributes.friendly_name` from a Home Assistant state object."""
+    if not isinstance(entity_state, dict):
+        return ""
+    attrs = entity_state.get("attributes")
+    if not isinstance(attrs, dict):
+        return ""
+    return clean_ha_friendly_name(attrs.get("friendly_name"))
 
 
 def format_ha_state_event(

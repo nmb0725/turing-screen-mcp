@@ -45,6 +45,32 @@ def _metric_color(percent: float, theme) -> tuple[int, int, int]:
     return parse_color(theme.accent)
 
 
+def _truncate_text_to_width(draw: ImageDraw.ImageDraw, text: str, font, max_width: float) -> str:
+    """Truncate text cleanly with an ellipsis so long HA friendly names fit within fixed slots."""
+    raw = str(text or "")
+    if max_width <= 0 or not raw:
+        return ""
+    tw, _ = text_size(draw, raw, font)
+    if tw <= max_width:
+        return raw
+    ell = "…"
+    ew, _ = text_size(draw, ell, font)
+    if ew >= max_width:
+        return ell
+    lo, hi = 0, len(raw)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = raw[:mid] + ell
+        cw, _ = text_size(draw, cand, font)
+        if cw <= max_width:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best or ell
+
+
 class PageRenderer:
     """Renders active dashboard pages or temporary overlays into 480x320 / 320x480 RGB images."""
 
@@ -285,16 +311,17 @@ class PageRenderer:
         washer_active = washer_raw not in ("--", "待机", "unavailable", "unknown", "0")
         washer_val = f"{washer_raw}m" if washer_active and washer_raw.isdigit() else ("待机" if washer_raw == "--" else washer_raw)
         bottom_cards = [
-            ("弱电箱", f"{state.get_sensor_str('rack_temp', '--')}°C", amber),
-            ("儿童房", f"{state.get_sensor_str('kids_temp', '--')}°C", green),
-            ("洗衣机", washer_val, amber if washer_active else parse_color(theme.text_muted)),
+            (state.get_sensor_label("rack_temp", "弱电箱"), f"{state.get_sensor_str('rack_temp', '--')}°C", amber),
+            (state.get_sensor_label("kids_temp", "儿童房"), f"{state.get_sensor_str('kids_temp', '--')}°C", green),
+            (state.get_sensor_label("washer_left", "洗衣机"), washer_val, amber if washer_active else parse_color(theme.text_muted)),
         ]
         card_w = 144
         gap = 12
         for idx, (lbl, val_txt, col) in enumerate(bottom_cards):
             x0 = 12 + idx * (card_w + gap)
             draw_card(draw, (x0, 250, x0 + card_w, 310), theme, accent_color=col)
-            draw.text((x0 + 14, 257), lbl, font=get_font(12, bold=False), fill=parse_color(theme.text_muted))
+            lbl_fit = _truncate_text_to_width(draw, lbl, get_font(12, bold=False), card_w - 24)
+            draw.text((x0 + 14, 257), lbl_fit, font=get_font(12, bold=False), fill=parse_color(theme.text_muted))
             draw.text((x0 + 14, 276), val_txt, font=get_font(22, bold=True), fill=parse_color(theme.text_primary))
 
         return img
@@ -401,7 +428,8 @@ class PageRenderer:
             f"湿度 {state.get_sensor_str('weather_hum', '--')}%"
         )
         draw_card(draw, (12, 252, 468, 310), theme)
-        draw.text((24, 261), f"博世洗衣机：{washer_txt}", font=get_font(14, bold=True), fill=parse_color(theme.text_primary))
+        washer_name = state.get_sensor_label("washer_left", "博世洗衣机")
+        draw.text((24, 261), f"{washer_name}：{washer_txt}", font=get_font(14, bold=True), fill=parse_color(theme.text_primary))
         draw.text((24, 284), weather_txt, font=get_font(13, bold=False), fill=parse_color(theme.accent))
         return img
 
@@ -413,24 +441,45 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        # Ultra-low-glare pure black night clock
+        # Ultra-low-glare pure black night clock (Option 1: extra-large numerals + single-line outdoor weather)
         img = Image.new("RGB", (width, height), (0, 0, 0))
         draw = ImageDraw.Draw(img)
 
         hhmm = dt.strftime("%H:%M")
-        draw_centered_text(draw, width / 2, 118, hhmm, get_font(88, bold=True), (165, 180, 200))
+        draw_centered_text(draw, width / 2, 92, hhmm, get_font(124, bold=True), (175, 192, 214))
 
         weekday = _WEEKDAYS_ZH[dt.weekday()]
         date_txt = f"{dt.month}月{dt.day}日  {weekday}"
-        draw_centered_text(draw, width / 2, 198, date_txt, get_font(18, bold=False), (95, 110, 130))
+        draw_centered_text(draw, width / 2, 184, date_txt, get_font(20, bold=False), (110, 128, 150))
 
-        if page.slots:
-            parts = []
-            for slot in page.slots[:3]:
-                val = state.get_sensor_str(slot.key, "--")
-                parts.append(f"{slot.label} {val}{slot.unit}")
-            summary = "   ·   ".join(parts)
-            draw_centered_text(draw, width / 2, 266, summary, get_font(15, bold=False), (85, 120, 135))
+        w_desc = state.get_sensor_str(page.weather.desc_key, "--")
+        w_temp = state.get_sensor_str(page.weather.temp_key, "--")
+        w_hum = state.get_sensor_str("weather_hum", "--")
+        temp_txt = f"{w_temp}°C" if w_temp != "--" else "--"
+        hum_txt = f"湿度 {w_hum}%" if w_hum != "--" else "湿度 --"
+
+        segments = [
+            (w_desc, parse_color("#60A5FA"), True),
+            ("  ·  ", (75, 92, 112), False),
+            (temp_txt, (185, 205, 225), True),
+            ("  ·  ", (75, 92, 112), False),
+            (hum_txt, (115, 145, 175), False),
+        ]
+        f_sz = 22
+        while True:
+            f_wx_b = get_font(f_sz, bold=True)
+            f_wx_r = get_font(f_sz, bold=False)
+            widths = [text_size(draw, txt, f_wx_b if is_b else f_wx_r)[0] for txt, _, is_b in segments]
+            total_w = sum(widths)
+            if total_w <= width - 28 or f_sz <= 18:
+                break
+            f_sz = 18
+
+        sx = (width - total_w) / 2.0
+        wy = 252
+        for (txt, col, is_b), seg_w in zip(segments, widths):
+            draw_text_exact(draw, sx, wy, txt, f_wx_b if is_b else f_wx_r, col, anchor="lm")
+            sx += seg_w
 
         return img
 
@@ -963,38 +1012,49 @@ class PageRenderer:
 
         washer = state.get_sensor_str("washer_left", "--").strip()
         if washer not in ("--", "", "待机", "0", "0:00", "unavailable", "unknown"):
-            alerts.append((f"洗衣机 · 剩 {washer}", "info", theme.accent))
+            washer_name = state.get_sensor_label("washer_left", "洗衣机")
+            alerts.append((f"{washer_name} · 剩 {washer}", "info", theme.accent))
 
-        for key, title in (
-            ("rack_fan", "弱电风扇 · 开启中"),
-            ("soup_cooker", "煲汤插座 · 开启中"),
+        for key, fallback_name in (
+            ("rack_fan", "弱电风扇"),
+            ("soup_cooker", "煲汤插座"),
         ):
             if state.get_sensor_str(key, "").strip().lower() == "on":
-                alerts.append((title, "warn", theme.warn))
+                dev_name = state.get_sensor_label(key, fallback_name)
+                alerts.append((f"{dev_name} · 开启中", "warn", theme.warn))
 
-        b_main = state.get_sensor_str("blanket_main", "").strip().lower()
-        b_plug = state.get_sensor_str("blanket_plug", "").strip().lower()
-        if b_main == "on" or b_plug == "on":
-            alerts.append(("电热毯 · 开启中", "warn", theme.warn))
+        active_blanket_names: list[str] = []
+        for b_key in ("blanket_main", "blanket_plug"):
+            if state.get_sensor_str(b_key, "").strip().lower() == "on":
+                b_name = state.get_sensor_label(b_key, "电热毯")
+                if b_name not in active_blanket_names:
+                    active_blanket_names.append(b_name)
+        for b_name in active_blanket_names:
+            alerts.append((f"{b_name} · 开启中", "warn", theme.warn))
 
         if state.get_sensor_str("door_plug", "").strip().lower() == "on":
-            alerts.append(("门外插座 · 开启中", "info", theme.accent))
+            door_name = state.get_sensor_label("door_plug", "门外插座")
+            alerts.append((f"{door_name} · 开启中", "info", theme.accent))
 
         dry_hum = self._parse_float_safe(state.get_sensor_str("drybox_hum", ""))
         if dry_hum is not None and dry_hum > 60.0:
-            alerts.append((f"干燥箱偏湿 {dry_hum:.0f}%", "warn", theme.warn))
+            dry_name = state.get_sensor_label("drybox_hum", "干燥箱")
+            alerts.append((f"{dry_name}偏湿 {dry_hum:.0f}%", "warn", theme.warn))
 
         rack_temp = self._parse_float_safe(state.get_sensor_str("rack_temp", ""))
         if rack_temp is not None and rack_temp > 35.0:
-            alerts.append((f"弱电箱高温 {rack_temp:.1f}°", "danger", theme.danger))
+            rack_name = state.get_sensor_label("rack_temp", "弱电箱")
+            alerts.append((f"{rack_name}高温 {rack_temp:.1f}°", "danger", theme.danger))
 
         r3d_temp = self._parse_float_safe(state.get_sensor_str("r3d_temp", ""))
         if r3d_temp is not None and r3d_temp > 65.0:
-            alerts.append((f"R3D 高温 {r3d_temp:.0f}°", "danger", theme.danger))
+            r3d_name = state.get_sensor_label("r3d_temp", "R3D")
+            alerts.append((f"{r3d_name} 高温 {r3d_temp:.0f}°", "danger", theme.danger))
 
         pi_temp = self._parse_float_safe(state.get_sensor_str("pi_temp", ""))
         if pi_temp is not None and pi_temp > 70.0:
-            alerts.append((f"树莓派高温 {pi_temp:.1f}°", "danger", theme.danger))
+            pi_name = state.get_sensor_label("pi_temp", "树莓派")
+            alerts.append((f"{pi_name}高温 {pi_temp:.1f}°", "danger", theme.danger))
 
         return alerts
 
@@ -1065,6 +1125,63 @@ class PageRenderer:
         )
         return w_temp, w_desc, today_str, tomorrow_str
 
+    def _draw_env_zone_columns(
+        self,
+        draw: ImageDraw.ImageDraw,
+        zones: list[tuple[str, str, str | None]],
+        x0: float,
+        x1: float,
+        theme,
+    ) -> None:
+        if not zones or x1 <= x0:
+            return
+        col_w = (x1 - x0) / len(zones)
+        if col_w >= 96:
+            f_col_lbl = get_font(16, bold=True)
+            f_dry_val = get_font(26, bold=True)
+            f_wine_t = get_font(21, bold=True)
+            f_wine_h = get_font(15, bold=True)
+            gap = 3
+        else:
+            f_col_lbl = get_font(15, bold=True) if col_w >= 70 else get_font(14, bold=True)
+            f_dry_val = get_font(22, bold=True)
+            f_wine_t = get_font(22, bold=True)
+            f_wine_h = get_font(14, bold=True)
+            gap = 2
+
+        for idx, (lbl, primary_v, hum_v) in enumerate(zones):
+            if idx > 0:
+                dx = int(round(x0 + idx * col_w))
+                draw.line((dx, 236, dx, 300), fill=parse_color(theme.card_border), width=1)
+            cx_col = x0 + (idx + 0.5) * col_w
+            lbl_pad = 8 if col_w >= 96 else 6
+            lbl_fit = _truncate_text_to_width(draw, lbl, f_col_lbl, max(12.0, col_w - lbl_pad))
+            draw_centered_text(draw, cx_col, 246, lbl_fit, f_col_lbl, parse_color(theme.text_muted))
+            if hum_v is None:
+                val_col = parse_color(theme.accent) if primary_v.endswith("%") else parse_color(theme.text_primary)
+                val_font = f_dry_val
+                if text_size(draw, primary_v, val_font)[0] > col_w - 6:
+                    val_font = get_font(20, bold=True)
+                    if text_size(draw, primary_v, val_font)[0] > col_w - 6:
+                        val_font = get_font(18, bold=True)
+                draw_centered_text(draw, cx_col, 282, primary_v, val_font, val_col)
+            else:
+                t_str = f"{primary_v}°" if primary_v != "--" else "--"
+                h_str = f"{hum_v}%" if hum_v != "--" else "--"
+                ft, fh, cur_gap = f_wine_t, f_wine_h, gap
+                tw_t, _ = text_size(draw, t_str, ft)
+                tw_h, _ = text_size(draw, h_str, fh)
+                if tw_t + cur_gap + tw_h > col_w - 6:
+                    ft = get_font(18, bold=True)
+                    fh = get_font(13, bold=True)
+                    cur_gap = 2
+                    tw_t, _ = text_size(draw, t_str, ft)
+                    tw_h, _ = text_size(draw, h_str, fh)
+                total_w = tw_t + cur_gap + tw_h
+                sx = cx_col - total_w / 2.0
+                draw_text_exact(draw, sx, 294, t_str, ft, parse_color(theme.text_primary), anchor="lb")
+                draw_text_exact(draw, sx + tw_t + cur_gap, 293, h_str, fh, parse_color(theme.accent), anchor="lb")
+
     def _render_desk_home_page(
         self,
         page: PageConfig,
@@ -1077,79 +1194,67 @@ class PageRenderer:
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
-        interval_s = int(round(self.config.display.refresh_interval_sec))
-        badge_text = None if state.ha_connected else "OFFLINE"
-        badge_col = None if state.ha_connected else parse_color(theme.warn)
-        draw_top_bar(
-            draw,
-            width,
-            page.title or "桌面主屏",
-            f"{interval_s}s 静默  {self._page_indicator(page)}",
-            theme,
-            badge_text=badge_text,
-            badge_color=badge_col,
-        )
-
-        # Upper left: large HH:MM clock + date + outdoor pill
-        left_x1 = 266
+        # Option C: full-height upper cards without top bar; float compact OFFLINE badge only if disconnected
+        left_x1 = 278
         upper_y1 = 216
-        draw_card(draw, (14, 38, left_x1, upper_y1), theme)
-        cx_left = (14 + left_x1) / 2
-        draw_centered_text(
-            draw,
-            cx_left,
-            104,
-            dt.strftime("%H:%M"),
-            get_font(74, bold=True),
-            parse_color(theme.text_primary),
-        )
+        draw_card(draw, (10, 10, left_x1, upper_y1), theme)
+        cx_left = (10 + left_x1) / 2
+        hhmm = dt.strftime("%H:%M")
+        f_clk = get_font(100, bold=True)
+        if text_size(draw, hhmm, f_clk)[0] > (left_x1 - 10) - 16:
+            f_clk = get_font(92, bold=True)
+        draw_centered_text(draw, cx_left, 88, hhmm, f_clk, parse_color(theme.text_primary))
         weekday_zh = _WEEKDAYS_ZH[dt.weekday()]
         draw_centered_text(
             draw,
             cx_left,
-            158,
+            170,
             f"{dt.month}月{dt.day}日  星期{weekday_zh[-1]}",
-            get_font(16, bold=False),
+            get_font(20, bold=True),
             parse_color("#CBD5E1"),
         )
+        motion_time = state.get_sensor_str("door_motion_time", "").strip()
+        if motion_time and motion_time != "--":
+            draw_centered_text(
+                draw,
+                cx_left,
+                198,
+                f"门前 {motion_time}",
+                get_font(13, bold=False),
+                parse_color(theme.text_muted),
+            )
+        if not state.ha_connected:
+            draw.rounded_rectangle((18, 18, 76, 36), radius=5, fill=parse_color(theme.warn))
+            draw_centered_text(draw, 47, 27, "OFFLINE", get_font(11, bold=True), (15, 23, 42))
 
+        # Upper right: large current weather + spacious 3-day HA forecast
+        right_x0 = 286
+        draw_card(draw, (right_x0, 10, width - 10, upper_y1), theme, top_accent_color=parse_color(theme.accent))
         w_temp, w_desc, _, _ = self._weather_summary_lines(state, page)
         w_hum = state.get_sensor_str("weather_hum", "--")
-        pill_text = f"{w_desc} · 室外 {w_temp}° · 湿度 {w_hum}%"
-        f_pill = get_font(12, bold=False)
-        pw_txt, _ = text_size(draw, pill_text, f_pill)
-        pill_w = min(left_x1 - 24, pw_txt + 20)
-        px0 = int(cx_left - pill_w / 2)
-        draw.rounded_rectangle(
-            (px0, 178, px0 + pill_w, 202),
-            radius=6,
-            fill=parse_color("#1A2338"),
-            outline=parse_color("#2C3B5E"),
-            width=1,
-        )
-        draw_centered_text(draw, cx_left, 190, pill_text, f_pill, parse_color(theme.accent))
-
-        # Upper right: current weather + 3-day HA forecast
-        right_x0 = 276
-        draw_card(draw, (right_x0, 38, width - 14, upper_y1), theme, top_accent_color=parse_color(theme.accent))
         temp_label = f"{w_temp}°" if w_temp != "--" else "--"
+        f_cur_temp = get_font(38, bold=True)
+        tw_cur, _ = text_size(draw, temp_label, f_cur_temp)
         draw_text_exact(
             draw,
-            right_x0 + 14,
-            54,
+            right_x0 + 12,
+            26,
             temp_label,
-            get_font(32, bold=True),
+            f_cur_temp,
             parse_color(theme.text_primary),
             anchor="lt",
         )
+        f_desc = get_font(20, bold=True)
+        max_desc_w = max(36.0, float((width - 20) - (right_x0 + 12 + tw_cur + 6)))
+        desc_fit = _truncate_text_to_width(draw, w_desc, f_desc, max_desc_w)
         draw_text_exact(
             draw,
-            right_x0 + 112,
-            58,
-            w_desc,
-            get_font(16, bold=True),
+            width - 20,
+            28,
+            desc_fit,
+            f_desc,
             parse_color(theme.accent),
-            anchor="lt",
+            anchor="rt",
         )
         days = state.get_weather_forecast()
         today_rng = (
@@ -1159,115 +1264,106 @@ class PageRenderer:
         )
         draw_text_exact(
             draw,
-            right_x0 + 112,
-            78,
+            width - 20,
+            56,
             today_rng,
-            get_font(11, bold=False),
+            get_font(14, bold=False),
             parse_color(theme.text_muted),
-            anchor="lt",
+            anchor="rt",
         )
-        draw.line((right_x0 + 14, 102, width - 28, 102), fill=parse_color(theme.card_border), width=1)
+        draw.line((right_x0 + 12, 84, width - 20, 84), fill=parse_color(theme.card_border), width=1)
 
         if days:
-            fy = 114
-            f_day = get_font(14, bold=True)
-            f_cond = get_font(14, bold=False)
-            f_rng = get_font(13, bold=False)
+            fy = 104
+            f_day = get_font(16, bold=True)
+            f_cond = get_font(16, bold=True)
+            f_rng = get_font(15, bold=True)
             for d in days[:3]:
                 cond_col = theme.accent if "雨" in d.condition or "雪" in d.condition else "#CBD5E1"
                 rng_txt = (
-                    f"{d.temp_low:2.0f}° / {d.temp_high:2.0f}°"
+                    f"{d.temp_low:.0f}/{d.temp_high:.0f}°"
                     if d.temp_low is not None and d.temp_high is not None
                     else "--"
                 )
-                draw_text_exact(draw, right_x0 + 14, fy + 10, d.label, f_day, parse_color(theme.text_primary), anchor="lm")
-                draw_text_exact(draw, right_x0 + 62, fy + 10, d.condition[:4], f_cond, parse_color(cond_col), anchor="lm")
-                draw_text_exact(draw, width - 28, fy + 10, rng_txt, f_rng, parse_color(theme.text_muted), anchor="rm")
-                fy += 32
+                draw_text_exact(draw, right_x0 + 12, fy, d.label, f_day, parse_color(theme.text_primary), anchor="lm")
+                draw_text_exact(draw, right_x0 + 54, fy, d.condition[:3], f_cond, parse_color(cond_col), anchor="lm")
+                draw_text_exact(draw, width - 20, fy, rng_txt, f_rng, parse_color(theme.text_muted), anchor="rm")
+                fy += 38
         else:
             draw_centered_text(
                 draw,
-                (right_x0 + width - 14) / 2,
-                156,
-                "等待天气预报同步…",
-                get_font(12, bold=False),
+                (right_x0 + width - 10) / 2,
+                148,
+                "等待预报同步…",
+                get_font(14, bold=False),
                 parse_color(theme.text_muted),
             )
 
-        # Bottom smart bar: active alerts override; idle shows drybox + 3-zone wine cabinet metrics
+        # Bottom smart bar: large alert pills + temp-only backfill when active; 4-col drybox & wine zones when idle
         alerts = self._collect_active_alerts(state)
         bar_accent = parse_color(alerts[0][2]) if alerts else parse_color(theme.accent)
-        draw_card(draw, (14, 226, width - 14, height - 12), theme, accent_color=bar_accent)
+        draw_card(draw, (10, 224, width - 10, height - 8), theme, accent_color=bar_accent)
 
-        header_left = "活跃提醒（需关注）" if alerts else "干燥箱 · 酒柜三层温湿度"
-        draw_text_exact(
-            draw,
-            28,
-            235,
-            header_left,
-            get_font(11, bold=False),
-            parse_color(theme.text_muted),
-            anchor="lt",
-        )
-        motion_time = state.get_sensor_str("door_motion_time", "").strip()
-        if motion_time and motion_time != "--":
-            draw_text_exact(
-                draw,
-                width - 28,
-                235,
-                f"上次门前 {motion_time}",
-                get_font(11, bold=False),
-                parse_color(theme.text_muted),
-                anchor="rt",
-            )
+        dry_val = state.get_sensor_str("drybox_hum", "--")
+        dry_txt = f"{dry_val}%" if dry_val != "--" else "--"
 
         if alerts:
-            cx = 28
-            for text_val, kind, dot_hex in alerts:
-                est_font = get_font(13, bold=True)
-                tw, _ = text_size(draw, text_val, est_font)
-                needed_w = tw + 32
-                if cx > 28 and cx + needed_w > width - 24:
+            cx = 22
+            right_limit = width - 18
+            min_pill_w = 104
+            pill_font_sz = 16
+            est_font = get_font(pill_font_sz, bold=True)
+            drawn_alerts = 0
+            for idx, (text_val, kind, dot_hex) in enumerate(alerts):
+                remaining_w = right_limit - cx
+                if idx > 0 and remaining_w < min_pill_w:
                     break
+                max_pill_text_w = max(44.0, float(remaining_w - 36))
+                display_txt = _truncate_text_to_width(draw, text_val, est_font, max_pill_text_w)
                 used_w = self._draw_status_pill(
-                    draw, cx, 262, text_val, kind=kind, dot_hex=dot_hex, font_size=13, pad_x=10, height=30
+                    draw, cx, 246, display_txt, kind=kind, dot_hex=dot_hex, font_size=pill_font_sz, pad_x=12, height=44
                 )
                 cx += used_w + 10
-        else:
-            col_x0 = 24
-            col_x1 = width - 20
-            col_w = (col_x1 - col_x0) / 4.0
-            f_col_lbl = get_font(12, bold=False)
-            f_dry_val = get_font(19, bold=True)
-            f_wine_t = get_font(17, bold=True)
-            f_wine_h = get_font(13, bold=True)
+                drawn_alerts += 1
 
-            dry_val = state.get_sensor_str("drybox_hum", "--")
-            dry_txt = f"{dry_val}%" if dry_val != "--" else "--"
+            if drawn_alerts == len(alerts):
+                col_x1 = width - 14
+                backfill_x0 = cx
+                rem_w = col_x1 - backfill_x0
+                min_zone_w = 62
+                dry_num = self._parse_float_safe(dry_val)
+                dry_alerting = dry_num is not None and dry_num > 60.0
+                compact_dry = f"{dry_num:.0f}%" if dry_num is not None else dry_txt
+                wt = state.get_sensor_str("wine_top_temp", "--")
+                wm = state.get_sensor_str("wine_mid_temp", "--")
+                wb = state.get_sensor_str("wine_bot_temp", "--")
+                candidates: list[tuple[str, str, str]] = [
+                    ("drybox_hum", state.get_sensor_label("drybox_hum", "干燥箱"), compact_dry),
+                    ("wine_top_temp", state.get_sensor_label("wine_top_temp", "酒柜上"), f"{wt}°" if wt != "--" else "--"),
+                    ("wine_mid_temp", state.get_sensor_label("wine_mid_temp", "酒柜中"), f"{wm}°" if wm != "--" else "--"),
+                    ("wine_bot_temp", state.get_sensor_label("wine_bot_temp", "酒柜底"), f"{wb}°" if wb != "--" else "--"),
+                ]
+                if dry_alerting:
+                    candidates = [c for c in candidates if c[0] != "drybox_hum"]
+                n_fit = min(len(candidates), int(rem_w // min_zone_w))
+                if n_fit > 0:
+                    div_x = int(round(backfill_x0 - 4))
+                    draw.line((div_x, 236, div_x, 300), fill=parse_color(theme.card_border), width=1)
+                    self._draw_env_zone_columns(
+                        draw,
+                        [(lbl, pv, None) for _, lbl, pv in candidates[:n_fit]],
+                        backfill_x0,
+                        col_x1,
+                        theme,
+                    )
+        else:
             zones = [
-                ("干燥箱", dry_txt, None),
-                ("酒柜上", state.get_sensor_str("wine_top_temp", "--"), state.get_sensor_str("wine_top_hum", "--")),
-                ("酒柜中", state.get_sensor_str("wine_mid_temp", "--"), state.get_sensor_str("wine_mid_hum", "--")),
-                ("酒柜底", state.get_sensor_str("wine_bot_temp", "--"), state.get_sensor_str("wine_bot_hum", "--")),
+                (state.get_sensor_label("drybox_hum", "干燥箱"), dry_txt, None),
+                (state.get_sensor_label("wine_top_temp", "酒柜上"), state.get_sensor_str("wine_top_temp", "--"), state.get_sensor_str("wine_top_hum", "--")),
+                (state.get_sensor_label("wine_mid_temp", "酒柜中"), state.get_sensor_str("wine_mid_temp", "--"), state.get_sensor_str("wine_mid_hum", "--")),
+                (state.get_sensor_label("wine_bot_temp", "酒柜底"), state.get_sensor_str("wine_bot_temp", "--"), state.get_sensor_str("wine_bot_hum", "--")),
             ]
-            for idx, (lbl, primary_v, hum_v) in enumerate(zones):
-                if idx > 0:
-                    dx = int(round(col_x0 + idx * col_w))
-                    draw.line((dx, 255, dx, 297), fill=parse_color(theme.card_border), width=1)
-                cx_col = col_x0 + (idx + 0.5) * col_w
-                draw_centered_text(draw, cx_col, 261, lbl, f_col_lbl, parse_color(theme.text_muted))
-                if hum_v is None:
-                    draw_centered_text(draw, cx_col, 285, primary_v, f_dry_val, parse_color(theme.accent))
-                else:
-                    t_str = f"{primary_v}°" if primary_v != "--" else "--"
-                    h_str = f"{hum_v}%" if hum_v != "--" else "--"
-                    tw_t, _ = text_size(draw, t_str, f_wine_t)
-                    tw_h, _ = text_size(draw, h_str, f_wine_h)
-                    gap = 4
-                    total_w = tw_t + gap + tw_h
-                    sx = cx_col - total_w / 2.0
-                    draw_text_exact(draw, sx, 292, t_str, f_wine_t, parse_color(theme.text_primary), anchor="lb")
-                    draw_text_exact(draw, sx + tw_t + gap, 291, h_str, f_wine_h, parse_color(theme.accent), anchor="lb")
+            self._draw_env_zone_columns(draw, zones, 18, width - 14, theme)
 
         return img
 
@@ -1283,150 +1379,113 @@ class PageRenderer:
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
-        interval_s = int(round(self.config.display.refresh_interval_sec))
-        badge_text = None if state.ha_connected else "OFFLINE"
-        badge_col = None if state.ha_connected else parse_color(theme.warn)
-        draw_top_bar(
-            draw,
-            width,
-            page.title or "近期家居动态",
-            f"{interval_s}s 静默  {self._page_indicator(page)}",
-            theme,
-            badge_text=badge_text,
-            badge_color=badge_col,
-        )
-
-        # Left column: clock + compact weather + summary pill
-        left_x1 = 204
-        draw_card(draw, (14, 38, left_x1, height - 12), theme)
-        cx_left = (14 + left_x1) / 2
-        draw_centered_text(draw, cx_left, 84, dt.strftime("%H:%M"), get_font(56, bold=True), parse_color(theme.text_primary))
+        # Option 4: top-left clock/weather + top-right latest hero event + bottom 3-item timeline
+        draw_card(draw, (10, 10, 186, 146), theme)
+        draw_centered_text(draw, 98, 52, dt.strftime("%H:%M"), get_font(54, bold=True), parse_color(theme.text_primary))
         draw_centered_text(
             draw,
-            cx_left,
-            126,
+            98,
+            94,
             f"{dt.month}月{dt.day}日  {_WEEKDAYS_ZH[dt.weekday()]}",
-            get_font(14, bold=False),
+            get_font(16, bold=True),
             parse_color("#CBD5E1"),
         )
-        draw.line((28, 148, left_x1 - 14, 148), fill=parse_color(theme.card_border), width=1)
-
-        w_temp, w_desc, today_str, tomorrow_str = self._weather_summary_lines(state, page)
-        draw_text_exact(
-            draw,
-            28,
-            162,
-            f"{w_temp}°" if w_temp != "--" else "--",
-            get_font(28, bold=True),
-            parse_color(theme.text_primary),
-            anchor="lt",
-        )
-        draw_text_exact(draw, 114, 168, w_desc, get_font(16, bold=True), parse_color(theme.accent), anchor="lt")
-        draw_text_exact(draw, 28, 204, today_str, get_font(12, bold=False), parse_color(theme.text_muted), anchor="lt")
-        draw_text_exact(draw, 28, 226, tomorrow_str, get_font(12, bold=False), parse_color("#CBD5E1"), anchor="lt")
-
-        alerts = self._collect_active_alerts(state)
-        if alerts:
-            self._draw_status_pill(
-                draw,
-                28,
-                266,
-                f"{len(alerts)} 项设备运行/提醒",
-                kind=alerts[0][1],
-                dot_hex=alerts[0][2],
-                font_size=12,
-                pad_x=9,
-                height=26,
-            )
-        else:
-            self._draw_status_pill(
-                draw,
-                28,
-                266,
-                "全屋传感器在线正常",
-                kind="ok",
-                dot_hex=theme.ok,
-                font_size=12,
-                pad_x=9,
-                height=26,
-            )
-
-        # Right column: recent event timeline (up to 4 items)
-        right_x0 = 214
-        draw_card(draw, (right_x0, 38, width - 14, height - 12), theme, top_accent_color=parse_color(theme.accent))
-        draw_text_exact(draw, right_x0 + 14, 52, "近期家居动态", get_font(14, bold=True), parse_color(theme.accent), anchor="lt")
+        w_temp, w_desc, _, _ = self._weather_summary_lines(state, page)
+        wx_str = f"{w_temp}°  {w_desc}" if w_temp != "--" else w_desc
+        f_wx = get_font(19, bold=True)
+        wx_fit = _truncate_text_to_width(draw, wx_str, f_wx, 162.0)
+        draw_centered_text(draw, 98, 124, wx_fit, f_wx, parse_color(theme.accent))
+        if not state.ha_connected:
+            draw.rounded_rectangle((16, 16, 74, 34), radius=5, fill=parse_color(theme.warn))
+            draw_centered_text(draw, 45, 25, "OFFLINE", get_font(11, bold=True), (15, 23, 42))
 
         events = state.get_recent_events(limit=4)
-        draw_text_exact(
-            draw,
-            width - 28,
-            54,
-            f"最近 {len(events)} 条" if events else "等待事件",
-            get_font(11, bold=False),
-            parse_color(theme.text_muted),
-            anchor="rt",
-        )
+        level_colors = {
+            "warn": theme.warn,
+            "info": theme.accent,
+            "ok": theme.ok,
+            "muted": theme.text_muted,
+        }
 
         if events:
-            line_x = right_x0 + 26
-            if len(events) > 1:
-                last_y = 96 + (len(events) - 1) * 48
-                draw.line((line_x, 96, line_x, last_y), fill=parse_color("#2B3958"), width=2)
-            level_colors = {
-                "warn": theme.warn,
-                "info": theme.accent,
-                "ok": theme.ok,
-                "muted": theme.text_muted,
-            }
-            ey = 90
-            f_time = get_font(12, bold=True)
-            f_main = get_font(13, bold=True)
-            f_sub = get_font(11, bold=False)
-            for ev in events:
+            ev0 = events[0]
+            col0 = parse_color(level_colors.get(ev0.level, theme.accent))
+            ts0 = datetime.fromtimestamp(ev0.timestamp).astimezone().strftime("%H:%M")
+            draw_card(draw, (194, 10, width - 10, 146), theme, accent_color=col0)
+            draw_text_exact(draw, 212, 24, f"最新动态 · {ts0}", get_font(15, bold=True), col0, anchor="lt")
+            max_hero_w = float((width - 24) - 212)
+            if " · " in ev0.title:
+                head, action = ev0.title.split(" · ", 1)
+                f_head = get_font(21, bold=True)
+                f_act = get_font(19, bold=True)
+                draw_text_exact(
+                    draw,
+                    212,
+                    52,
+                    _truncate_text_to_width(draw, head, f_head, max_hero_w),
+                    f_head,
+                    parse_color(theme.text_primary),
+                    anchor="lt",
+                )
+                draw_text_exact(
+                    draw,
+                    212,
+                    80,
+                    _truncate_text_to_width(draw, action, f_act, max_hero_w),
+                    f_act,
+                    parse_color("#E2E8F0"),
+                    anchor="lt",
+                )
+            else:
+                f_hero = get_font(20, bold=True)
+                hero_lines = wrap_text(draw, ev0.title, f_hero, max_width=max_hero_w)[:2]
+                hy = 52
+                for ln in hero_lines:
+                    draw_text_exact(draw, 212, hy, ln, f_hero, parse_color(theme.text_primary), anchor="lt")
+                    hy += 26
+            det0 = ev0.detail or "状态变更已记录"
+            f_det = get_font(14, bold=False)
+            draw_text_exact(
+                draw,
+                212,
+                116,
+                _truncate_text_to_width(draw, det0, f_det, max_hero_w),
+                f_det,
+                parse_color(theme.text_muted),
+                anchor="lt",
+            )
+        else:
+            draw_card(draw, (194, 10, width - 10, 146), theme, top_accent_color=parse_color(theme.accent))
+            cx_hero = (194 + width - 10) / 2
+            draw_centered_text(draw, cx_hero, 66, "暂无近期动态", get_font(18, bold=True), parse_color(theme.text_muted))
+            draw_centered_text(draw, cx_hero, 98, "门前/家电动作会显示在此", get_font(13, bold=False), parse_color("#64748B"))
+
+        draw_card(draw, (10, 154, width - 10, height - 10), theme)
+        if len(events) > 1:
+            ey = 180
+            f_ts = get_font(18, bold=True)
+            f_tit = get_font(19, bold=True)
+            max_row_w = float((width - 24) - 108)
+            for idx, ev in enumerate(events[1:4]):
                 col_rgb = parse_color(level_colors.get(ev.level, theme.accent))
                 ts_str = datetime.fromtimestamp(ev.timestamp).astimezone().strftime("%H:%M")
-                draw.ellipse(
-                    (line_x - 5, ey + 2, line_x + 5, ey + 12),
-                    fill=col_rgb,
-                    outline=parse_color(theme.card_bg),
-                    width=1,
-                )
-                draw_text_exact(draw, right_x0 + 40, ey + 7, ts_str, f_time, col_rgb, anchor="lm")
+                if idx > 0:
+                    draw.line((24, ey - 25, width - 24, ey - 25), fill=parse_color("#1D273E"), width=1)
+                draw.ellipse((24, ey - 5, 34, ey + 5), fill=col_rgb)
+                draw_text_exact(draw, 44, ey, ts_str, f_ts, col_rgb, anchor="lm")
                 draw_text_exact(
-                    draw, right_x0 + 80, ey + 7, ev.title[:16], f_main, parse_color(theme.text_primary), anchor="lm"
+                    draw,
+                    108,
+                    ey,
+                    _truncate_text_to_width(draw, ev.title, f_tit, max_row_w),
+                    f_tit,
+                    parse_color(theme.text_primary),
+                    anchor="lm",
                 )
-                sub_line = ev.detail or "状态变更已记录"
-                draw_text_exact(
-                    draw, right_x0 + 80, ey + 23, sub_line[:22], f_sub, parse_color(theme.text_muted), anchor="lm"
-                )
-                ey += 48
+                ey += 50
         else:
-            draw_centered_text(
-                draw,
-                (right_x0 + width - 14) / 2,
-                168,
-                "暂无近期状态变动",
-                get_font(14, bold=True),
-                parse_color(theme.text_muted),
-            )
-            draw_centered_text(
-                draw,
-                (right_x0 + width - 14) / 2,
-                192,
-                "门前移动、风扇或洗衣机动作会显示在此",
-                get_font(11, bold=False),
-                parse_color("#64748B"),
-            )
+            draw_centered_text(draw, width / 2, 232, "更多动态将按时间线排列在此", get_font(15, bold=False), parse_color("#64748B"))
 
-        draw.line((right_x0 + 14, height - 38, width - 28, height - 38), fill=parse_color(theme.card_border), width=1)
-        draw_centered_text(
-            draw,
-            (right_x0 + width - 14) / 2,
-            height - 25,
-            "按 Stream Deck 随时看曲线 / 门前实时图",
-            get_font(11, bold=False),
-            parse_color(theme.text_muted),
-        )
         return img
 
     def _render_now_playing_page(
@@ -1443,155 +1502,156 @@ class PageRenderer:
         draw = ImageDraw.Draw(img)
 
         media = state.get_media()
-        badge_txt = "PLAY" if media.is_playing else ("PAUSE" if media.title else "IDLE")
-        badge_col = parse_color("#EF4444") if media.is_playing else parse_color("#94A3B8")
-        top_title = "自动切入 · 正在播放" if auto_mode else (page.title or "正在播放")
-        draw_top_bar(
-            draw,
-            width,
-            top_title,
-            f"MediaRemote  {self._page_indicator(page)}",
-            theme,
-            badge_text=badge_txt,
-            badge_color=badge_col,
-        )
 
-        # Upper compact clock + weather card
-        draw_card(draw, (14, 38, width - 14, 140), theme)
+        # Option 1: top large clock + weather bar, bottom 164px cover + large track info
+        draw_card(draw, (10, 10, width - 10, 96), theme)
         draw_text_exact(
             draw,
-            28,
-            89,
+            24,
+            53,
             dt.strftime("%H:%M"),
-            get_font(62, bold=True),
+            get_font(64, bold=True),
             parse_color(theme.text_primary),
             anchor="lm",
         )
         draw_text_exact(
             draw,
-            204,
-            74,
+            206,
+            40,
             f"{dt.month}月{dt.day}日",
-            get_font(15, bold=True),
+            get_font(18, bold=True),
             parse_color("#CBD5E1"),
             anchor="lm",
         )
         draw_text_exact(
             draw,
-            204,
-            98,
-            _WEEKDAYS_ZH[dt.weekday()],
-            get_font(14, bold=False),
+            206,
+            66,
+            f"星期{_WEEKDAYS_ZH[dt.weekday()][-1]}",
+            get_font(15, bold=False),
             parse_color(theme.text_muted),
             anchor="lm",
         )
-        draw.line((282, 52, 282, 126), fill=parse_color(theme.card_border), width=1)
+        draw.line((290, 24, 290, 82), fill=parse_color(theme.card_border), width=1)
 
-        w_temp, w_desc, today_str, tomorrow_str = self._weather_summary_lines(state, page)
+        w_temp, w_desc, _, _ = self._weather_summary_lines(state, page)
+        w_hum = state.get_sensor_str("weather_hum", "--")
+        temp_label = f"{w_temp}°" if w_temp != "--" else "--"
+        f_cur_temp = get_font(32, bold=True)
+        tw_cur, _ = text_size(draw, temp_label, f_cur_temp)
+        draw_text_exact(draw, 304, 53, temp_label, f_cur_temp, parse_color(theme.text_primary), anchor="lm")
+        f_desc = get_font(18, bold=True)
+        max_desc_w = max(36.0, float((width - 24) - (304 + tw_cur + 8)))
         draw_text_exact(
             draw,
-            298,
-            56,
-            f"{w_temp}°" if w_temp != "--" else "--",
-            get_font(26, bold=True),
-            parse_color(theme.text_primary),
-            anchor="lt",
+            width - 24,
+            40,
+            _truncate_text_to_width(draw, w_desc, f_desc, max_desc_w),
+            f_desc,
+            parse_color(theme.accent),
+            anchor="rm",
         )
-        draw_text_exact(draw, 378, 62, w_desc, get_font(16, bold=True), parse_color(theme.accent), anchor="lt")
-        draw_text_exact(draw, 298, 94, today_str, get_font(12, bold=False), parse_color(theme.text_muted), anchor="lt")
-        draw_text_exact(draw, 298, 112, tomorrow_str, get_font(12, bold=False), parse_color("#CBD5E1"), anchor="lt")
+        days = state.get_weather_forecast()
+        today_rng = (
+            f"{days[0].temp_low:.0f}° ~ {days[0].temp_high:.0f}°"
+            if days and days[0].temp_low is not None and days[0].temp_high is not None
+            else f"湿度 {w_hum}%"
+        )
+        draw_text_exact(
+            draw,
+            width - 24,
+            65,
+            today_rng,
+            get_font(14, bold=False),
+            parse_color(theme.text_muted),
+            anchor="rm",
+        )
 
         # Lower Now Playing card
         accent_hex = "#EF4444" if media.is_playing else theme.accent
-        draw_card(draw, (14, 150, width - 14, height - 12), theme, accent_color=parse_color(accent_hex))
+        draw_card(draw, (10, 104, width - 10, height - 10), theme, accent_color=parse_color(accent_hex))
 
         if media.title:
-            art_box = (28, 172, 140, 284)
+            art_box = (26, 126, 190, 290)
             if media.artwork is not None:
-                cover = ImageOps.fit(media.artwork.convert("RGB"), (112, 112), method=Image.Resampling.LANCZOS)
+                cover = ImageOps.fit(media.artwork.convert("RGB"), (164, 164), method=Image.Resampling.LANCZOS)
             else:
-                cover = Image.new("RGB", (112, 112), (22, 32, 54))
+                cover = Image.new("RGB", (164, 164), (22, 32, 54))
                 cd = ImageDraw.Draw(cover)
-                cd.ellipse((14, 14, 98, 98), fill=(15, 23, 42), outline=parse_color(theme.accent), width=3)
-                cd.ellipse((45, 45, 67, 67), fill=parse_color("#EF4444"))
-            mask = Image.new("L", (112, 112), 0)
-            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 111, 111), radius=10, fill=255)
+                cd.ellipse((20, 20, 144, 144), fill=(15, 23, 42), outline=parse_color(theme.accent), width=4)
+                cd.ellipse((68, 68, 96, 96), fill=parse_color("#EF4444"))
+            mask = Image.new("L", (164, 164), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 163, 163), radius=12, fill=255)
             img.paste(cover, (art_box[0], art_box[1]), mask)
-            draw.rounded_rectangle(art_box, radius=10, outline=parse_color("#334155"), width=1)
+            draw.rounded_rectangle(art_box, radius=12, outline=parse_color("#334155"), width=1)
 
             dot_col = "#EF4444" if media.is_playing else theme.warn
-            tag_text = f"{'正在播放' if media.is_playing else '已暂停'} · {media.source or '网易云音乐'}"
+            src = media.source or "网易云音乐"
+            prefix = "自动切入 · " if auto_mode else ""
+            tag_text = f"{prefix}{'正在播放' if media.is_playing else '已暂停'} · {src}"
             tag_col = "#FCA5A5" if media.is_playing else "#FDE68A"
-            draw.ellipse((156, 174, 163, 181), fill=parse_color(dot_col))
-            draw_text_exact(draw, 169, 177, tag_text, get_font(12, bold=True), parse_color(tag_col), anchor="lm")
+            max_right_w = float((width - 26) - 208)
+            f_tag = get_font(15, bold=True)
+            draw.ellipse((208, 134, 217, 143), fill=parse_color(dot_col))
+            draw_text_exact(
+                draw,
+                224,
+                138,
+                _truncate_text_to_width(draw, tag_text, f_tag, max(40.0, max_right_w - 18.0)),
+                f_tag,
+                parse_color(tag_col),
+                anchor="lm",
+            )
 
-            f_track = get_font(17, bold=True)
-            max_track_w = width - 156 - 24
-            lines = wrap_text(draw, media.title, f_track, max_width=max_track_w)[:2]
+            f_track = get_font(24, bold=True)
+            lines = wrap_text(draw, media.title, f_track, max_width=max_right_w)[:2]
             if len(lines) == 2 and len("".join(lines).replace(" ", "")) < len(media.title.replace(" ", "")):
                 lines[1] = lines[1][:-1].rstrip() + "…"
-            ty = 196
-            for line in lines:
-                draw_text_exact(draw, 156, ty, line, f_track, parse_color(theme.text_primary), anchor="lt")
-                ty += 22
+            if len(lines) <= 1:
+                if lines:
+                    draw_text_exact(draw, 208, 162, lines[0], f_track, parse_color(theme.text_primary), anchor="lt")
+                meta_y = 198
+            else:
+                draw_text_exact(draw, 208, 156, lines[0], f_track, parse_color(theme.text_primary), anchor="lt")
+                draw_text_exact(draw, 208, 184, lines[1], f_track, parse_color(theme.text_primary), anchor="lt")
+                meta_y = 216
 
             meta_parts = [p for p in (media.artist, media.album) if p]
             meta_txt = " · ".join(meta_parts) or "桌面媒体"
-            f_meta = get_font(13, bold=False)
-            meta_lines = wrap_text(draw, meta_txt, f_meta, max_width=max_track_w)
-            meta_disp = meta_lines[0] if meta_lines else meta_txt
-            if len(meta_lines) > 1:
-                meta_disp = meta_disp[:-1].rstrip() + "…"
-            draw_text_exact(draw, 156, 244, meta_disp, f_meta, parse_color("#CBD5E1"), anchor="lt")
+            f_meta = get_font(17, bold=False)
+            draw_text_exact(
+                draw,
+                208,
+                meta_y,
+                _truncate_text_to_width(draw, meta_txt, f_meta, max_right_w),
+                f_meta,
+                parse_color("#CBD5E1"),
+                anchor="lt",
+            )
 
-            bar_x0, bar_x1, bar_y0, bar_y1 = 156, width - 30, 272, 278
-            draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=3, fill=parse_color(theme.track_bg))
+            bar_x0, bar_x1, bar_y0, bar_y1 = 208, width - 26, 250, 258
+            draw.rounded_rectangle((bar_x0, bar_y0, bar_x1, bar_y1), radius=4, fill=parse_color(theme.track_bg))
             elapsed = media.current_elapsed_sec()
             if media.duration_sec > 0:
                 ratio = max(0.0, min(1.0, elapsed / media.duration_sec))
                 fill_x1 = max(bar_x0 + 4, bar_x0 + int((bar_x1 - bar_x0) * ratio))
-                draw.rounded_rectangle((bar_x0, bar_y0, fill_x1, bar_y1), radius=3, fill=parse_color(dot_col))
+                draw.rounded_rectangle((bar_x0, bar_y0, fill_x1, bar_y1), radius=4, fill=parse_color(dot_col))
 
-            draw_text_exact(
-                draw,
-                bar_x0,
-                284,
-                self._format_mmss(elapsed),
-                get_font(11, bold=False),
-                parse_color(theme.text_muted),
-                anchor="lt",
-            )
-            hint_txt = "停播 15s 自动退回主页" if auto_mode else "30s 静默同步 · 切歌瞬时更新"
-            draw_text_exact(
-                draw,
-                (bar_x0 + bar_x1) / 2,
-                284,
-                hint_txt,
-                get_font(11, bold=False),
-                parse_color("#64748B"),
-                anchor="ct",
-            )
+            f_mmss = get_font(15, bold=True)
+            draw_text_exact(draw, bar_x0, 268, self._format_mmss(elapsed), f_mmss, parse_color(theme.text_muted), anchor="lt")
             dur_txt = self._format_mmss(media.duration_sec) if media.duration_sec > 0 else "--:--"
-            draw_text_exact(
-                draw,
-                bar_x1,
-                284,
-                dur_txt,
-                get_font(11, bold=False),
-                parse_color(theme.text_muted),
-                anchor="rt",
-            )
+            draw_text_exact(draw, bar_x1, 268, dur_txt, f_mmss, parse_color(theme.text_muted), anchor="rt")
         else:
             cx_card = width / 2
-            draw.ellipse((220, 174, 260, 214), fill=(22, 32, 54), outline=parse_color(theme.accent), width=2)
-            draw.ellipse((235, 189, 245, 199), fill=parse_color(theme.accent))
-            draw_centered_text(draw, cx_card, 236, "当前未播放音乐", get_font(16, bold=True), parse_color(theme.text_primary))
+            draw.ellipse((214, 132, 266, 184), fill=(22, 32, 54), outline=parse_color(theme.accent), width=3)
+            draw.ellipse((233, 151, 247, 165), fill=parse_color(theme.accent))
+            draw_centered_text(draw, cx_card, 218, "当前未播放音乐", get_font(20, bold=True), parse_color(theme.text_primary))
             draw_centered_text(
                 draw,
                 cx_card,
-                264,
+                252,
                 "打开网易云播放后自动显示封面与曲目",
-                get_font(12, bold=False),
+                get_font(14, bold=False),
                 parse_color(theme.text_muted),
             )
 

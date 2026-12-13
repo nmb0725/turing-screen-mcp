@@ -7,7 +7,7 @@ Cross-platform Python driver (`macOS` / `Windows` / `Linux`) for the 320×480 US
 ## Current Status
 
 - **Step 1**: Reverse-engineered serial protocol (`255` cold-boot handshake, `RGB565 LE`, `16×16` dirty-rect updates, CDC 64-byte packet boundary fix, full-frame coalescing) — **Done & verified on hardware**
-- **Step 2**: YAML multi-page dashboard renderer (`overview`, `system`, `home_clock`, `night_clock`, `NoticeOverlay`, `CardOverlay`, `ImageOverlay` with repeat-press toggle-off & non-clipping bottom bar, dual Y-axis `ChartOverlay` with smart `min_span` jitter dampening) + FastAPI browser virtual screen preview — **Done**
+- **Step 2**: YAML multi-page dashboard renderer (`desk_home`, `event_feed`, `now_playing`, `night_clock` + legacy `overview`, `homelab`, `home_env`, `NoticeOverlay`, `CardOverlay`, `ImageOverlay` with repeat-press toggle-off & non-clipping bottom bar, dual Y-axis `ChartOverlay` with smart `min_span` jitter dampening) + FastAPI browser virtual screen preview — **Done**
 - **Step 3**: Home Assistant REST polling (`/api/states`, `/api/history/period`, and `/api/camera_proxy`) + MQTT Discovery (`light.<id>_backlight`, `select.<id>_page`, `button.<id>_clear_overlay` with English entity IDs + `{prefix}/chart`, `{prefix}/camera` & custom sensor topics) — **Done & verified live**
 - **Step 4**: Remote Display & Stream Deck HTTP API (`POST /api/notify`, `/api/card`, `/api/chart/ha`, `/api/camera/ha`, `/api/image`, `/api/sensor`, `/api/control` + silent `GET /api/sd/*` endpoints) — **Done & verified live**
 - **Step 5**: MCP Server (`scripts/run_mcp.py`, 13 `screen_*` tools including HA charts, camera snapshots & chart theme switching), USB auto-reconnect, Mac mini `launchd` template & `Dockerfile` — **Done**
@@ -71,7 +71,7 @@ Or run via `stdio` proxy (`scripts/run_mcp.py --api-url http://127.0.0.1:8765`).
 
 Use Elgato Stream Deck's built-in **Website** action with **GET request in background** (`openInBrowser: false`) for instant, windowless control:
 
-- **Switch page**: `GET http://127.0.0.1:8765/api/sd/page/{overview|homelab|home_env|night_clock|next}`
+- **Switch page**: `GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next}`
 - **Power**: `GET http://127.0.0.1:8765/api/sd/power/{on|off|toggle}`
 - **Brightness**: `GET http://127.0.0.1:8765/api/sd/brightness/{up|down|0..100}`
 - **Overlays**: `GET http://127.0.0.1:8765/api/sd/notify?title=...&body=...&level=warn&duration_sec=15`, `GET http://127.0.0.1:8765/api/sd/card/status`, `GET http://127.0.0.1:8765/api/sd/overlay/clear`

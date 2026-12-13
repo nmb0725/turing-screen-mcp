@@ -11,8 +11,14 @@ from typing import Callable
 
 from PIL import Image
 
-from .collectors.ha_rest import HaRestCollector, _parse_iso_timestamp, format_ha_state_event
+from .collectors.ha_rest import (
+    HaRestCollector,
+    _parse_iso_timestamp,
+    extract_ha_friendly_name,
+    format_ha_state_event,
+)
 from .collectors.media_macos import MacOsMediaCollector
+from .collectors.sleep_macos import MacOsSleepWatcher
 from .collectors.system import SystemCollector
 from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
@@ -33,6 +39,7 @@ class DisplayRuntime:
         enable_mqtt: bool = True,
         enable_ha_api: bool = True,
         enable_media: bool = True,
+        enable_sleep_sync: bool | None = None,
         reconnect_interval_sec: float = 5.0,
     ) -> None:
         self.config = config or load_config()
@@ -42,6 +49,7 @@ class DisplayRuntime:
         self.enable_mqtt = enable_mqtt
         self.enable_ha_api = enable_ha_api
         self.enable_media = enable_media
+        self.enable_sleep_sync = bool(enable_hardware) if enable_sleep_sync is None else bool(enable_sleep_sync)
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
 
         page_ids = [p.id for p in self.config.pages]
@@ -70,6 +78,7 @@ class DisplayRuntime:
         self._last_ha_poll: float = 0.0
         self._last_forecast_poll: float = 0.0
         self._last_watched_states: dict[str, str] = {}
+        self._entity_labels_seeded: bool = False
         self._ha_collector: HaRestCollector | None = (
             HaRestCollector(self.config.ha_api)
             if (self.enable_ha_api and self.config.ha_api.enabled and self.config.ha_api.token)
@@ -78,6 +87,13 @@ class DisplayRuntime:
         self._media_collector: MacOsMediaCollector | None = (
             MacOsMediaCollector(source_label=self.config.media.source_label)
             if (self.enable_media and self.config.media.enabled and sys.platform == "darwin")
+            else None
+        )
+        self._host_sleeping: bool = False
+        self._power_before_host_sleep: bool | None = None
+        self._sleep_watcher: MacOsSleepWatcher | None = (
+            MacOsSleepWatcher(on_sleep=self.handle_host_sleep, on_wake=self.handle_host_wake)
+            if (self.enable_sleep_sync and self.config.display.sleep_with_host and sys.platform == "darwin")
             else None
         )
         self._mqtt_bridge = None
@@ -172,11 +188,32 @@ class DisplayRuntime:
                 values, raw_states = self._ha_collector.fetch_all_with_states()
             else:
                 values = self._ha_collector.fetch_all()
+            bindings_by_key = {b.key: b for b in self.config.ha_api.entities}
+            sync_names = bool(self.config.ha_api.sync_friendly_names)
             for key, val in values.items():
-                self.state.set_sensor(key, val)
+                binding = bindings_by_key.get(key)
+                resolved_label: str | None = None
+                if binding is not None:
+                    if binding.label:
+                        resolved_label = binding.label
+                    elif sync_names:
+                        if raw_states:
+                            resolved_label = extract_ha_friendly_name(raw_states.get(binding.entity_id))
+                    else:
+                        resolved_label = ""
+                self.state.set_sensor(key, val, label=resolved_label)
             if raw_states and self.config.ha_api.event_entities:
+                labels_changed = False
+                if sync_names:
+                    ha_event_labels = {
+                        eid: extract_ha_friendly_name(raw_states.get(eid))
+                        for eid in self.config.ha_api.event_entities
+                    }
+                    labels_changed = self.state.set_entity_labels(ha_event_labels, replace=True)
+                elif self.state.entity_labels:
+                    labels_changed = self.state.set_entity_labels({}, replace=True)
                 now_ts = time.time()
-                for eid, label in self.config.ha_api.event_entities.items():
+                for eid, fallback_label in self.config.ha_api.event_entities.items():
                     raw_obj = raw_states.get(eid)
                     if not isinstance(raw_obj, dict):
                         continue
@@ -196,7 +233,12 @@ class DisplayRuntime:
                     prev_state = self._last_watched_states.get(eid)
                     self._last_watched_states[eid] = cur_state
                     if prev_seen and cur_state != prev_state:
-                        formatted = format_ha_state_event(eid, label, cur_state, prev_state=prev_state)
+                        effective_label = (
+                            (self.state.get_entity_label(eid) if sync_names else "")
+                            or fallback_label
+                            or eid
+                        )
+                        formatted = format_ha_state_event(eid, effective_label, cur_state, prev_state=prev_state)
                         if formatted is not None:
                             title, detail, level = formatted
                             ev_ts = _parse_iso_timestamp(cur_state) if eid.startswith("event.") else None
@@ -209,6 +251,9 @@ class DisplayRuntime:
                                     entity_id=eid,
                                 )
                             )
+                if self._entity_labels_seeded and labels_changed:
+                    self.poll_ha_events_once()
+                self._entity_labels_seeded = True
             if values or raw_states:
                 self.state.ha_connected = True
             self._last_ha_poll = time.monotonic()
@@ -236,8 +281,13 @@ class DisplayRuntime:
         if self._ha_collector is None or not self.config.ha_api.event_entities:
             return 0
         try:
+            sync_names = bool(self.config.ha_api.sync_friendly_names)
+            effective_labels = {
+                eid: ((self.state.get_entity_label(eid) if sync_names else "") or fallback or eid)
+                for eid, fallback in self.config.ha_api.event_entities.items()
+            }
             events = self._ha_collector.fetch_recent_events(
-                self.config.ha_api.event_entities,
+                effective_labels,
                 hours=24.0,
                 limit=12,
             )
@@ -322,6 +372,9 @@ class DisplayRuntime:
             return
         self._stop_event.clear()
         self._wake_event.clear()
+        self._entity_labels_seeded = False
+        self._host_sleeping = False
+        self._power_before_host_sleep = None
         self.connect_hardware()
         self.start_mqtt()
         self.poll_ha_once(render=False)
@@ -334,11 +387,18 @@ class DisplayRuntime:
         if self._media_collector is not None:
             self._media_thread = threading.Thread(target=self._media_loop, name="turing-media-loop", daemon=True)
             self._media_thread.start()
+        if self._sleep_watcher is not None:
+            self._sleep_watcher.start()
 
     def stop(self) -> None:
         """Stop background loop, MQTT bridge, and close hardware port."""
         self._stop_event.set()
         self._wake_event.set()
+        if self._sleep_watcher is not None:
+            try:
+                self._sleep_watcher.stop()
+            except Exception:
+                pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=3.0)
         if self._media_thread is not None and self._media_thread.is_alive():
@@ -464,7 +524,31 @@ class DisplayRuntime:
         self._notify_state_listeners()
         return clamped
 
-    def set_power(self, on: bool) -> bool:
+    def handle_host_sleep(self) -> None:
+        """Power off the screen when host display/system sleeps while preserving manual intent."""
+        if self._host_sleeping:
+            return
+        self._host_sleeping = True
+        self._power_before_host_sleep = self.state.screen_on
+        if self.state.screen_on:
+            self.set_power(False, _from_host_sleep=True)
+
+    def handle_host_wake(self) -> None:
+        """Restore screen power on host wake only if it was on before sleep (or turned on manually)."""
+        if not self._host_sleeping:
+            return
+        self._host_sleeping = False
+        should_restore = bool(self._power_before_host_sleep)
+        self._power_before_host_sleep = None
+        if should_restore and not self.state.screen_on:
+            if self.enable_hardware and not self.state.hardware_connected:
+                self.connect_hardware()
+            self.set_power(True, _from_host_sleep=True)
+            self.wake_loop()
+
+    def set_power(self, on: bool, *, _from_host_sleep: bool = False) -> bool:
+        if not _from_host_sleep and self._host_sleeping:
+            self._power_before_host_sleep = bool(on)
         self.state.screen_on = bool(on)
         if self._screen is not None:
             try:
@@ -480,7 +564,7 @@ class DisplayRuntime:
         self._notify_state_listeners()
         return self.state.screen_on
 
-    def set_sensor(self, key: str, value: str, unit: str = "", label: str = "") -> None:
+    def set_sensor(self, key: str, value: str, unit: str | None = None, label: str | None = None) -> None:
         self.state.set_sensor(key=key, value=value, unit=unit, label=label)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
 

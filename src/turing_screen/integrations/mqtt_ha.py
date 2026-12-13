@@ -210,7 +210,7 @@ class MqttHaBridge:
         if topic in self._sub_map:
             sub = self._sub_map[topic]
             val = extract_json_path(text, sub.json_path)
-            self.runtime.set_sensor(sub.key, val, unit=sub.unit, label=sub.label)
+            self.runtime.set_sensor(sub.key, val, unit=sub.unit or None, label=sub.label or None)
             return
 
         if topic.startswith(f"{self._prefix}/sensor/"):

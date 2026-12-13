@@ -196,6 +196,7 @@ class AppState:
         self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | None = None
         self.weather_forecast: list[WeatherForecastDay] = []
         self.recent_events: list[HomeEvent] = []
+        self.entity_labels: dict[str, str] = {}
         self.media: MediaPlaybackState = MediaPlaybackState()
         self.media_auto_active: bool = False
 
@@ -214,13 +215,22 @@ class AppState:
             if len(self.net_down_history) > max_history:
                 self.net_down_history = self.net_down_history[-max_history:]
 
-    def set_sensor(self, key: str, value: str, unit: str = "", label: str = "") -> None:
+    def set_sensor(self, key: str, value: str, unit: str | None = None, label: str | None = None) -> None:
         with self._lock:
+            existing = self.sensors.get(key)
+            if label is None:
+                resolved_label = existing.label if existing is not None else ""
+            else:
+                resolved_label = str(label).strip()
+            if unit is None:
+                resolved_unit = existing.unit if existing is not None else ""
+            else:
+                resolved_unit = str(unit)
             self.sensors[key] = SensorValue(
                 key=key,
                 value=str(value),
-                unit=unit,
-                label=label,
+                unit=resolved_unit,
+                label=resolved_label,
                 updated_at=time.time(),
             )
 
@@ -228,6 +238,45 @@ class AppState:
         with self._lock:
             item = self.sensors.get(key)
             return item.value if item is not None else default
+
+    def get_sensor_label(self, key: str, default: str = "") -> str:
+        with self._lock:
+            item = self.sensors.get(key)
+            if item is not None:
+                lbl = item.label.strip()
+                if lbl:
+                    return lbl
+            return default
+
+    def set_entity_labels(self, labels: dict[str, str], *, replace: bool = False) -> bool:
+        """Update entity display labels; empty values clear entries. Returns True if changed."""
+        with self._lock:
+            changed = False
+            next_non_empty: set[str] = set()
+            for eid, lbl in labels.items():
+                clean_eid = str(eid).strip()
+                if not clean_eid:
+                    continue
+                clean_lbl = str(lbl or "").strip()
+                if not clean_lbl:
+                    if clean_eid in self.entity_labels:
+                        del self.entity_labels[clean_eid]
+                        changed = True
+                    continue
+                next_non_empty.add(clean_eid)
+                if self.entity_labels.get(clean_eid) != clean_lbl:
+                    self.entity_labels[clean_eid] = clean_lbl
+                    changed = True
+            if replace:
+                for stale_eid in [k for k in self.entity_labels if k not in next_non_empty]:
+                    del self.entity_labels[stale_eid]
+                    changed = True
+            return changed
+
+    def get_entity_label(self, entity_id: str, default: str = "") -> str:
+        with self._lock:
+            lbl = self.entity_labels.get(str(entity_id).strip(), "").strip()
+            return lbl or default
 
     def set_page(self, page_id: str) -> str:
         with self._lock:
@@ -429,6 +478,8 @@ class AppState:
                 "recent_events_count": len(self.recent_events),
                 "forecast_days": len(self.weather_forecast),
                 "sensors": {k: v.value for k, v in self.sensors.items()},
+                "sensor_labels": {k: v.label for k, v in self.sensors.items() if v.label},
+                "entity_labels": dict(self.entity_labels),
                 "last_present": (
                     {
                         "rects": stats.rects,
