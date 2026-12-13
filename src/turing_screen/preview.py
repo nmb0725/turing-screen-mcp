@@ -82,6 +82,7 @@ class HaChartSeriesRequest(BaseModel):
     unit: str = ""
     color: str = ""
     decimals: int = 1
+    min_span: float | None = None
 
 
 class HaChartRequest(BaseModel):
@@ -93,6 +94,14 @@ class HaChartRequest(BaseModel):
     status_label: str = ""
     toggle: bool = True
     chart_key: str | None = None
+
+
+class HaCameraRequest(BaseModel):
+    entity_id: str
+    caption: str = "门前画面"
+    duration_sec: float = Field(default=20.0, ge=3.0, le=300.0)
+    toggle: bool = True
+    overlay_key: str | None = None
 
 
 _INDEX_HTML = """<!doctype html>
@@ -619,6 +628,40 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
                 status_label=status_label,
                 toggle=toggle,
                 chart_key=chart_key or None,
+                async_fetch=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/camera/ha")
+    def api_camera_ha(req: HaCameraRequest) -> dict[str, object]:
+        try:
+            return runtime.show_ha_camera_snapshot(
+                entity_id=req.entity_id,
+                caption=req.caption,
+                duration_sec=req.duration_sec,
+                toggle=req.toggle,
+                overlay_key=req.overlay_key,
+                async_fetch=False,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sd/camera/ha")
+    def sd_camera_ha(
+        entity_id: str,
+        caption: str = "门前画面",
+        duration_sec: float = 20.0,
+        toggle: bool = True,
+        overlay_key: str = "",
+    ) -> dict[str, object]:
+        try:
+            return runtime.show_ha_camera_snapshot(
+                entity_id=entity_id,
+                caption=caption,
+                duration_sec=duration_sec,
+                toggle=toggle,
+                overlay_key=overlay_key or None,
                 async_fetch=True,
             )
         except ValueError as exc:

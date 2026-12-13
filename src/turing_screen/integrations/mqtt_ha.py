@@ -160,6 +160,7 @@ class MqttHaBridge:
             (f"{self._prefix}/notify", 1),
             (f"{self._prefix}/card", 1),
             (f"{self._prefix}/chart", 1),
+            (f"{self._prefix}/camera", 1),
             (f"{self._prefix}/image", 1),
             (f"{self._prefix}/sensor/+", 0),
         ]
@@ -294,6 +295,22 @@ class MqttHaBridge:
                         status_label=str(data.get("status_label", "")),
                         toggle=bool(data.get("toggle", True)),
                         chart_key=str(data.get("chart_key") or "") or None,
+                        async_fetch=True,
+                    )
+            except Exception:
+                pass
+            return
+
+        if topic == f"{self._prefix}/camera":
+            try:
+                data = json.loads(text)
+                if isinstance(data, dict) and data.get("entity_id"):
+                    self.runtime.show_ha_camera_snapshot(
+                        entity_id=str(data["entity_id"]),
+                        caption=str(data.get("caption", "门前画面")),
+                        duration_sec=float(data.get("duration_sec", 20.0)),
+                        toggle=bool(data.get("toggle", True)),
+                        overlay_key=str(data.get("overlay_key") or "") or None,
                         async_fetch=True,
                     )
             except Exception:

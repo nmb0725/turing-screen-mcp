@@ -590,17 +590,20 @@ class PageRenderer:
     def _render_image_overlay(self, overlay: ImageOverlay, width: int, height: int) -> Image.Image:
         theme = self.config.theme
         canvas = Image.new("RGB", (width, height), (0, 0, 0))
-        fitted = ImageOps.contain(overlay.image, (width, height), method=Image.Resampling.LANCZOS)
+        has_bar = bool(overlay.caption or overlay.expires_at is not None)
+        bar_h = 30 if has_bar else 0
+        avail_h = max(1, height - bar_h)
+        fitted = ImageOps.contain(overlay.image, (width, avail_h), method=Image.Resampling.LANCZOS)
         ox = (width - fitted.width) // 2
-        oy = (height - fitted.height) // 2
+        oy = (avail_h - fitted.height) // 2
         canvas.paste(fitted, (ox, oy))
 
-        if overlay.caption or overlay.expires_at is not None:
+        if has_bar:
             draw = ImageDraw.Draw(canvas)
-            draw.rectangle((0, height - 30, width - 1, height - 1), fill=parse_color(theme.top_bar_bg))
+            draw.rectangle((0, height - bar_h, width - 1, height - 1), fill=parse_color(theme.top_bar_bg))
             font_sm = get_font(13, bold=False)
             if overlay.caption:
-                draw.text((12, height - 23), overlay.caption[:36], font=font_sm, fill=parse_color(theme.text_primary))
+                draw.text((12, height - 23), overlay.caption[:44], font=font_sm, fill=parse_color(theme.text_primary))
             if overlay.expires_at is not None:
                 rem = max(0, int(round(overlay.expires_at - time.time())))
                 rem_txt = f"{rem}s"

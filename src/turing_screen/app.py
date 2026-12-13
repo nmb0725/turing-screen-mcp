@@ -15,7 +15,7 @@ from .collectors.system import SystemCollector
 from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
 from .renderer.engine import PageRenderer
-from .state import AppState, CardItem, ChartOverlay, ChartSeries
+from .state import AppState, CardItem, ChartOverlay, ChartSeries, ImageOverlay
 
 
 class DisplayRuntime:
@@ -308,8 +308,14 @@ class DisplayRuntime:
         img: Image.Image,
         caption: str = "",
         duration_sec: float = 15.0,
+        overlay_key: str = "",
     ) -> None:
-        self.state.show_image(image=img, caption=caption, duration_sec=duration_sec)
+        self.state.show_image(
+            image=img,
+            caption=caption,
+            duration_sec=duration_sec,
+            overlay_key=overlay_key,
+        )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
 
     def clear_overlay(self) -> None:
@@ -388,6 +394,8 @@ class DisplayRuntime:
                     eid = str(spec["entity_id"]).strip()
                     dec_raw = spec.get("decimals")
                     decimals = int(dec_raw) if dec_raw is not None else 1
+                    min_span_raw = spec.get("min_span")
+                    min_span = float(min_span_raw) if min_span_raw is not None else None
                     color = str(spec.get("color") or "").strip() or default_colors[idx % len(default_colors)]
                     chart_series.append(
                         ChartSeries(
@@ -396,6 +404,7 @@ class DisplayRuntime:
                             color=color,
                             points=history.get(eid, []),
                             decimals=decimals,
+                            min_span=min_span,
                         )
                     )
 
@@ -433,3 +442,63 @@ class DisplayRuntime:
 
         _load_and_show()
         return {"ok": True, "action": "shown", "chart_key": effective_key}
+
+    def show_ha_camera_snapshot(
+        self,
+        entity_id: str,
+        caption: str = "门前画面",
+        duration_sec: float = 20.0,
+        toggle: bool = True,
+        overlay_key: str | None = None,
+        async_fetch: bool = True,
+    ) -> dict[str, object]:
+        """Fetch an HA camera snapshot (optionally async) and display an ImageOverlay; repeat press toggles off."""
+        eid = entity_id.strip()
+        if not eid:
+            raise ValueError("entity_id is required")
+
+        clamped_duration = max(3.0, min(300.0, float(duration_sec)))
+        effective_key = overlay_key or f"camera:{eid}"
+
+        if toggle:
+            active = self.state.get_active_overlay()
+            if isinstance(active, ImageOverlay) and active.overlay_key == effective_key:
+                self.clear_overlay()
+                return {"ok": True, "action": "cleared", "overlay_key": effective_key}
+
+        def _load_and_show() -> None:
+            if self._ha_collector is None:
+                self.show_notice(
+                    title="无法获取抓拍",
+                    body="Home Assistant REST API 未启用",
+                    level="warn",
+                    duration_sec=5.0,
+                )
+                return
+            try:
+                raw = self._ha_collector.fetch_camera_snapshot(eid)
+                img = Image.open(io.BytesIO(raw)).convert("RGB")
+                ts_str = datetime.now().strftime("%H:%M:%S")
+                parts = [caption.strip() or eid, ts_str]
+                if toggle:
+                    parts.append("再按关闭")
+                self.show_image(
+                    img,
+                    caption=" · ".join(parts),
+                    duration_sec=clamped_duration,
+                    overlay_key=effective_key,
+                )
+            except Exception as exc:
+                self.show_notice(
+                    title="摄像头抓拍失败",
+                    body=str(exc)[:120],
+                    level="warn",
+                    duration_sec=5.0,
+                )
+
+        if async_fetch:
+            threading.Thread(target=_load_and_show, name="turing-ha-camera", daemon=True).start()
+            return {"ok": True, "action": "loading", "overlay_key": effective_key}
+
+        _load_and_show()
+        return {"ok": True, "action": "shown", "overlay_key": effective_key}
