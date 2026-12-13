@@ -201,3 +201,55 @@ def test_ha_history_chart_endpoints():
     assert sd_res.status_code == 200
     time.sleep(0.1)
     assert client.get("/api/status").json()["overlay_type"] == "chart"
+
+
+def test_ha_camera_snapshot_endpoints():
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360), (20, 80, 140)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    mock_collector = MagicMock()
+    mock_collector.fetch_camera_snapshot.return_value = jpeg_bytes
+    runtime._ha_collector = mock_collector
+
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+
+    payload = {
+        "entity_id": "camera.front_door_n1",
+        "caption": "门前画面",
+        "duration_sec": 20,
+        "toggle": True,
+        "overlay_key": "camera:door",
+    }
+    res1 = client.post("/api/camera/ha", json=payload)
+    assert res1.status_code == 200
+    assert res1.json()["action"] == "shown"
+    assert client.get("/api/status").json()["overlay_type"] == "image"
+
+    # Repeat press with toggle=True clears overlay
+    res2 = client.post("/api/camera/ha", json=payload)
+    assert res2.status_code == 200
+    assert res2.json()["action"] == "cleared"
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # toggle=False refreshes without clearing active overlay
+    assert client.post("/api/camera/ha", json=payload).json()["action"] == "shown"
+    res3 = client.post(
+        "/api/camera/ha",
+        json={**payload, "duration_sec": 60, "toggle": False},
+    )
+    assert res3.status_code == 200
+    assert res3.json()["action"] == "shown"
+    assert client.get("/api/status").json()["overlay_type"] == "image"
+
+    # Stream Deck GET endpoint (clears first, then loads async)
+    client.post("/api/control", json={"clear_overlay": True})
+    sd_res = client.get(
+        "/api/sd/camera/ha",
+        params={"entity_id": "camera.front_door_n1", "caption": "门前画面", "overlay_key": "camera:door"},
+    )
+    assert sd_res.status_code == 200
+    time.sleep(0.1)
+    assert client.get("/api/status").json()["overlay_type"] == "image"

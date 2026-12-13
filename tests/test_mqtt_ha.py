@@ -112,3 +112,21 @@ def test_mqtt_bridge_handle_messages():
     mock_chart.assert_called_once()
     assert mock_chart.call_args.kwargs["hours"] == 24.0
     assert mock_chart.call_args.kwargs["chart_key"] == "rack_env:24"
+
+    with patch.object(runtime, "show_ha_camera_snapshot", return_value={"ok": True, "action": "loading"}) as mock_cam:
+        bridge.handle_message(
+            "turing_screen/desk/camera",
+            json.dumps(
+                {
+                    "entity_id": "camera.front_door_n1",
+                    "caption": "门前画面",
+                    "duration_sec": 20,
+                    "toggle": True,
+                    "overlay_key": "camera:door",
+                }
+            ).encode("utf-8"),
+        )
+    mock_cam.assert_called_once()
+    assert mock_cam.call_args.kwargs["entity_id"] == "camera.front_door_n1"
+    assert mock_cam.call_args.kwargs["duration_sec"] == 20.0
+    assert mock_cam.call_args.kwargs["overlay_key"] == "camera:door"

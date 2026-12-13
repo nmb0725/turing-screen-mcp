@@ -2,11 +2,13 @@
 
 from datetime import datetime
 
+import pytest
 from PIL import Image
 
 from turing_screen.framebuffer import DirtyRectTracker
 from turing_screen.renderer import PageRenderer, load_config
 from turing_screen.renderer.config import DEFAULT_CONFIG_PATH
+from turing_screen.renderer.widgets import _compute_axis_bounds
 from turing_screen.state import AppState, CardItem, ChartSeries, SystemMetrics
 
 
@@ -88,9 +90,10 @@ def test_render_all_pages_and_overlays():
     assert img_card.tobytes() != img_notice.tobytes()
 
     sample_photo = Image.new("RGB", (640, 360), (40, 120, 200))
-    state.show_image(sample_photo, caption="前门抓拍", duration_sec=10)
+    state.show_image(sample_photo, caption="前门抓拍", duration_sec=10, overlay_key="camera:door")
     img_photo = renderer.render(state, now=now)
     assert img_photo.size == (480, 320)
+    assert img_photo.mode == "RGB"
     assert img_photo.tobytes() != img_card.tobytes()
 
     end_ts = now.timestamp()
@@ -162,3 +165,30 @@ def test_system_page_dirty_rect_is_compact_on_tick():
     rects = tracker.diff(f2)
     dirty_area = sum(r.area for r in rects)
     assert 0 < dirty_area < 480 * 320 * 0.35
+
+
+def test_dual_axis_chart_axis_bounds_dampen_small_jitter():
+    # High-temp device (e.g. R3D 48-49C) gets at least 12C span -> 42.5..54.5
+    lo, hi = _compute_axis_bounds(48.0, 49.0, "°C")
+    assert (hi - lo) == pytest.approx(12.0)
+    assert lo == pytest.approx(42.5)
+    assert hi == pytest.approx(54.5)
+
+    # Ambient room temp (e.g. 20.1-20.8C) gets at least 8C span
+    lo, hi = _compute_axis_bounds(20.1, 20.8, "°C")
+    assert (hi - lo) == pytest.approx(8.0)
+
+    # Humidity stays within [0, 100] with 15% minimum span
+    lo, hi = _compute_axis_bounds(92.0, 96.0, "%")
+    assert hi == pytest.approx(100.0)
+    assert (hi - lo) == pytest.approx(15.0)
+    assert lo == pytest.approx(85.0)
+
+    # Non-negative MB memory clamps bottom at 0
+    lo, hi = _compute_axis_bounds(20.0, 30.0, "MB")
+    assert lo == pytest.approx(0.0)
+    assert hi == pytest.approx(120.0)
+
+    # Explicit min_span overrides default
+    lo, hi = _compute_axis_bounds(48.0, 49.0, "°C", min_span=20.0)
+    assert (hi - lo) == pytest.approx(20.0)

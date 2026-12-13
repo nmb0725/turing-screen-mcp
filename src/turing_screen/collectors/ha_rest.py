@@ -193,3 +193,23 @@ class HaRestCollector:
         if text.lower() in ("unavailable", "unknown", "none", ""):
             return None
         return text
+
+    def fetch_camera_snapshot(self, entity_id: str, timeout: float = 12.0) -> bytes:
+        """Fetch latest camera snapshot bytes from Home Assistant `/api/camera_proxy`."""
+        if not self.cfg.enabled or not self.cfg.token:
+            raise RuntimeError("Home Assistant REST API 未启用")
+        eid = entity_id.strip()
+        if not eid:
+            raise ValueError("entity_id is required")
+
+        headers = {"Authorization": f"Bearer {self.cfg.token}"}
+        with httpx.Client(base_url=self.base_url, timeout=max(self.timeout, float(timeout))) as client:
+            resp = client.get(f"/api/camera_proxy/{eid}", headers=headers)
+            resp.raise_for_status()
+
+        raw = resp.content
+        ctype = resp.headers.get("content-type", "").lower()
+        is_image = ctype.startswith("image/") or raw.startswith((b"\xff\xd8", b"\x89PNG"))
+        if not raw or not is_image:
+            raise ValueError("Invalid camera snapshot response")
+        return raw

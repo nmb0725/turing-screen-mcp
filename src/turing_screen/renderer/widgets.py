@@ -194,6 +194,54 @@ def _format_series_value(value: float, decimals: int) -> str:
     return f"{value:.{decimals}f}"
 
 
+def _default_min_span(vmin: float, vmax: float, unit: str) -> float:
+    u = unit.strip().lower()
+    if "°c" in u or "℃" in u or u == "c":
+        return 12.0 if vmax >= 35.0 else 8.0
+    if u == "%":
+        return 15.0
+    if u in ("mb", "m", "mib"):
+        return 120.0
+    if u in ("gb", "g", "gib"):
+        return 1.0
+    if u == "w":
+        return 20.0
+    return 0.0
+
+
+def _compute_axis_bounds(
+    vmin: float,
+    vmax: float,
+    unit: str = "",
+    min_span: float | None = None,
+) -> tuple[float, float]:
+    span = vmax - vmin
+    pad = max(0.5, abs(vmin) * 0.02) if span < 1e-6 else max(0.2, span * 0.15)
+    lo = vmin - pad
+    hi = vmax + pad
+
+    target_span = (
+        float(min_span)
+        if (min_span is not None and min_span > 0)
+        else _default_min_span(vmin, vmax, unit)
+    )
+    if target_span > 0 and (hi - lo) < target_span:
+        mid = (vmin + vmax) / 2.0
+        lo = mid - target_span / 2.0
+        hi = mid + target_span / 2.0
+
+    u = unit.strip().lower()
+    if u in ("%", "mb", "m", "mib", "gb", "g", "gib", "w") and vmin >= 0.0 and lo < 0.0:
+        shift = -lo
+        lo = 0.0
+        hi += shift
+    if u == "%" and vmax <= 100.0 and hi > 100.0:
+        shift = hi - 100.0
+        hi = 100.0
+        lo = max(0.0, lo - shift)
+    return (lo, hi)
+
+
 def draw_dual_axis_time_chart(
     draw: ImageDraw.ImageDraw,
     box: tuple[int, int, int, int],
@@ -252,10 +300,12 @@ def draw_dual_axis_time_chart(
         vals = [float(v) for _, v in raw_pts]
         vmin = min(vals)
         vmax = max(vals)
-        span = vmax - vmin
-        pad = max(0.5, abs(vmin) * 0.02) if span < 1e-6 else max(0.2, span * 0.15)
-        lo = vmin - pad
-        hi = vmax + pad
+        lo, hi = _compute_axis_bounds(
+            vmin,
+            vmax,
+            unit=str(getattr(s, "unit", "")),
+            min_span=getattr(s, "min_span", None),
+        )
         y_span = max(1e-6, hi - lo)
         decimals = int(getattr(s, "decimals", 1))
         col = parse_color(str(getattr(s, "color", theme.accent)))

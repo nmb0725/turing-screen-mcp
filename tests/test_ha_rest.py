@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
+import pytest
 
 from turing_screen.collectors.ha_rest import HaRestCollector, extract_ha_value
 from turing_screen.renderer.config import HaApiConfig, HaEntityBinding
@@ -85,3 +86,25 @@ def test_ha_rest_collector_fetch_history_and_state():
     assert hist["sensor.rack_t"][1][1] == 20.5
     assert hist["sensor.rack_h"][0][1] == 55.0
     assert fan == "off"
+
+
+def test_ha_rest_collector_fetch_camera_snapshot():
+    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    ok_resp = MagicMock()
+    ok_resp.content = b"\xff\xd8\xff\xe0dummyjpeg\xff\xd9"
+    ok_resp.headers = {"content-type": "image/jpeg"}
+
+    bad_resp = MagicMock()
+    bad_resp.content = b"not an image"
+    bad_resp.headers = {"content-type": "text/plain"}
+
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.get.side_effect = [ok_resp, bad_resp]
+
+    with patch("turing_screen.collectors.ha_rest.httpx.Client", return_value=mock_client):
+        collector = HaRestCollector(cfg)
+        raw = collector.fetch_camera_snapshot("camera.front_door_n1")
+        assert raw == ok_resp.content
+        with pytest.raises(ValueError):
+            collector.fetch_camera_snapshot("camera.front_door_n1")

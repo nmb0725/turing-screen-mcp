@@ -57,6 +57,7 @@ class ImageOverlay:
     image: Image.Image
     caption: str = ""
     expires_at: float | None = None
+    overlay_key: str = ""
 
 
 @dataclass(slots=True)
@@ -89,6 +90,7 @@ class ChartSeries:
     color: str = "#FBBF24"
     points: list[tuple[float, float]] = field(default_factory=list)
     decimals: int = 1
+    min_span: float | None = None
 
 
 @dataclass(slots=True)
@@ -213,10 +215,16 @@ class AppState:
         image: Image.Image,
         caption: str = "",
         duration_sec: float | None = 15.0,
+        overlay_key: str = "",
     ) -> None:
         with self._lock:
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
-            self.overlay = ImageOverlay(image=image.convert("RGB"), caption=caption, expires_at=exp)
+            self.overlay = ImageOverlay(
+                image=image.convert("RGB"),
+                caption=caption,
+                expires_at=exp,
+                overlay_key=overlay_key,
+            )
 
     def show_card(
         self,
