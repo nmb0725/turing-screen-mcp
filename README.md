@@ -175,4 +175,4 @@ Bind Elgato Stream Deck's built-in **Website** action with **GET request in back
 - [docs/PROJECT_HANDOFF.md](docs/PROJECT_HANDOFF.md) — Architecture, design notes, and hardware troubleshooting guide (Chinese)
 - [config/default_pages.yaml](config/default_pages.yaml) & [config/config.example.yaml](config/config.example.yaml) — Page layout and HA/MQTT configuration templates
 
-Licensed under the [MIT License](LICENSE).
+Author: [NMB](https://github.com/nmb0725) · Licensed under the [MIT License](LICENSE).

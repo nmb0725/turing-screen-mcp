@@ -175,4 +175,4 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 - [docs/PROJECT_HANDOFF.md](docs/PROJECT_HANDOFF.md) — 系统架构、渲染细节与硬件排障备忘录
 - [config/default_pages.yaml](config/default_pages.yaml) 与 [config/config.example.yaml](config/config.example.yaml) — 页面与 HA/MQTT 配置模板
 
-本项目基于 [MIT License](LICENSE) 开源。
+作者：[NMB](https://github.com/nmb0725) · 本项目基于 [MIT License](LICENSE) 开源。

@@ -8,6 +8,7 @@ version = "1.0.0"
 description = "Cross-platform driver, Home Assistant dashboard, and MCP server for Turing Smart Screen 3.5-inch USB CDC displays"
 readme = "README.md"
 license = {text = "MIT"}
+authors = [{ name = "NMB" }]
 requires-python = ">=3.10"
 keywords = [
     "turing-smart-screen",
