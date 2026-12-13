@@ -1,8 +1,9 @@
 # Turing 3.5" Smart Screen Driver & MCP Server
 
+[![CI](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nmb0725/turing-screen-mcp)](https://github.com/nmb0725/turing-screen-mcp/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![CI](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml)
 
 English | [简体中文](README.zh-CN.md)
 

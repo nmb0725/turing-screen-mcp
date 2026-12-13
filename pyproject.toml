@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "turing-screen"
-version = "0.1.0"
+version = "1.0.0"
 description = "Cross-platform driver, Home Assistant dashboard, and MCP server for Turing Smart Screen 3.5-inch USB CDC displays"
 readme = "README.md"
 license = {text = "MIT"}

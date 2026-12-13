@@ -1,8 +1,9 @@
 # 图灵 3.5 寸副屏跨平台驱动与 MCP 服务 (Turing Screen MCP)
 
+[![CI](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nmb0725/turing-screen-mcp)](https://github.com/nmb0725/turing-screen-mcp/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![CI](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/nmb0725/turing-screen-mcp/actions/workflows/ci.yml)
 
 [English](README.md) | 简体中文
 
