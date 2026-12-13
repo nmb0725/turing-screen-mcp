@@ -121,19 +121,21 @@ flowchart TD
 | [src/turing_screen/state.py](../src/turing_screen/state.py) | 线程安全 `AppState`（系统指标、历史趋势、传感器键值、页面与插播过期控制、`ImageOverlay.overlay_key`、`ChartOverlay`） |
 | [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS/Windows/Linux 自适应根磁盘路径与网络速率） |
 | [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连采集器（属性提取、缩放、中文天气、历史曲线、摄像头抓拍） |
+| [src/turing_screen/collectors/media_macos.py](../src/turing_screen/collectors/media_macos.py) | macOS `MediaRemote` 播放状态 + 网易云音乐只读 `sqlite_storage.sqlite3` 专辑封面采集器 |
+| [src/turing_screen/collectors/sleep_macos.py](../src/turing_screen/collectors/sleep_macos.py) | macOS `NSWorkspace` + `CGDisplayIsAsleep` 息屏/睡眠/唤醒监听模块 |
 | [src/turing_screen/integrations/mqtt_ha.py](../src/turing_screen/integrations/mqtt_ha.py) | HA MQTT Discovery 自动注册（`light`/`select`/`button`）与通知/卡片/曲线/摄像头/图片主题订阅 |
-| [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（双机主屏/机房/家居/夜钟、动态卡片、不遮挡底栏图片插播与智能最小跨度双 Y 轴曲线） |
+| [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（`desk_home`/`event_feed`/`now_playing`/`night_clock` 及兼容页面、动态卡片、图片与双 Y 轴曲线插播） |
 | [src/turing_screen/app.py](../src/turing_screen/app.py) | `DisplayRuntime` 主运行时（采集、HA/MQTT 联动、历史曲线与摄像头抓拍插播、PNG 预览缓存与 USB 自动重连） |
 | [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/api/*` 与 `/api/sd/*` 控制/曲线/摄像头接口、内嵌 `/mcp` 端点 |
 | [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 13 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
 | [scripts/selftest.py](../scripts/selftest.py) | 硬件自检脚本（彩条、边框、亮度、息屏、脏矩形基准测试） |
-| [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`） |
+| [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`，默认抑制访问刷屏、`--verbose` 恢复） |
 | [scripts/run_mcp.py](../scripts/run_mcp.py) | 可选 `stdio` / `SSE` MCP 代理运行入口 |
 | [deploy/com.turing.screen.plist.example](../deploy/com.turing.screen.plist.example) | macOS `launchd` 开机后台自启配置模板 |
 | [deploy/macos/TuringScreenApp.swift](../deploy/macos/TuringScreenApp.swift) | macOS 手动点击启动菜单栏 App 源码（含 500 KB 日志自动截断） |
 | [scripts/install_macos_app.sh](../scripts/install_macos_app.sh) | 编译生成图标并安装 `/Applications/Turing Screen.app` 的脚本 |
 | [Dockerfile](../Dockerfile) | 轻量 Python 3.12 容器构建模板（可选树莓派/Linux 部署） |
-| [tests/](../tests/) | 8 个测试模块：`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py` |
+| [tests/](../tests/) | 10 个测试模块（50 条用例）：`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py` |
 
 ---
 
@@ -282,7 +284,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 - **HA MQTT Discovery 自动注册实体**：
   - `light` 实体（`turing_screen_backlight`）：控制小屏开关（`SCREEN_ON`/`SCREEN_OFF`）与亮度（`0..255` ↔ `0..100%`），支持亮度/开关状态回传与 LWT 离线状态。
   - `select` 实体（`turing_screen_page`）：在 HA 里下拉切换当前显示页面，并支持通过自动化按时段切页。
-  - 通知/图片主题：`{prefix}/notify`（JSON `{"title","body","level","duration"}`）、`{prefix}/image`（原始 JPEG/PNG 二进制或 Base64/URL 拉取），收到即触发插播层；同时将 `state.ha_connected = True`（页面角标从 `DEMO` 变为 `HA`）。
+  - 通知/图片主题：`{prefix}/notify`（JSON `{"title","body","level","duration_sec"}` 或纯文本）、`{prefix}/image`（原始 JPEG/PNG 二进制或 Base64/URL 拉取），收到即触发插播层；同时将 `state.ha_connected = True`（页面角标从 `DEMO` 变为 `HA`）。
 
 ### 6.4 第 4 步：远程小显示器 HTTP API、动态卡片与刷新优化
 - **动态卡片渲染（`CardOverlay` / `render_card`）**：在 `state.py` 与 `renderer/engine.py` 中新增结构化动态卡片模型，同时服务 HTTP `/api/card` 与 MCP `screen_render_card`。

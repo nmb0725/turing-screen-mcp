@@ -88,6 +88,15 @@ Use Elgato Stream Deck's built-in **Website** action with **GET request in backg
 - **History charts**: `POST http://127.0.0.1:8765/api/chart/ha` or `GET http://127.0.0.1:8765/api/sd/chart/ha?entity_id=...&entity_id2=...&hours=24` (or trigger via Home Assistant `mqtt.publish` to `turing_screen/desk/chart` from Stream Deck HA entity buttons for short-press 24h / long-press 72h dual Y-axis charts with repeat-press toggle-off)
 - **Camera snapshots**: `POST http://127.0.0.1:8765/api/camera/ha` or `GET http://127.0.0.1:8765/api/sd/camera/ha?entity_id=...` (or trigger via Home Assistant `mqtt.publish` to `turing_screen/desk/camera` with repeat-press toggle-off)
 
+### Pushing Notifications
+
+External scripts, Home Assistant, or AI tools can push a full-screen temporary notice (auto-restores to the previous page after `duration_sec`) via any of these entry points:
+
+- **HTTP JSON**: `POST http://<mac-mini-ip>:8765/api/notify` with `{"title": "...", "body": "...", "level": "info|warn|error", "duration_sec": 10}`
+- **Silent HTTP GET**: `GET http://127.0.0.1:8765/api/sd/notify?title=...&body=...&level=warn&duration_sec=15`
+- **MQTT**: publish JSON (same fields) or plain text to `turing_screen/desk/notify`
+- **MCP Tool**: `screen_show_notice(title=..., body=..., level="info", duration_sec=10)`
+
 ### Configuration
 
 Copy [config/config.example.yaml](config/config.example.yaml) to `config.yaml` (gitignored) to enable MQTT/Home Assistant Discovery and customize pages.
