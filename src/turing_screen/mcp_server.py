@@ -49,6 +49,32 @@ class ScreenBackend(Protocol):
 
     def set_power(self, on: bool) -> dict[str, Any]: ...
 
+    def show_ha_chart(
+        self,
+        title: str,
+        series: list[dict[str, Any]],
+        hours: float = 24.0,
+        duration_sec: float = 30.0,
+        status_entity_id: str | None = None,
+        status_label: str = "",
+        status_entity_id2: str | None = None,
+        status_label2: str = "",
+        toggle: bool = True,
+        chart_key: str | None = None,
+        theme: str = "",
+    ) -> dict[str, Any]: ...
+
+    def show_ha_camera(
+        self,
+        entity_id: str,
+        caption: str = "",
+        duration_sec: float = 20.0,
+        toggle: bool = True,
+        overlay_key: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def set_chart_theme(self, theme: str) -> dict[str, Any]: ...
+
     def get_status(self) -> dict[str, Any]: ...
 
     def get_preview_png(self) -> bytes: ...
@@ -121,6 +147,59 @@ class LocalRuntimeBackend:
     def get_preview_png(self) -> bytes:
         return self.runtime.get_latest_png()
 
+    def show_ha_chart(
+        self,
+        title: str,
+        series: list[dict[str, Any]],
+        hours: float = 24.0,
+        duration_sec: float = 30.0,
+        status_entity_id: str | None = None,
+        status_label: str = "",
+        status_entity_id2: str | None = None,
+        status_label2: str = "",
+        toggle: bool = True,
+        chart_key: str | None = None,
+        theme: str = "",
+    ) -> dict[str, Any]:
+        return self.runtime.show_ha_history_chart(
+            title=title,
+            series_specs=series,
+            hours=hours,
+            duration_sec=duration_sec,
+            status_entity_id=status_entity_id,
+            status_label=status_label,
+            status_entity_id2=status_entity_id2,
+            status_label2=status_label2,
+            toggle=toggle,
+            chart_key=chart_key,
+            theme=theme,
+            async_fetch=False,
+        )
+
+    def show_ha_camera(
+        self,
+        entity_id: str,
+        caption: str = "",
+        duration_sec: float = 20.0,
+        toggle: bool = True,
+        overlay_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self.runtime.show_ha_camera_snapshot(
+            entity_id=entity_id,
+            caption=caption,
+            duration_sec=duration_sec,
+            toggle=toggle,
+            overlay_key=overlay_key,
+            async_fetch=False,
+        )
+
+    def set_chart_theme(self, theme: str) -> dict[str, Any]:
+        if theme.strip().lower() == "toggle":
+            resolved = self.runtime.toggle_chart_theme(show_feedback=False)
+        else:
+            resolved = self.runtime.set_chart_theme(theme)
+        return {"chart_theme": resolved}
+
 
 class HttpApiBackend:
     """Proxy backend forwarding MCP calls to a running `run_preview.py` daemon over HTTP."""
@@ -129,8 +208,9 @@ class HttpApiBackend:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+    def _post(self, path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+        effective_timeout = self.timeout if timeout is None else timeout
+        with httpx.Client(base_url=self.base_url, timeout=effective_timeout) as client:
             resp = client.post(path, json=payload)
             resp.raise_for_status()
             return resp.json()
@@ -188,6 +268,67 @@ class HttpApiBackend:
             resp.raise_for_status()
             return resp.json()
 
+    def show_ha_chart(
+        self,
+        title: str,
+        series: list[dict[str, Any]],
+        hours: float = 24.0,
+        duration_sec: float = 30.0,
+        status_entity_id: str | None = None,
+        status_label: str = "",
+        status_entity_id2: str | None = None,
+        status_label2: str = "",
+        toggle: bool = True,
+        chart_key: str | None = None,
+        theme: str = "",
+    ) -> dict[str, Any]:
+        return self._post(
+            "/api/chart/ha",
+            {
+                "title": title,
+                "series": series,
+                "hours": hours,
+                "duration_sec": duration_sec,
+                "status_entity_id": status_entity_id,
+                "status_label": status_label,
+                "status_entity_id2": status_entity_id2,
+                "status_label2": status_label2,
+                "toggle": toggle,
+                "chart_key": chart_key,
+                "theme": theme,
+            },
+            timeout=max(self.timeout, 20.0),
+        )
+
+    def show_ha_camera(
+        self,
+        entity_id: str,
+        caption: str = "",
+        duration_sec: float = 20.0,
+        toggle: bool = True,
+        overlay_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self._post(
+            "/api/camera/ha",
+            {
+                "entity_id": entity_id,
+                "caption": caption,
+                "duration_sec": duration_sec,
+                "toggle": toggle,
+                "overlay_key": overlay_key,
+            },
+            timeout=max(self.timeout, 20.0),
+        )
+
+    def set_chart_theme(self, theme: str) -> dict[str, Any]:
+        if theme.strip().lower() == "toggle":
+            with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+                resp = client.get("/api/sd/chart_theme/toggle")
+                resp.raise_for_status()
+                return {"chart_theme": resp.json()["chart_theme"]}
+        data = self._post("/api/control", {"chart_theme": theme})
+        return {"chart_theme": data["chart_theme"]}
+
     def get_preview_png(self) -> bytes:
         with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
             resp = client.get("/api/frame.png")
@@ -196,7 +337,7 @@ class HttpApiBackend:
 
 
 def create_mcp_server(backend: ScreenBackend, name: str = "turing-screen") -> MCPServer:
-    """Create an MCPServer with 10 desktop HUD tools backed by ScreenBackend."""
+    """Create an MCPServer with 13 desktop HUD tools backed by ScreenBackend."""
     mcp = MCPServer(name)
 
     @mcp.tool()
@@ -274,6 +415,62 @@ def create_mcp_server(backend: ScreenBackend, name: str = "turing-screen") -> MC
     def screen_get_status() -> dict[str, Any]:
         """Get current display status, active page, hardware port, HA connection, and sensor snapshot."""
         return backend.get_status()
+
+    @mcp.tool()
+    def screen_show_ha_chart(
+        title: str,
+        series: list[dict[str, Any]],
+        hours: float = 24.0,
+        duration_sec: float = 30.0,
+        status_entity_id: str | None = None,
+        status_label: str = "",
+        status_entity_id2: str | None = None,
+        status_label2: str = "",
+        toggle: bool = True,
+        chart_key: str | None = None,
+        theme: str = "",
+    ) -> dict[str, Any]:
+        """Plot up to 3 Home Assistant history series with optional dual status badges and repeat-call toggle-off.
+
+        Each item in `series` supports: `entity_id` (required), plus optional `label`, `unit`, `color`,
+        `decimals`, `min_span`, `sub_entity_id`, `sub_unit`, `sub_decimals`, `sub_text`.
+        Optional `theme` overrides the chart palette (`phosphor`, `inverted`, `dark`).
+        """
+        return backend.show_ha_chart(
+            title=title,
+            series=series,
+            hours=hours,
+            duration_sec=duration_sec,
+            status_entity_id=status_entity_id,
+            status_label=status_label,
+            status_entity_id2=status_entity_id2,
+            status_label2=status_label2,
+            toggle=toggle,
+            chart_key=chart_key,
+            theme=theme,
+        )
+
+    @mcp.tool()
+    def screen_show_ha_camera(
+        entity_id: str,
+        caption: str = "",
+        duration_sec: float = 20.0,
+        toggle: bool = True,
+        overlay_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch a live Home Assistant camera snapshot (e.g. `camera.front_door_n1`) and show it with repeat-call toggle-off."""
+        return backend.show_ha_camera(
+            entity_id=entity_id,
+            caption=caption,
+            duration_sec=duration_sec,
+            toggle=toggle,
+            overlay_key=overlay_key,
+        )
+
+    @mcp.tool()
+    def screen_set_chart_theme(theme: str) -> dict[str, Any]:
+        """Set global chart theme (`phosphor`, `inverted`, `dark`, or `toggle` to flip between `phosphor` and `inverted`)."""
+        return backend.set_chart_theme(theme=theme)
 
     @mcp.tool()
     def screen_get_preview() -> McpImage:

@@ -30,11 +30,12 @@
 - [x] **跨平台底层串口驱动**：自动串口发现（`VID=0x1A86`, `PID=0x5722` + `V2` 识别）、线程安全控制、16×16 网格脏矩形追踪、纯 Python 无 `numpy` 的 `RGB565 LE` 编码、以及 **>60% / >12 块脏矩形自动合并单帧全刷提速**。
 - [x] **真机硬件问题排查与修复**：已在 Windows `COM4` 实机上发现并彻底解决 **USB CDC 64 字节包边界 29 像素错位** 与 **桌面支架 180° 倒置（修正为 `reverse_landscape`）** 两个底层坑。
 - [x] **跨平台系统采集器**：基于 `psutil` 采集主机名、OS 平台、CPU/内存/磁盘、网络上下行速率与运行时长（兼容 macOS / Windows / Linux）。
-- [x] **YAML 声明式多页面渲染引擎**：
-  - `overview`（桌面双机主屏：大时钟/日期 + 天气 + 本机与 Windows PC1 双机状态 + 弱电箱/儿童房/洗衣机状态）
-  - `homelab`（设备与机房：树莓派 CPU/磁盘、R3D 路由温度、GCP 流量/配额、弱电箱温度/门前功率）
-  - `home_env`（家居环境：儿童房温湿度、干燥箱湿度、酒柜温度、博世洗衣机倒计时）
-  - `night_clock`（极简夜钟页：纯黑低眩光大号时间 + 夜间核心温湿度）
+- [x] **YAML 声明式多页面渲染引擎（定位为 Stream Deck 扩展屏）**：
+  - `desk_home`（**方案 A · 默认主页**）：大号 `HH:MM` 无秒时钟 + 天气预报（`weather.forecast_wo_de_jia` 3 日预报）+ 智能底栏（常态显示 **干燥箱湿度 + 酒柜上/中/底三层温湿度**，出现活跃电器或超阈值告警时自动切换高亮提示）；顶部 `HA` 状态仅在断连时显示黄色 `OFFLINE`；
+  - `event_feed`（**方案 B · 近期动态**）：左侧时钟与今明天气 + 右侧最近 4 条带时间戳的家居动作时间线（门前移动、风扇启停、洗衣完成等）；
+  - `now_playing`（**方案 C · 网易云正在播放**）：通过常驻 Apple 签名 `/usr/bin/swift` 读取 `MediaRemote` 实时播放状态与只读 `sqlite_storage.sqlite3` 专辑封面；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页）；
+  - `night_clock`（极简夜钟页：纯黑低眩光大号时间 + 夜间核心温湿度），同时向后兼容 `overview` / `homelab` / `home_env` 页面类型；
+  - **30s 静默事件唤醒机制**：默认轮询调整为 `30s`（天气预报 30 分钟），无像素变化跳过 USB 发送，Stream Deck 按键/MQTT 插播与插播到期倒计时精准唤醒，延迟零妥协；
   - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏）、`ChartOverlay`（双 Y 轴 HA 历史时序曲线插播，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带状态如风扇开/关，以及智能最小 Y 轴跨度 `min_span`：`≥35°C` 设备温度 ≥12°C、室温 ≥8°C、湿度 ≥15%、内存 ≥120MB，支持单曲线覆盖，避免小幅波动被拉满跳动）
 - [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
   - `collectors/ha_rest.py` 直接通过 HA `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 读取实时实体、历史时序及摄像头抓拍字节（`fetch_camera_snapshot`，含 `sensor.pc1_status`、`sensor.raspinfo` 等），自动翻译中文天气；
@@ -52,11 +53,12 @@
   - Stream Deck `NMB` `(col 3, row 2)` 新增「门前画面」键（展示实体绑 `switch.xiaovv_cn_1176931334_fjcam6_on_p_2_1` 保持纯图标无背景图、避免 5 分钟后台唤醒；短按推 `20s` 再按关闭，长按强制刷新 `60s`）；
   - 树莓派 `/root/homeassistant/automations.yaml`（备份 `/root/automations.yaml.bak-20261213`）热重载新增自动化 **`automation.front_door_motion_snapshot`**（监听 `event.xiaovv_cn_1176931334_fjcam6_object_motion_e_8_4`，仅在 `light.turing_35_desk_backlight == on` 且 `07:30–23:00` 触发，推送 `门前有人` 20s 弹窗 + 30s 冷却）；
   - **命名规范**：所有 HA 实体 ID、自动化 ID、MQTT 主题及代码标识符一律使用英文，禁止拼音。
+  - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）与图表配色切换（`screen_set_chart_theme`），共 13 个 `screen_*` 工具。
 
 ### 待完成（仅剩可选收尾）
-- [ ] **启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）
+- [ ] **（暂缓）启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）
 - [ ] **（可选）Mac 息屏/睡眠联动熄屏**：监听 macOS 息屏与睡眠事件，同步关闭图灵小屏与 Stream Deck XL 背光
-- [ ] **（可选）注册 MCP 客户端**：将 `http://127.0.0.1:8765/mcp` 挂载到日常使用的 AI 客户端
+- [ ] **（暂缓）注册 MCP 客户端**：将 `http://127.0.0.1:8765/mcp` 挂载到日常使用的 AI 客户端
 
 ---
 
@@ -71,7 +73,7 @@ flowchart TD
         HAREST["HaRestCollector<br/>(HA /api/states 实体直连轮询)"]
         MQTT["HA & MQTT 接入<br/>(Discovery 实体 + 主题控制)"]
         API["HTTP API (Stream Deck / 脚本)<br/>(/api/image, /api/notify, /api/card)"]
-        MCP["Streamable HTTP /mcp & stdio<br/>(10 个 screen_* 工具)"]
+        MCP["Streamable HTTP /mcp & stdio<br/>(13 个 screen_* 工具)"]
     end
 
     STATE["AppState (线程安全共享状态总线)<br/>system指标 / sensors键值表 / active_page / overlay / 亮度电源"]
@@ -121,7 +123,7 @@ flowchart TD
 | [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（双机主屏/机房/家居/夜钟、动态卡片、不遮挡底栏图片插播与智能最小跨度双 Y 轴曲线） |
 | [src/turing_screen/app.py](../src/turing_screen/app.py) | `DisplayRuntime` 主运行时（采集、HA/MQTT 联动、历史曲线与摄像头抓拍插播、PNG 预览缓存与 USB 自动重连） |
 | [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/api/*` 与 `/api/sd/*` 控制/曲线/摄像头接口、内嵌 `/mcp` 端点 |
-| [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 10 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
+| [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 13 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
 | [scripts/selftest.py](../scripts/selftest.py) | 硬件自检脚本（彩条、边框、亮度、息屏、脏矩形基准测试） |
 | [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`） |
 | [scripts/run_mcp.py](../scripts/run_mcp.py) | 可选 `stdio` / `SSE` MCP 代理运行入口 |
@@ -243,6 +245,9 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 | `screen_switch_page` | `page_id` | 切换到指定页面 |
 | `screen_set_brightness` | `percent` (`0..100`) | 调节背光亮度 |
 | `screen_set_power` | `on` (`true`/`false`) | 开启或关闭屏幕背光 |
+| `screen_show_ha_chart` | `title, series, hours=24, duration_sec=30, status_entity_id?, ...` | 拉取 HA 历史时序（最多 3 条曲线 + 双状态徽章）并绘制双 Y 轴曲线，支持再按关闭与 `theme` |
+| `screen_show_ha_camera` | `entity_id, caption="", duration_sec=20, toggle=True, overlay_key?` | 抓取 HA 摄像头实时抓拍画面并插播上屏，支持再次调用关闭 |
+| `screen_set_chart_theme` | `theme` (`phosphor` / `inverted` / `dark` / `toggle`) | 切换或翻转全局图表配色方案 |
 | `screen_get_status` | *(无)* | 读取当前页面、亮度、开关、硬件串口状态及本机/传感器快照 |
 | `screen_get_preview` | *(无)* | 返回当前画面 Base64 PNG（让 AI 多模态模型“看见”小屏实际显示效果） |
 

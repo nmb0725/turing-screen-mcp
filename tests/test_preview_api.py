@@ -14,7 +14,11 @@ from turing_screen.renderer.config import DEFAULT_CONFIG_PATH, load_config
 
 
 def test_virtual_preview_and_public_api_endpoints():
-    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    runtime = DisplayRuntime(
+        config=load_config(DEFAULT_CONFIG_PATH),
+        enable_hardware=False,
+        enable_media=False,
+    )
     app = create_app(runtime, manage_lifecycle=False)
     client = TestClient(app)
 
@@ -31,10 +35,10 @@ def test_virtual_preview_and_public_api_endpoints():
     resp_status = client.get("/api/status")
     assert resp_status.status_code == 200
     st = resp_status.json()
-    assert st["active_page_id"] == "overview"
+    assert st["active_page_id"] == "desk_home"
     assert st["hardware_connected"] is False
 
-    assert client.post("/preview/page", json={"page_id": "homelab"}).json()["active_page_id"] == "homelab"
+    assert client.post("/preview/page", json={"page_id": "event_feed"}).json()["active_page_id"] == "event_feed"
     assert client.post("/preview/brightness", json={"brightness": 55}).json()["brightness"] == 55
     assert client.post("/preview/power", json={"on": False}).json()["screen_on"] is False
     assert client.post("/preview/power", json={"on": True}).json()["screen_on"] is True
@@ -90,7 +94,7 @@ def test_virtual_preview_and_public_api_endpoints():
 
 
 def test_embedded_streamable_http_mcp_endpoint():
-    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False, enable_media=False)
     app = create_app(runtime, manage_lifecycle=False)
     with TestClient(app) as client:
         headers = {"Accept": "application/json, text/event-stream"}
@@ -123,12 +127,12 @@ def test_embedded_streamable_http_mcp_endpoint():
 
 
 def test_stream_deck_get_endpoints():
-    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False, enable_media=False)
     app = create_app(runtime, manage_lifecycle=False)
     client = TestClient(app)
 
-    assert client.get("/api/sd/page/next").json()["active_page_id"] == "homelab"
-    assert client.get("/api/sd/page/overview").json()["active_page_id"] == "overview"
+    assert client.get("/api/sd/page/next").json()["active_page_id"] == "event_feed"
+    assert client.get("/api/sd/page/desk_home").json()["active_page_id"] == "desk_home"
     assert client.get("/api/sd/page/nonexistent").status_code == 404
 
     assert client.get("/api/sd/power/toggle").json()["screen_on"] is False
@@ -202,6 +206,110 @@ def test_ha_history_chart_endpoints():
     time.sleep(0.1)
     assert client.get("/api/status").json()["overlay_type"] == "chart"
 
+    # Stream Deck GET endpoint with 3 series
+    client.post("/api/control", json={"clear_overlay": True})
+    sd_res3 = client.get(
+        "/api/sd/chart/ha",
+        params={
+            "entity_id": "sensor.rack_t",
+            "entity_id2": "sensor.rack_t",
+            "entity_id3": "sensor.rack_h",
+            "title": "三曲线测试",
+            "label1": "上层",
+            "unit1": "°C",
+            "label2": "中层",
+            "unit2": "°C",
+            "label3": "湿度",
+            "unit3": "%",
+            "chart_key": "three_sd",
+        },
+    )
+    assert sd_res3.status_code == 200
+    time.sleep(0.1)
+    assert client.get("/api/status").json()["overlay_type"] == "chart"
+    overlay = runtime.state.get_active_overlay()
+    assert overlay is not None and len(overlay.series) == 3
+
+    # POST /api/chart/ha with sub_entity_id (live secondary readout, no history fetched for sub_entity_id)
+    mock_collector.fetch_entity_state.side_effect = lambda eid: "65.2" if eid == "sensor.wine_h1" else "off"
+    mock_collector.fetch_history.reset_mock()
+    res_sub = client.post(
+        "/api/chart/ha",
+        json={
+            "title": "酒柜",
+            "hours": 24,
+            "toggle": False,
+            "series": [
+                {
+                    "entity_id": "sensor.rack_t",
+                    "label": "上层",
+                    "unit": "°C",
+                    "decimals": 1,
+                    "sub_entity_id": "sensor.wine_h1",
+                    "sub_unit": "%",
+                    "sub_decimals": 0,
+                }
+            ],
+        },
+    )
+    assert res_sub.status_code == 200
+    mock_collector.fetch_history.assert_called_once_with(["sensor.rack_t"], hours=24.0)
+    overlay_sub = runtime.state.get_active_overlay()
+    assert overlay_sub is not None and overlay_sub.series[0].sub_text == "65%"
+
+    # Switch global chart_theme between inverted and phosphor via /api/control
+    ctrl_inv = client.post("/api/control", json={"chart_theme": "inverted"})
+    assert ctrl_inv.status_code == 200
+    assert ctrl_inv.json()["chart_theme"] == "inverted"
+
+    ctrl_bad = client.post("/api/control", json={"chart_theme": "nonexistent"})
+    assert ctrl_bad.status_code == 400
+
+    ctrl_pho = client.post("/api/control", json={"chart_theme": "phosphor"})
+    assert ctrl_pho.status_code == 200
+    assert ctrl_pho.json()["chart_theme"] == "phosphor"
+
+    # Per-chart theme override on /api/chart/ha
+    res_theme = client.post(
+        "/api/chart/ha",
+        json={
+            "title": "倒色测试",
+            "hours": 24,
+            "toggle": False,
+            "theme": "inverted",
+            "series": [{"entity_id": "sensor.rack_t", "label": "温度", "unit": "°C"}],
+        },
+    )
+    assert res_theme.status_code == 200
+    ov_theme = runtime.state.get_active_overlay()
+    assert ov_theme is not None and ov_theme.theme == "inverted"
+
+    # Stream Deck GET /api/sd/chart_theme/toggle & dual status_entity_id2
+    mock_collector.fetch_entity_state.side_effect = (
+        lambda eid: "on" if eid == "switch.usb" else ("off" if eid == "switch.plug" else None)
+    )
+    res_2st = client.post(
+        "/api/chart/ha",
+        json={
+            "title": "门前USB · 近24h功耗",
+            "hours": 24,
+            "toggle": False,
+            "status_entity_id": "switch.usb",
+            "status_label": "USB",
+            "status_entity_id2": "switch.plug",
+            "status_label2": "插座",
+            "series": [{"entity_id": "sensor.rack_t", "label": "功率", "unit": "W"}],
+        },
+    )
+    assert res_2st.status_code == 200
+    ov_2st = runtime.state.get_active_overlay()
+    assert ov_2st is not None and ov_2st.status_badge == "USB:开 | 插座:关"
+
+    tog1 = client.get("/api/sd/chart_theme/toggle")
+    assert tog1.status_code == 200 and tog1.json()["chart_theme"] == "inverted"
+    tog2 = client.get("/api/sd/chart_theme/toggle")
+    assert tog2.status_code == 200 and tog2.json()["chart_theme"] == "phosphor"
+
 
 def test_ha_camera_snapshot_endpoints():
     runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False)
@@ -253,3 +361,50 @@ def test_ha_camera_snapshot_endpoints():
     assert sd_res.status_code == 200
     time.sleep(0.1)
     assert client.get("/api/status").json()["overlay_type"] == "image"
+
+
+def test_runtime_media_auto_switch_and_overlay_remaining_wakeup():
+    from turing_screen.state import MediaPlaybackState
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    runtime = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False)
+    mock_media = MagicMock()
+    runtime._media_collector = mock_media
+
+    mock_media.poll.return_value = MediaPlaybackState(
+        is_playing=True,
+        title="Test Song",
+        artist="Test Artist",
+        album="Test Album",
+        duration_sec=200.0,
+        elapsed_sec=30.0,
+        sampled_at=time.time(),
+    )
+    assert runtime.poll_media_once(now_mono=100.0) is True
+    assert runtime.state.media_auto_active is True
+
+    # Late cover URL lookup on same song wakes render loop
+    mock_media.poll.return_value = MediaPlaybackState(
+        is_playing=True,
+        title="Test Song",
+        artist="Test Artist",
+        album="Test Album",
+        artwork_url="https://p4.music.126.net/cover.jpg",
+        duration_sec=200.0,
+        elapsed_sec=34.0,
+        sampled_at=time.time(),
+    )
+    assert runtime.poll_media_once(now_mono=102.0) is True
+
+    mock_media.poll.return_value = MediaPlaybackState(is_playing=False, title="Test Song")
+    runtime.poll_media_once(now_mono=105.0)
+    assert runtime.state.media_auto_active is True  # still inside 15s grace window
+
+    assert runtime.poll_media_once(now_mono=121.0) is True
+    assert runtime.state.media_auto_active is False
+
+    runtime.show_notice("门前有人", "测试倒计时唤醒", duration_sec=2.0)
+    rem = runtime.state.get_overlay_remaining_sec()
+    assert rem is not None and 0.0 < rem <= 2.0
+    runtime.clear_overlay()
+    assert runtime.state.get_overlay_remaining_sec() is None

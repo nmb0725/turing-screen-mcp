@@ -10,7 +10,7 @@ Cross-platform Python driver (`macOS` / `Windows` / `Linux`) for the 320×480 US
 - **Step 2**: YAML multi-page dashboard renderer (`overview`, `system`, `home_clock`, `night_clock`, `NoticeOverlay`, `CardOverlay`, `ImageOverlay` with repeat-press toggle-off & non-clipping bottom bar, dual Y-axis `ChartOverlay` with smart `min_span` jitter dampening) + FastAPI browser virtual screen preview — **Done**
 - **Step 3**: Home Assistant REST polling (`/api/states`, `/api/history/period`, and `/api/camera_proxy`) + MQTT Discovery (`light.<id>_backlight`, `select.<id>_page`, `button.<id>_clear_overlay` with English entity IDs + `{prefix}/chart`, `{prefix}/camera` & custom sensor topics) — **Done & verified live**
 - **Step 4**: Remote Display & Stream Deck HTTP API (`POST /api/notify`, `/api/card`, `/api/chart/ha`, `/api/camera/ha`, `/api/image`, `/api/sensor`, `/api/control` + silent `GET /api/sd/*` endpoints) — **Done & verified live**
-- **Step 5**: MCP Server (`scripts/run_mcp.py`, 10 `screen_*` tools), USB auto-reconnect, Mac mini `launchd` template & `Dockerfile` — **Done**
+- **Step 5**: MCP Server (`scripts/run_mcp.py`, 13 `screen_*` tools including HA charts, camera snapshots & chart theme switching), USB auto-reconnect, Mac mini `launchd` template & `Dockerfile` — **Done**
 
 ## Quick Start
 

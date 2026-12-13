@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from ..renderer.config import HaApiConfig, HaEntityBinding
+from ..state import HomeEvent, WeatherForecastDay
 
 _WEATHER_ZH: dict[str, str] = {
     "sunny": "晴",
@@ -26,6 +27,49 @@ _WEATHER_ZH: dict[str, str] = {
     "hail": "冰雹",
     "exceptional": "异常",
 }
+
+
+_FORECAST_WEATHER_ZH: dict[str, str] = {
+    **_WEATHER_ZH,
+    "rainy": "小雨",
+}
+
+
+def format_ha_state_event(
+    entity_id: str,
+    label: str,
+    state: str,
+    prev_state: str | None = None,
+) -> tuple[str, str, str] | None:
+    """Format a Home Assistant entity state transition into (title, detail, level)."""
+    eid = entity_id.strip().lower()
+    raw = str(state or "").strip()
+    low = raw.lower()
+    prev_low = str(prev_state or "").strip().lower()
+    is_washer = "left_time" in eid or "washer" in eid
+    idle_tokens = ("", "unknown", "unavailable", "none", "0", "0:00", "待机")
+
+    if is_washer:
+        if prev_state is not None and prev_low not in idle_tokens and low in idle_tokens:
+            return (f"{label} · 洗涤已完成", "已结束运行", "ok")
+        if low not in idle_tokens:
+            return (f"{label} · 运行中", f"剩余 {raw}", "info")
+        return None
+
+    if low in ("", "unknown", "unavailable", "none"):
+        return None
+
+    if eid.startswith("event.") and "motion" in eid:
+        return (f"{label} · 检测到移动", "画面变动记录", "warn")
+
+    if eid.startswith("switch."):
+        if low == "on" and prev_low != "on":
+            return (f"{label} · 已开启", "设备运行中", "info")
+        if low == "off" and prev_low == "on":
+            return (f"{label} · 已关闭", "已恢复待机", "muted")
+        return None
+
+    return (f"{label} · {raw}", "", "info")
 
 
 def _resolve_attribute(attrs: Any, path: str) -> Any:
@@ -93,10 +137,10 @@ class HaRestCollector:
         self.base_url = cfg.url.rstrip("/")
         self.timeout = timeout
 
-    def fetch_all(self) -> dict[str, str]:
-        """Fetch all configured entity bindings in a single `/api/states` request."""
-        if not self.cfg.enabled or not self.cfg.token or not self.cfg.entities:
-            return {}
+    def fetch_all_with_states(self) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+        """Fetch configured entity bindings plus raw entity state dicts in one `/api/states` call."""
+        if not self.cfg.enabled or not self.cfg.token:
+            return {}, {}
 
         headers = {
             "Authorization": f"Bearer {self.cfg.token}",
@@ -116,7 +160,167 @@ class HaRestCollector:
         results: dict[str, str] = {}
         for binding in self.cfg.entities:
             results[binding.key] = extract_ha_value(by_id.get(binding.entity_id), binding)
+        return results, by_id
+
+    def fetch_all(self) -> dict[str, str]:
+        """Fetch all configured entity bindings in a single `/api/states` request."""
+        if not self.cfg.enabled or not self.cfg.token or not self.cfg.entities:
+            return {}
+        results, _ = self.fetch_all_with_states()
         return results
+
+    def fetch_weather_forecast(self, entity_id: str, days: int = 3) -> list[WeatherForecastDay]:
+        """Fetch daily weather forecasts via `/api/services/weather/get_forecasts?return_response`."""
+        eid = entity_id.strip()
+        if not self.cfg.enabled or not self.cfg.token or not eid:
+            return []
+
+        headers = {
+            "Authorization": f"Bearer {self.cfg.token}",
+            "Content-Type": "application/json",
+        }
+        try:
+            with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+                resp = client.post(
+                    "/api/services/weather/get_forecasts?return_response",
+                    headers=headers,
+                    json={"entity_id": eid, "type": "daily"},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+        except Exception:
+            return []
+
+        if not isinstance(payload, dict):
+            return []
+        svc = payload.get("service_response", payload)
+        if not isinstance(svc, dict):
+            return []
+        ent_data = svc.get(eid, {})
+        if not isinstance(ent_data, dict):
+            return []
+        raw_list = ent_data.get("forecast", [])
+        if not isinstance(raw_list, list):
+            return []
+
+        today = datetime.now().date()
+        results: list[WeatherForecastDay] = []
+        for idx, item in enumerate(raw_list[: max(1, int(days))]):
+            if not isinstance(item, dict):
+                continue
+            label = f"+{idx}天"
+            ts = _parse_iso_timestamp(item.get("datetime"))
+            if ts is not None:
+                local_date = datetime.fromtimestamp(ts).astimezone().date()
+                delta_days = (local_date - today).days
+                if delta_days == 0:
+                    label = "今天"
+                elif delta_days == 1:
+                    label = "明天"
+                elif delta_days == 2:
+                    label = "后天"
+                else:
+                    label = f"{local_date.month}/{local_date.day}"
+
+            cond_raw = str(item.get("condition", "")).strip().lower()
+            cond = _FORECAST_WEATHER_ZH.get(cond_raw, cond_raw or "--")
+
+            def _opt_float(key: str) -> float | None:
+                val = item.get(key)
+                if val is None:
+                    return None
+                try:
+                    num = float(val)
+                    return num if math.isfinite(num) else None
+                except (TypeError, ValueError):
+                    return None
+
+            results.append(
+                WeatherForecastDay(
+                    label=label,
+                    condition=cond,
+                    temp_low=_opt_float("templow"),
+                    temp_high=_opt_float("temperature"),
+                    humidity=_opt_float("humidity"),
+                    precipitation=_opt_float("precipitation"),
+                )
+            )
+        return results
+
+    def fetch_recent_events(
+        self,
+        entity_labels: dict[str, str],
+        hours: float = 24.0,
+        limit: int = 8,
+    ) -> list[HomeEvent]:
+        """Fetch recent significant home appliance/camera events from `/api/history/period`."""
+        if not self.cfg.enabled or not self.cfg.token or not entity_labels:
+            return []
+
+        start_iso = (datetime.now(timezone.utc) - timedelta(hours=max(0.5, float(hours)))).isoformat()
+        headers = {
+            "Authorization": f"Bearer {self.cfg.token}",
+            "Content-Type": "application/json",
+        }
+        params = {
+            "filter_entity_id": ",".join(entity_labels.keys()),
+            "minimal_response": "true",
+            "significant_changes_only": "true",
+        }
+        try:
+            with httpx.Client(base_url=self.base_url, timeout=max(self.timeout, 10.0)) as client:
+                resp = client.get(f"/api/history/period/{start_iso}", headers=headers, params=params)
+                resp.raise_for_status()
+                payload = resp.json()
+        except Exception:
+            return []
+
+        if not isinstance(payload, list):
+            return []
+
+        events: list[HomeEvent] = []
+        for series in payload:
+            if not isinstance(series, list) or not series:
+                continue
+            eid = str(series[0].get("entity_id", "")).strip()
+            if not eid:
+                continue
+            label = entity_labels.get(eid, eid)
+            prev_state: str | None = None
+            for pt in series:
+                if not isinstance(pt, dict):
+                    continue
+                cur_state = str(pt.get("state", "")).strip()
+                cur_low = cur_state.lower()
+                is_washer = "left_time" in eid.lower() or "washer" in eid.lower()
+                if cur_low in ("", "unknown", "unavailable", "none") and not is_washer:
+                    continue
+                if prev_state == cur_state:
+                    continue
+                formatted = format_ha_state_event(eid, label, cur_state, prev_state=prev_state)
+                prev_state = cur_state
+                if formatted is None:
+                    continue
+                title, detail, level = formatted
+                ts = None
+                if eid.startswith("event."):
+                    ts = _parse_iso_timestamp(cur_state)
+                if ts is None:
+                    ts = _parse_iso_timestamp(pt.get("last_changed") or pt.get("last_updated"))
+                if ts is None:
+                    continue
+                events.append(
+                    HomeEvent(
+                        timestamp=ts,
+                        title=title,
+                        detail=detail,
+                        level=level,
+                        entity_id=eid,
+                    )
+                )
+
+        events.sort(key=lambda e: e.timestamp, reverse=True)
+        return events[: max(0, int(limit))]
 
     def fetch_history(
         self,

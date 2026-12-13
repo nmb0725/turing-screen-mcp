@@ -5,7 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 import pytest
 
-from turing_screen.collectors.ha_rest import HaRestCollector, extract_ha_value
+from turing_screen.collectors.ha_rest import HaRestCollector, extract_ha_value, format_ha_state_event
 from turing_screen.renderer.config import HaApiConfig, HaEntityBinding
 
 
@@ -108,3 +108,94 @@ def test_ha_rest_collector_fetch_camera_snapshot():
         assert raw == ok_resp.content
         with pytest.raises(ValueError):
             collector.fetch_camera_snapshot("camera.front_door_n1")
+
+
+def test_ha_rest_collector_forecast_and_events():
+    from datetime import datetime, timezone
+
+    cfg = HaApiConfig(enabled=True, url="http://192.168.31.5:8123", token="dummy-token")
+    today_iso = datetime.now(timezone.utc).replace(hour=4, minute=0, second=0, microsecond=0).isoformat()
+    forecast_resp = MagicMock()
+    forecast_resp.json.return_value = {
+        "service_response": {
+            "weather.forecast_wo_de_jia": {
+                "forecast": [
+                    {
+                        "datetime": today_iso,
+                        "condition": "rainy",
+                        "templow": 9.9,
+                        "temperature": 12.1,
+                        "humidity": 95,
+                        "precipitation": 4.4,
+                    },
+                    {
+                        "datetime": "2099-01-01T04:00:00+00:00",
+                        "condition": "partlycloudy",
+                        "templow": 6.0,
+                        "temperature": 11.0,
+                        "humidity": 70,
+                    },
+                ]
+            }
+        }
+    }
+
+    hist_resp = MagicMock()
+    hist_resp.json.return_value = [
+        [
+            {
+                "entity_id": "event.door_motion",
+                "state": "2026-12-13T08:42:00+00:00",
+                "last_changed": "2026-12-13T08:42:00+00:00",
+            },
+            {
+                "entity_id": "event.door_motion",
+                "state": "unavailable",
+                "last_changed": "2026-12-13T09:00:00+00:00",
+            },
+            {
+                "entity_id": "event.door_motion",
+                "state": "2026-12-13T08:42:00+00:00",
+                "last_changed": "2026-12-13T09:00:05+00:00",
+            },
+        ],
+        [
+            {"entity_id": "switch.rack_fan", "state": "off", "last_changed": "2026-12-13T06:00:00+00:00"},
+            {"entity_id": "switch.rack_fan", "state": "unavailable", "last_changed": "2026-12-13T06:30:00+00:00"},
+            {"entity_id": "switch.rack_fan", "state": "off", "last_changed": "2026-12-13T06:30:05+00:00"},
+            {"entity_id": "switch.rack_fan", "state": "on", "last_changed": "2026-12-13T07:10:00+00:00"},
+        ],
+        [
+            {"entity_id": "sensor.washer_left_time", "state": "12", "last_changed": "2026-12-13T05:00:00+00:00"},
+            {"entity_id": "sensor.washer_left_time", "state": "0", "last_changed": "2026-12-13T06:05:00+00:00"},
+        ],
+    ]
+
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.post.return_value = forecast_resp
+    mock_client.get.return_value = hist_resp
+
+    with patch("turing_screen.collectors.ha_rest.httpx.Client", return_value=mock_client):
+        collector = HaRestCollector(cfg)
+        days = collector.fetch_weather_forecast("weather.forecast_wo_de_jia", days=3)
+        events = collector.fetch_recent_events(
+            {
+                "event.door_motion": "门前摄像头",
+                "switch.rack_fan": "弱电箱风扇",
+                "sensor.washer_left_time": "博世洗衣机",
+            }
+        )
+
+    assert len(days) == 2
+    assert days[0].label == "今天"
+    assert days[0].condition == "小雨"
+    assert days[0].temp_low == 9.9
+    assert days[1].condition == "多云"
+
+    assert len(events) == 4
+    assert events[0].entity_id == "event.door_motion"
+    assert "检测到移动" in events[0].title
+    assert any("洗涤已完成" in ev.title for ev in events)
+    assert format_ha_state_event("switch.rack_fan", "风扇", "on", prev_state="off") == ("风扇 · 已开启", "设备运行中", "info")
+    assert format_ha_state_event("switch.rack_fan", "风扇", "off", prev_state=None) is None

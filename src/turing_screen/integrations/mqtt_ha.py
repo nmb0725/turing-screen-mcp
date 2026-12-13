@@ -293,8 +293,11 @@ class MqttHaBridge:
                         duration_sec=float(data.get("duration_sec", 30.0)),
                         status_entity_id=str(data.get("status_entity_id") or "") or None,
                         status_label=str(data.get("status_label", "")),
+                        status_entity_id2=str(data.get("status_entity_id2") or "") or None,
+                        status_label2=str(data.get("status_label2", "")),
                         toggle=bool(data.get("toggle", True)),
                         chart_key=str(data.get("chart_key") or "") or None,
+                        theme=str(data.get("theme") or ""),
                         async_fetch=True,
                     )
             except Exception:

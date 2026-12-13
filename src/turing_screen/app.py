@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sys
 import threading
 import time
 from datetime import datetime
@@ -10,12 +11,14 @@ from typing import Callable
 
 from PIL import Image
 
-from .collectors.ha_rest import HaRestCollector
+from .collectors.ha_rest import HaRestCollector, _parse_iso_timestamp, format_ha_state_event
+from .collectors.media_macos import MacOsMediaCollector
 from .collectors.system import SystemCollector
 from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
 from .renderer.engine import PageRenderer
-from .state import AppState, CardItem, ChartOverlay, ChartSeries, ImageOverlay
+from .renderer.widgets import normalize_chart_theme_name
+from .state import AppState, CardItem, ChartOverlay, ChartSeries, HomeEvent, ImageOverlay, MediaPlaybackState
 
 
 class DisplayRuntime:
@@ -29,6 +32,7 @@ class DisplayRuntime:
         transport: str | None = None,
         enable_mqtt: bool = True,
         enable_ha_api: bool = True,
+        enable_media: bool = True,
         reconnect_interval_sec: float = 5.0,
     ) -> None:
         self.config = config or load_config()
@@ -37,6 +41,7 @@ class DisplayRuntime:
         self.transport_override = transport
         self.enable_mqtt = enable_mqtt
         self.enable_ha_api = enable_ha_api
+        self.enable_media = enable_media
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
 
         page_ids = [p.id for p in self.config.pages]
@@ -48,6 +53,7 @@ class DisplayRuntime:
             auto_rotate=self.config.display.auto_rotate,
             rotate_interval_sec=self.config.display.rotate_interval_sec,
             demo_sensors=self.config.demo_sensors,
+            chart_theme=self.config.theme.chart_theme,
         )
         self.collector = SystemCollector()
         self.renderer = PageRenderer(self.config)
@@ -57,12 +63,21 @@ class DisplayRuntime:
         self._png_lock = threading.Lock()
         self._latest_png: bytes = b""
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._media_thread: threading.Thread | None = None
         self._last_reconnect_attempt: float = 0.0
         self._last_ha_poll: float = 0.0
+        self._last_forecast_poll: float = 0.0
+        self._last_watched_states: dict[str, str] = {}
         self._ha_collector: HaRestCollector | None = (
             HaRestCollector(self.config.ha_api)
             if (self.enable_ha_api and self.config.ha_api.enabled and self.config.ha_api.token)
+            else None
+        )
+        self._media_collector: MacOsMediaCollector | None = (
+            MacOsMediaCollector(source_label=self.config.media.source_label)
+            if (self.enable_media and self.config.media.enabled and sys.platform == "darwin")
             else None
         )
         self._mqtt_bridge = None
@@ -142,15 +157,59 @@ class DisplayRuntime:
             finally:
                 self._mqtt_bridge = None
 
+    def wake_loop(self) -> None:
+        """Wake the background render loop early (e.g., overlay or page change)."""
+        self._wake_event.set()
+
     def poll_ha_once(self, render: bool = False) -> int:
         """Poll configured Home Assistant REST entities once and update AppState."""
         if self._ha_collector is None:
             return 0
         try:
-            values = self._ha_collector.fetch_all()
+            raw_states: dict[str, dict[str, object]] = {}
+            values: dict[str, str] = {}
+            if isinstance(self._ha_collector, HaRestCollector):
+                values, raw_states = self._ha_collector.fetch_all_with_states()
+            else:
+                values = self._ha_collector.fetch_all()
             for key, val in values.items():
                 self.state.set_sensor(key, val)
-            if values:
+            if raw_states and self.config.ha_api.event_entities:
+                now_ts = time.time()
+                for eid, label in self.config.ha_api.event_entities.items():
+                    raw_obj = raw_states.get(eid)
+                    if not isinstance(raw_obj, dict):
+                        continue
+                    cur_state = str(raw_obj.get("state", "")).strip()
+                    cur_low = cur_state.lower()
+                    is_washer = "left_time" in eid.lower() or "washer" in eid.lower()
+                    if cur_low in ("", "unknown", "unavailable", "none") and not is_washer:
+                        continue
+                    if eid.startswith("event.") and "motion" in eid.lower():
+                        motion_ts = _parse_iso_timestamp(cur_state)
+                        if motion_ts is not None:
+                            self.state.set_sensor(
+                                "door_motion_time",
+                                datetime.fromtimestamp(motion_ts).astimezone().strftime("%H:%M"),
+                            )
+                    prev_seen = eid in self._last_watched_states
+                    prev_state = self._last_watched_states.get(eid)
+                    self._last_watched_states[eid] = cur_state
+                    if prev_seen and cur_state != prev_state:
+                        formatted = format_ha_state_event(eid, label, cur_state, prev_state=prev_state)
+                        if formatted is not None:
+                            title, detail, level = formatted
+                            ev_ts = _parse_iso_timestamp(cur_state) if eid.startswith("event.") else None
+                            self.state.push_event(
+                                HomeEvent(
+                                    timestamp=ev_ts or now_ts,
+                                    title=title,
+                                    detail=detail,
+                                    level=level,
+                                    entity_id=eid,
+                                )
+                            )
+            if values or raw_states:
                 self.state.ha_connected = True
             self._last_ha_poll = time.monotonic()
             if render:
@@ -159,26 +218,147 @@ class DisplayRuntime:
         except Exception:
             return 0
 
+    def poll_ha_forecast_once(self) -> int:
+        """Fetch daily weather forecast from Home Assistant once."""
+        if self._ha_collector is None or not self.config.ha_api.weather_entity_id:
+            return 0
+        try:
+            days = self._ha_collector.fetch_weather_forecast(self.config.ha_api.weather_entity_id, days=3)
+            if days:
+                self.state.set_weather_forecast(days)
+                self._last_forecast_poll = time.monotonic()
+            return len(days)
+        except Exception:
+            return 0
+
+    def poll_ha_events_once(self) -> int:
+        """Backfill recent significant home events from HA logbook/history once."""
+        if self._ha_collector is None or not self.config.ha_api.event_entities:
+            return 0
+        try:
+            events = self._ha_collector.fetch_recent_events(
+                self.config.ha_api.event_entities,
+                hours=24.0,
+                limit=12,
+            )
+            if events:
+                self.state.set_recent_events(events)
+                for ev in events:
+                    if ev.entity_id.startswith("event.") and "motion" in ev.entity_id.lower():
+                        self.state.set_sensor(
+                            "door_motion_time",
+                            datetime.fromtimestamp(ev.timestamp).astimezone().strftime("%H:%M"),
+                        )
+                        break
+            return len(events)
+        except Exception:
+            return 0
+
+    def poll_media_once(self, now_mono: float | None = None) -> bool:
+        """Poll desktop media playback and manage auto-switch grace delay."""
+        if self._media_collector is None:
+            return False
+        try:
+            media = self._media_collector.poll()
+        except Exception:
+            return False
+
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        prev = self.state.get_media()
+        prev_auto = self.state.media_auto_active
+        delay_sec = max(0.0, float(self.config.media.return_delay_sec))
+
+        if media.is_playing:
+            media.stopped_at = None
+            next_auto = bool(self.config.media.auto_switch)
+        else:
+            stopped_at = prev.stopped_at
+            if stopped_at is None and (prev.is_playing or prev_auto):
+                stopped_at = now_m
+            media.stopped_at = stopped_at
+            if (
+                self.config.media.auto_switch
+                and prev_auto
+                and stopped_at is not None
+                and (now_m - stopped_at) < delay_sec
+            ):
+                next_auto = True
+                if not media.title and prev.title:
+                    media = MediaPlaybackState(
+                        is_playing=False,
+                        title=prev.title,
+                        artist=prev.artist,
+                        album=prev.album,
+                        source=prev.source,
+                        duration_sec=prev.duration_sec,
+                        elapsed_sec=prev.elapsed_sec,
+                        sampled_at=prev.sampled_at,
+                        artwork_url=prev.artwork_url,
+                        artwork=prev.artwork,
+                        stopped_at=stopped_at,
+                    )
+            else:
+                next_auto = False
+
+        self.state.set_media(media)
+        self.state.media_auto_active = next_auto
+        return (
+            media.is_playing,
+            media.title,
+            media.artist,
+            media.artwork_url,
+            next_auto,
+        ) != (
+            prev.is_playing,
+            prev.title,
+            prev.artist,
+            prev.artwork_url,
+            prev_auto,
+        )
+
     def start(self) -> None:
         """Connect hardware (best-effort), start MQTT & HA polling, and start render loop."""
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self.connect_hardware()
         self.start_mqtt()
         self.poll_ha_once(render=False)
+        self.poll_ha_forecast_once()
+        self.poll_ha_events_once()
+        self.poll_media_once()
         self.render_once(push_hardware=True, sample_system=False)
         self._thread = threading.Thread(target=self._run_loop, name="turing-render-loop", daemon=True)
         self._thread.start()
+        if self._media_collector is not None:
+            self._media_thread = threading.Thread(target=self._media_loop, name="turing-media-loop", daemon=True)
+            self._media_thread.start()
 
     def stop(self) -> None:
         """Stop background loop, MQTT bridge, and close hardware port."""
         self._stop_event.set()
+        self._wake_event.set()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=3.0)
+        if self._media_thread is not None and self._media_thread.is_alive():
+            self._media_thread.join(timeout=2.0)
         self._thread = None
+        self._media_thread = None
+        if self._media_collector is not None and hasattr(self._media_collector, "close"):
+            try:
+                self._media_collector.close()
+            except Exception:
+                pass
         self.stop_mqtt()
         self.disconnect_hardware()
+
+    def _media_loop(self) -> None:
+        interval = max(1.0, float(self.config.media.poll_interval_sec))
+        while not self._stop_event.is_set():
+            if self.poll_media_once():
+                self.wake_loop()
+            self._stop_event.wait(interval)
 
     def _run_loop(self) -> None:
         interval = self.config.display.refresh_interval_sec
@@ -192,13 +372,39 @@ class DisplayRuntime:
             if self._ha_collector is not None:
                 if t0 - self._last_ha_poll >= self.config.ha_api.poll_interval_sec:
                     self.poll_ha_once(render=False)
+                if t0 - self._last_forecast_poll >= self.config.ha_api.forecast_interval_sec:
+                    self.poll_ha_forecast_once()
+            if self._media_collector is not None and self.state.media_auto_active:
+                media = self.state.get_media()
+                if not media.is_playing and media.stopped_at is not None:
+                    if (t0 - media.stopped_at) >= self.config.media.return_delay_sec:
+                        self.state.media_auto_active = False
             try:
                 self.render_once(push_hardware=True, sample_system=True, force_full=reconnected)
             except Exception:
                 pass
             elapsed = time.monotonic() - t0
             wait = max(0.05, interval - elapsed)
-            self._stop_event.wait(wait)
+            rem_overlay = self.state.get_overlay_remaining_sec()
+            if rem_overlay is not None:
+                wait = min(wait, max(0.05, rem_overlay + 0.05))
+            else:
+                media = self.state.get_media()
+                active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
+                showing_playing_music = media.is_playing and (
+                    active_page.type == "now_playing"
+                    or (active_page.type == "desk_home" and self.state.media_auto_active and self.config.media.auto_switch)
+                )
+                if showing_playing_music:
+                    play_wait = max(0.2, float(self.config.media.playing_refresh_interval_sec) - elapsed)
+                    wait = min(wait, play_wait)
+            if self.state.media_auto_active:
+                media = self.state.get_media()
+                if not media.is_playing and media.stopped_at is not None:
+                    rem_media = max(0.0, self.config.media.return_delay_sec - (time.monotonic() - media.stopped_at))
+                    wait = min(wait, max(0.05, rem_media + 0.05))
+            self._wake_event.wait(timeout=wait)
+            self._wake_event.clear()
 
     def render_once(
         self,
@@ -236,12 +442,14 @@ class DisplayRuntime:
         res = self.state.set_page(page_id)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
+        self.wake_loop()
         return res
 
     def next_page(self) -> str:
         res = self.state.next_page()
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
+        self.wake_loop()
         return res
 
     def set_brightness(self, percent: int) -> int:
@@ -276,6 +484,33 @@ class DisplayRuntime:
         self.state.set_sensor(key=key, value=value, unit=unit, label=label)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
 
+    def set_chart_theme(self, chart_theme: str) -> str:
+        resolved = normalize_chart_theme_name(chart_theme, strict=True)
+        self.state.chart_theme = resolved
+        self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        return resolved
+
+    def toggle_chart_theme(self, show_feedback: bool = True) -> str:
+        next_theme = "inverted" if self.state.chart_theme == "phosphor" else "phosphor"
+        resolved = normalize_chart_theme_name(next_theme, strict=True)
+        self.state.chart_theme = resolved
+        if show_feedback and not isinstance(self.state.get_active_overlay(), ChartOverlay):
+            label = (
+                "方案 5 · 倒色亮底 (inverted)"
+                if resolved == "inverted"
+                else "方案 4 · 示波器磷绿 (phosphor)"
+            )
+            self.state.show_notice(
+                title="图表配色已切换",
+                body=f"当前：{label}",
+                level="info",
+                duration_sec=3.0,
+            )
+        self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        return resolved
+
     def show_notice(
         self,
         title: str,
@@ -285,6 +520,7 @@ class DisplayRuntime:
     ) -> None:
         self.state.show_notice(title=title, body=body, level=level, duration_sec=duration_sec)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.wake_loop()
 
     def show_card(
         self,
@@ -302,6 +538,7 @@ class DisplayRuntime:
             duration_sec=duration_sec,
         )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.wake_loop()
 
     def show_image(
         self,
@@ -317,10 +554,12 @@ class DisplayRuntime:
             overlay_key=overlay_key,
         )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.wake_loop()
 
     def clear_overlay(self) -> None:
         self.state.clear_overlay()
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.wake_loop()
 
     def show_chart(
         self,
@@ -331,6 +570,8 @@ class DisplayRuntime:
         hours: float = 24.0,
         footer: str = "",
         chart_key: str = "",
+        status_badge: str = "",
+        theme: str = "",
         duration_sec: float = 30.0,
     ) -> None:
         self.state.show_chart(
@@ -341,9 +582,12 @@ class DisplayRuntime:
             hours=hours,
             footer=footer,
             chart_key=chart_key,
+            status_badge=status_badge,
+            theme=theme,
             duration_sec=duration_sec,
         )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.wake_loop()
 
     def show_ha_history_chart(
         self,
@@ -353,14 +597,17 @@ class DisplayRuntime:
         duration_sec: float = 30.0,
         status_entity_id: str | None = None,
         status_label: str = "",
+        status_entity_id2: str | None = None,
+        status_label2: str = "",
         toggle: bool = True,
         chart_key: str | None = None,
+        theme: str = "",
         async_fetch: bool = True,
     ) -> dict[str, object]:
         """Fetch HA history (optionally async) and display a ChartOverlay; repeat press toggles off."""
         clamped_hours = max(0.5, min(168.0, float(hours)))
         clamped_duration = max(3.0, min(300.0, float(duration_sec)))
-        specs = [dict(s) for s in series_specs if isinstance(s, dict) and str(s.get("entity_id", "")).strip()][:2]
+        specs = [dict(s) for s in series_specs if isinstance(s, dict) and str(s.get("entity_id", "")).strip()][:3]
         if not specs:
             raise ValueError("At least one series with entity_id is required")
 
@@ -388,7 +635,7 @@ class DisplayRuntime:
                 end_ts = time.time()
                 start_ts = end_ts - clamped_hours * 3600.0
 
-                default_colors = ("#FBBF24", "#38BDF8")
+                default_colors = ("#FBBF24", "#38BDF8", "#34D399")
                 chart_series: list[ChartSeries] = []
                 for idx, spec in enumerate(specs):
                     eid = str(spec["entity_id"]).strip()
@@ -397,6 +644,24 @@ class DisplayRuntime:
                     min_span_raw = spec.get("min_span")
                     min_span = float(min_span_raw) if min_span_raw is not None else None
                     color = str(spec.get("color") or "").strip() or default_colors[idx % len(default_colors)]
+                    sub_text = str(spec.get("sub_text") or "").strip()
+                    sub_eid = str(spec.get("sub_entity_id") or "").strip()
+                    if not sub_text and sub_eid:
+                        sub_raw = self._ha_collector.fetch_entity_state(sub_eid)
+                        if sub_raw is not None:
+                            sub_fmt = sub_raw
+                            try:
+                                num = float(sub_raw)
+                            except ValueError:
+                                num = None
+                            if num is not None:
+                                sub_dec_raw = spec.get("sub_decimals")
+                                if sub_dec_raw is not None:
+                                    sub_dec = int(sub_dec_raw)
+                                    sub_fmt = f"{round(num):.0f}" if sub_dec <= 0 else f"{num:.{sub_dec}f}"
+                                elif num.is_integer():
+                                    sub_fmt = f"{int(num)}"
+                            sub_text = f"{sub_fmt}{str(spec.get('sub_unit') or '')}"
                     chart_series.append(
                         ChartSeries(
                             label=str(spec.get("label") or eid),
@@ -405,16 +670,25 @@ class DisplayRuntime:
                             points=history.get(eid, []),
                             decimals=decimals,
                             min_span=min_span,
+                            sub_text=sub_text,
                         )
                     )
 
                 footer_parts = [f"近 {hours_str}h"]
-                if status_entity_id:
-                    st_val = self._ha_collector.fetch_entity_state(str(status_entity_id).strip())
-                    if st_val is not None:
-                        low = st_val.lower()
-                        mapped = "开" if low == "on" else ("关" if low == "off" else st_val)
-                        footer_parts.append(f"{status_label or '状态'}: {mapped}")
+                badge_parts: list[str] = []
+                for st_eid, st_lbl in (
+                    (status_entity_id, status_label),
+                    (status_entity_id2, status_label2),
+                ):
+                    if st_eid and str(st_eid).strip():
+                        st_val = self._ha_collector.fetch_entity_state(str(st_eid).strip())
+                        if st_val is not None:
+                            low = st_val.lower()
+                            mapped = "开" if low == "on" else ("关" if low == "off" else st_val)
+                            lbl_clean = st_lbl or "状态"
+                            footer_parts.append(f"{lbl_clean}: {mapped}")
+                            badge_parts.append(f"{lbl_clean}:{mapped}")
+                status_badge = " | ".join(badge_parts)
                 if toggle:
                     footer_parts.append("再按可关闭")
 
@@ -426,6 +700,8 @@ class DisplayRuntime:
                     hours=clamped_hours,
                     footer=" · ".join(footer_parts),
                     chart_key=effective_key,
+                    status_badge=status_badge,
+                    theme=theme,
                     duration_sec=clamped_duration,
                 )
             except Exception as exc:

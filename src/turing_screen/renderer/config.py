@@ -40,6 +40,7 @@ class ThemeConfig:
     ok: str = "#34D399"
     warn: str = "#FBBF24"
     danger: str = "#F87171"
+    chart_theme: str = "phosphor"
 
 
 @dataclass(slots=True)
@@ -107,8 +108,21 @@ class HaApiConfig:
     enabled: bool = False
     url: str = "http://127.0.0.1:8123"
     token: str = ""
-    poll_interval_sec: float = 10.0
+    poll_interval_sec: float = 30.0
     entities: list[HaEntityBinding] = field(default_factory=list)
+    weather_entity_id: str = ""
+    forecast_interval_sec: float = 1800.0
+    event_entities: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class MediaConfig:
+    enabled: bool = True
+    auto_switch: bool = True
+    poll_interval_sec: float = 4.0
+    playing_refresh_interval_sec: float = 4.0
+    return_delay_sec: float = 15.0
+    source_label: str = "网易云音乐"
 
 
 @dataclass(slots=True)
@@ -119,6 +133,7 @@ class AppConfig:
     pages: list[PageConfig] = field(default_factory=list)
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
+    media: MediaConfig = field(default_factory=MediaConfig)
 
 
 def _parse_transport(raw: Any) -> str:
@@ -185,6 +200,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         ok=str(th_raw.get("ok", "#34D399")),
         warn=str(th_raw.get("warn", "#FBBF24")),
         danger=str(th_raw.get("danger", "#F87171")),
+        chart_theme=str(th_raw.get("chart_theme", "phosphor")),
     )
 
     demo_raw = raw_data.get("demo_sensors", {}) or {}
@@ -223,9 +239,9 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
 
     if not pages:
         pages = [
-            PageConfig(id="overview", title="桌面双机主屏", type="overview"),
-            PageConfig(id="homelab", title="设备与机房", type="homelab"),
-            PageConfig(id="home_env", title="家居环境", type="home_env"),
+            PageConfig(id="desk_home", title="桌面主屏", type="desk_home"),
+            PageConfig(id="event_feed", title="近期动态", type="event_feed"),
+            PageConfig(id="now_playing", title="正在播放", type="now_playing"),
             PageConfig(id="night_clock", title="极简夜钟", type="night_clock"),
         ]
 
@@ -281,12 +297,31 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
                     )
                 )
 
+    ev_ent_raw = ha_raw.get("event_entities", {}) or {}
+    event_entities = (
+        {str(k): str(v) for k, v in ev_ent_raw.items() if str(k).strip()}
+        if isinstance(ev_ent_raw, dict)
+        else {}
+    )
     ha_api = HaApiConfig(
         enabled=bool(ha_raw.get("enabled", False)),
         url=str(ha_raw.get("url", "http://127.0.0.1:8123")).rstrip("/"),
         token=str(ha_raw.get("token", "")),
-        poll_interval_sec=max(2.0, float(ha_raw.get("poll_interval_sec", 10.0))),
+        poll_interval_sec=max(2.0, float(ha_raw.get("poll_interval_sec", 30.0))),
         entities=ha_entities,
+        weather_entity_id=str(ha_raw.get("weather_entity_id", "") or "").strip(),
+        forecast_interval_sec=max(60.0, float(ha_raw.get("forecast_interval_sec", 1800.0))),
+        event_entities=event_entities,
+    )
+
+    media_raw = raw_data.get("media", {}) or {}
+    media = MediaConfig(
+        enabled=bool(media_raw.get("enabled", True)),
+        auto_switch=bool(media_raw.get("auto_switch", True)),
+        poll_interval_sec=max(1.0, float(media_raw.get("poll_interval_sec", 4.0))),
+        playing_refresh_interval_sec=max(1.0, float(media_raw.get("playing_refresh_interval_sec", 4.0))),
+        return_delay_sec=max(0.0, float(media_raw.get("return_delay_sec", 15.0))),
+        source_label=str(media_raw.get("source_label", "网易云音乐") or "网易云音乐"),
     )
 
     return AppConfig(
@@ -296,4 +331,5 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         pages=pages,
         mqtt=mqtt,
         ha_api=ha_api,
+        media=media,
     )

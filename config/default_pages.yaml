@@ -5,7 +5,7 @@ display:
   brightness: 50
   mirror: false
   invert: false
-  refresh_interval_sec: 1.0
+  refresh_interval_sec: 30.0
   auto_rotate: false
   rotate_interval_sec: 15.0
 
@@ -21,6 +21,7 @@ theme:
   ok: "#34D399"
   warn: "#FBBF24"
   danger: "#F87171"
+  chart_theme: "phosphor"  # phosphor (方案4 示波器磷绿) | inverted (方案5 倒色亮底) | dark
 
 mqtt:
   enabled: false
@@ -39,8 +40,19 @@ ha_api:
   enabled: false
   url: "http://127.0.0.1:8123"
   token: ""
-  poll_interval_sec: 10.0
+  poll_interval_sec: 30.0
+  weather_entity_id: ""
+  forecast_interval_sec: 1800.0
+  event_entities: {}
   entities: {}
+
+media:
+  enabled: true
+  auto_switch: true
+  poll_interval_sec: 4.0
+  playing_refresh_interval_sec: 4.0
+  return_delay_sec: 15.0
+  source_label: "网易云音乐"
 
 # Demo / fallback sensor values
 demo_sensors:
@@ -62,24 +74,44 @@ demo_sensors:
   kids_hum: "58"
   door_power: "1.0"
   wine_temp: "12.0"
+  wine_top_temp: "10.6"
+  wine_top_hum: "59"
+  wine_mid_temp: "13.0"
+  wine_mid_hum: "56"
+  wine_bot_temp: "19.1"
+  wine_bot_hum: "89"
   washer_left: "待机"
+  rack_fan: "off"
+  soup_cooker: "off"
+  blanket_main: "off"
+  blanket_plug: "off"
+  door_plug: "off"
+  door_motion_time: ""
 
 pages:
-  - id: overview
-    title: "桌面双机主屏"
-    type: overview
+  - id: desk_home
+    title: "桌面主屏"
+    type: desk_home
     weather:
       city_key: weather_city
       temp_key: weather_temp
       desc_key: weather_desc
 
-  - id: homelab
-    title: "设备与机房"
-    type: homelab
+  - id: event_feed
+    title: "近期动态"
+    type: event_feed
+    weather:
+      city_key: weather_city
+      temp_key: weather_temp
+      desc_key: weather_desc
 
-  - id: home_env
-    title: "家居环境"
-    type: home_env
+  - id: now_playing
+    title: "正在播放"
+    type: now_playing
+    weather:
+      city_key: weather_city
+      temp_key: weather_temp
+      desc_key: weather_desc
 
   - id: night_clock
     title: "极简夜钟"

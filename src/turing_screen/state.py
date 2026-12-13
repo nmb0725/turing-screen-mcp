@@ -91,6 +91,7 @@ class ChartSeries:
     points: list[tuple[float, float]] = field(default_factory=list)
     decimals: int = 1
     min_span: float | None = None
+    sub_text: str = ""
 
 
 @dataclass(slots=True)
@@ -104,7 +105,59 @@ class ChartOverlay:
     hours: float = 24.0
     footer: str = ""
     chart_key: str = ""
+    status_badge: str = ""
+    theme: str = ""
     expires_at: float | None = None
+
+
+@dataclass(slots=True)
+class WeatherForecastDay:
+    """Single day entry in Home Assistant daily weather forecast."""
+
+    label: str
+    condition: str
+    temp_low: float | None = None
+    temp_high: float | None = None
+    humidity: float | None = None
+    precipitation: float | None = None
+
+
+@dataclass(slots=True)
+class HomeEvent:
+    """Timestamped home activity event for the recent event timeline."""
+
+    timestamp: float
+    title: str
+    detail: str = ""
+    level: str = "info"  # info | warn | ok | muted
+    entity_id: str = ""
+
+
+@dataclass(slots=True)
+class MediaPlaybackState:
+    """Current desktop media playback snapshot (e.g., NetEase Cloud Music via MediaRemote)."""
+
+    is_playing: bool = False
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    source: str = "网易云音乐"
+    duration_sec: float = 0.0
+    elapsed_sec: float = 0.0
+    sampled_at: float = 0.0
+    artwork_url: str = ""
+    artwork: Image.Image | None = None
+    stopped_at: float | None = None
+
+    def current_elapsed_sec(self, now_ts: float | None = None) -> float:
+        """Compute current playback position in seconds, clamped cleanly to [0, duration_sec]."""
+        base = max(0.0, float(self.elapsed_sec))
+        if self.is_playing and self.sampled_at > 0:
+            now_val = time.time() if now_ts is None else float(now_ts)
+            base += max(0.0, now_val - self.sampled_at)
+        if self.duration_sec > 0:
+            return max(0.0, min(float(self.duration_sec), base))
+        return max(0.0, base)
 
 
 class AppState:
@@ -119,6 +172,7 @@ class AppState:
         auto_rotate: bool = False,
         rotate_interval_sec: float = 15.0,
         demo_sensors: dict[str, str] | None = None,
+        chart_theme: str = "phosphor",
     ) -> None:
         self._lock = threading.RLock()
         self.system = SystemMetrics()
@@ -138,7 +192,12 @@ class AppState:
 
         self.brightness = max(0, min(100, int(brightness)))
         self.screen_on = bool(screen_on)
+        self.chart_theme = str(chart_theme or "phosphor")
         self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | None = None
+        self.weather_forecast: list[WeatherForecastDay] = []
+        self.recent_events: list[HomeEvent] = []
+        self.media: MediaPlaybackState = MediaPlaybackState()
+        self.media_auto_active: bool = False
 
         self.last_present_stats: PresentStats | None = None
         self.hardware_connected: bool = False
@@ -253,6 +312,8 @@ class AppState:
         hours: float = 24.0,
         footer: str = "",
         chart_key: str = "",
+        status_badge: str = "",
+        theme: str = "",
         duration_sec: float | None = 30.0,
     ) -> None:
         with self._lock:
@@ -265,6 +326,8 @@ class AppState:
                 hours=float(hours),
                 footer=footer,
                 chart_key=chart_key,
+                status_badge=status_badge,
+                theme=theme,
                 expires_at=exp,
             )
 
@@ -281,6 +344,58 @@ class AppState:
                 self.overlay = None
                 return None
             return self.overlay
+
+    def get_overlay_remaining_sec(self, now_ts: float | None = None) -> float | None:
+        with self._lock:
+            overlay = self.get_active_overlay(now_ts=now_ts)
+            if overlay is None or overlay.expires_at is None:
+                return None
+            now = time.time() if now_ts is None else now_ts
+            return max(0.0, float(overlay.expires_at) - now)
+
+    def set_weather_forecast(self, days: list[WeatherForecastDay]) -> None:
+        with self._lock:
+            self.weather_forecast = list(days)
+
+    def get_weather_forecast(self) -> list[WeatherForecastDay]:
+        with self._lock:
+            return list(self.weather_forecast)
+
+    @staticmethod
+    def _dedupe_sort_events(events: list[HomeEvent], max_items: int) -> list[HomeEvent]:
+        seen: set[tuple[str, str, int]] = set()
+        ordered = sorted(events, key=lambda e: e.timestamp, reverse=True)
+        out: list[HomeEvent] = []
+        for ev in ordered:
+            sig = (ev.entity_id, ev.title, int(ev.timestamp // 60))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            out.append(ev)
+            if len(out) >= max_items:
+                break
+        return out
+
+    def set_recent_events(self, events: list[HomeEvent], max_items: int = 12) -> None:
+        with self._lock:
+            self.recent_events = self._dedupe_sort_events(list(events), max_items=max_items)
+
+    def push_event(self, event: HomeEvent, max_items: int = 12) -> None:
+        with self._lock:
+            combined = [event, *self.recent_events]
+            self.recent_events = self._dedupe_sort_events(combined, max_items=max_items)
+
+    def get_recent_events(self, limit: int = 4) -> list[HomeEvent]:
+        with self._lock:
+            return list(self.recent_events[: max(0, int(limit))])
+
+    def set_media(self, media: MediaPlaybackState) -> None:
+        with self._lock:
+            self.media = media
+
+    def get_media(self) -> MediaPlaybackState:
+        with self._lock:
+            return self.media
 
     def snapshot_status(self) -> dict[str, object]:
         with self._lock:
@@ -300,12 +415,19 @@ class AppState:
                 "page_ids": list(self.page_ids),
                 "auto_rotate": self.auto_rotate,
                 "brightness": self.brightness,
+                "chart_theme": self.chart_theme,
                 "screen_on": self.screen_on,
                 "hardware_connected": self.hardware_connected,
                 "hardware_port": self.hardware_port,
                 "ha_connected": self.ha_connected,
                 "overlay_active": overlay is not None,
                 "overlay_type": overlay_type,
+                "media_playing": self.media.is_playing,
+                "media_title": self.media.title,
+                "media_artist": self.media.artist,
+                "media_auto_active": self.media_auto_active,
+                "recent_events_count": len(self.recent_events),
+                "forecast_days": len(self.weather_forecast),
                 "sensors": {k: v.value for k, v in self.sensors.items()},
                 "last_present": (
                     {

@@ -74,6 +74,7 @@ class ControlRequest(BaseModel):
     power: bool | None = None
     clear_overlay: bool = False
     auto_rotate: bool | None = None
+    chart_theme: str | None = None
 
 
 class HaChartSeriesRequest(BaseModel):
@@ -83,6 +84,10 @@ class HaChartSeriesRequest(BaseModel):
     color: str = ""
     decimals: int = 1
     min_span: float | None = None
+    sub_entity_id: str | None = None
+    sub_unit: str = ""
+    sub_decimals: int | None = None
+    sub_text: str = ""
 
 
 class HaChartRequest(BaseModel):
@@ -92,8 +97,11 @@ class HaChartRequest(BaseModel):
     duration_sec: float = Field(default=30.0, ge=3.0, le=300.0)
     status_entity_id: str | None = None
     status_label: str = ""
+    status_entity_id2: str | None = None
+    status_label2: str = ""
     toggle: bool = True
     chart_key: str | None = None
+    theme: str = ""
 
 
 class HaCameraRequest(BaseModel):
@@ -469,6 +477,11 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
             runtime.set_power(req.power)
         if req.auto_rotate is not None:
             runtime.state.auto_rotate = req.auto_rotate
+        if req.chart_theme is not None:
+            try:
+                runtime.set_chart_theme(req.chart_theme)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         return runtime.state.snapshot_status()
 
     # Silent GET endpoints for Elgato Stream Deck native Website (openInBrowser=false) actions
@@ -517,6 +530,18 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     def sd_clear_overlay() -> dict[str, bool]:
         runtime.clear_overlay()
         return {"ok": True}
+
+    @app.get("/api/sd/chart_theme/{mode}")
+    def sd_chart_theme(mode: str) -> dict[str, object]:
+        m = mode.strip().lower()
+        if m == "toggle":
+            active = runtime.toggle_chart_theme(show_feedback=True)
+            return {"ok": True, "chart_theme": active}
+        try:
+            active = runtime.set_chart_theme(m)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "chart_theme": active}
 
     @app.get("/api/sd/notify")
     def sd_notify(
@@ -572,8 +597,11 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
                 duration_sec=req.duration_sec,
                 status_entity_id=req.status_entity_id,
                 status_label=req.status_label,
+                status_entity_id2=req.status_entity_id2,
+                status_label2=req.status_label2,
                 toggle=req.toggle,
                 chart_key=req.chart_key,
+                theme=req.theme,
                 async_fetch=False,
             )
         except ValueError as exc:
@@ -583,6 +611,7 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     def sd_chart_ha(
         entity_id: str,
         entity_id2: str = "",
+        entity_id3: str = "",
         title: str = "传感器趋势",
         label1: str = "数值1",
         unit1: str = "",
@@ -592,12 +621,19 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         unit2: str = "",
         color2: str = "#38BDF8",
         decimals2: int = 0,
+        label3: str = "数值3",
+        unit3: str = "",
+        color3: str = "#34D399",
+        decimals3: int = 1,
         hours: float = 24.0,
         duration_sec: float = 30.0,
         status_entity_id: str = "",
         status_label: str = "",
+        status_entity_id2: str = "",
+        status_label2: str = "",
         toggle: bool = True,
         chart_key: str = "",
+        theme: str = "",
     ) -> dict[str, object]:
         specs: list[dict[str, object]] = [
             {
@@ -618,6 +654,16 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
                     "decimals": decimals2,
                 }
             )
+        if entity_id3.strip():
+            specs.append(
+                {
+                    "entity_id": entity_id3,
+                    "label": label3,
+                    "unit": unit3,
+                    "color": color3,
+                    "decimals": decimals3,
+                }
+            )
         try:
             return runtime.show_ha_history_chart(
                 title=title,
@@ -626,8 +672,11 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
                 duration_sec=duration_sec,
                 status_entity_id=status_entity_id or None,
                 status_label=status_label,
+                status_entity_id2=status_entity_id2 or None,
+                status_label2=status_label2,
                 toggle=toggle,
                 chart_key=chart_key or None,
+                theme=theme,
                 async_fetch=True,
             )
         except ValueError as exc:

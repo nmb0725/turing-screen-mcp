@@ -2,13 +2,122 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Sequence
 
-from PIL import ImageColor, ImageDraw
+from PIL import Image, ImageColor, ImageDraw
 
 from .config import ThemeConfig
 from .fonts import FontType, get_font
+
+
+@dataclass(frozen=True, slots=True)
+class ChartPalette:
+    """Color palette definition for chart overlays."""
+
+    name: str
+    bg: str
+    top_bg: str
+    card_bg: str
+    border: str
+    axis_border: str
+    guide: str
+    title: str
+    primary: str
+    muted: str
+    x_tick: str
+    shared_y: str
+    pill_bg: str
+    pill_fg: str
+    fill_alpha_2: int = 34
+    fill_alpha_3: int = 14
+
+
+CHART_PALETTES: dict[str, ChartPalette] = {
+    "phosphor": ChartPalette(
+        name="phosphor",
+        bg="#040D0A",
+        top_bg="#081712",
+        card_bg="#0C2019",
+        border="#1F4A3B",
+        axis_border="#1F4A3B",
+        guide="#16382C",
+        title="#ECFDF5",
+        primary="#ECFDF5",
+        muted="#A7F3D0",
+        x_tick="#D1FAE5",
+        shared_y="#D1FAE5",
+        pill_bg="#4ADE80",
+        pill_fg="#05190E",
+        fill_alpha_2=34,
+        fill_alpha_3=14,
+    ),
+    "inverted": ChartPalette(
+        name="inverted",
+        bg="#EEF2F7",
+        top_bg="#FFFFFF",
+        card_bg="#FFFFFF",
+        border="#CBD5E1",
+        axis_border="#94A3B8",
+        guide="#E2E8F0",
+        title="#0F172A",
+        primary="#0F172A",
+        muted="#475569",
+        x_tick="#334155",
+        shared_y="#1E293B",
+        pill_bg="#059669",
+        pill_fg="#FFFFFF",
+        fill_alpha_2=34,
+        fill_alpha_3=18,
+    ),
+    "dark": ChartPalette(
+        name="dark",
+        bg="#060911",
+        top_bg="#0B101D",
+        card_bg="#101624",
+        border="#2A3A5E",
+        axis_border="#2A3A5E",
+        guide="#22304E",
+        title="#FFFFFF",
+        primary="#FFFFFF",
+        muted="#CBD5E1",
+        x_tick="#E2E8F0",
+        shared_y="#E2E8F0",
+        pill_bg="#34D399",
+        pill_fg="#0B1020",
+        fill_alpha_2=34,
+        fill_alpha_3=14,
+    ),
+}
+
+_THEME_ALIASES = {
+    "": "phosphor",
+    "4": "phosphor",
+    "phosphor": "phosphor",
+    "green": "phosphor",
+    "5": "inverted",
+    "inverted": "inverted",
+    "light": "inverted",
+    "white": "inverted",
+    "dark": "dark",
+    "0": "dark",
+}
+
+
+def normalize_chart_theme_name(name: str | None, *, strict: bool = False) -> str:
+    """Normalize chart theme name (supporting phosphor / inverted / dark and aliases)."""
+    key = str(name or "").strip().lower()
+    if key in _THEME_ALIASES:
+        return _THEME_ALIASES[key]
+    if strict:
+        raise ValueError(f"Unsupported chart theme: {name!r}. Available: phosphor, inverted, dark")
+    return "phosphor"
+
+
+def get_chart_palette(name: str | None = None) -> ChartPalette:
+    """Return the resolved ChartPalette, defaulting to phosphor (Scheme 4)."""
+    return CHART_PALETTES[normalize_chart_theme_name(name, strict=False)]
 
 
 def parse_color(color_str: str) -> tuple[int, int, int]:
@@ -17,10 +126,104 @@ def parse_color(color_str: str) -> tuple[int, int, int]:
     return (rgb[0], rgb[1], rgb[2])
 
 
+def boost_chart_color(color_str: str) -> tuple[int, int, int]:
+    """Return high-contrast RGB tuple for chart series (brightening amber on dark cards)."""
+    rgb = parse_color(color_str)
+    if rgb == (251, 191, 36):  # #FBBF24 -> #FCD34D for higher contrast on dark bg
+        return (252, 211, 77)
+    return rgb
+
+
+def resolve_chart_series_color(
+    color_str: str,
+    palette: ChartPalette,
+    idx: int = 0,
+    series_count: int = 2,
+) -> tuple[int, int, int]:
+    """Adapt series color to the active chart palette so both dark and inverted light themes stay vivid."""
+    rgb = parse_color(color_str)
+    if palette.name == "phosphor":
+        if series_count == 2 and idx == 1 and rgb == (56, 189, 248):
+            return (74, 222, 128)  # #4ADE80 oscilloscope phosphor green
+        if rgb == (52, 211, 153):
+            return (74, 222, 128)
+        return rgb
+
+    if palette.name == "inverted":
+        light_map = {
+            (251, 191, 36): (217, 119, 6),
+            (252, 211, 77): (217, 119, 6),
+            (56, 189, 248): (2, 132, 199),
+            (0, 212, 255): (2, 132, 199),
+            (52, 211, 153): (5, 150, 105),
+            (74, 222, 128): (5, 150, 105),
+            (248, 113, 113): (220, 38, 38),
+            (167, 139, 250): (124, 58, 237),
+            (192, 132, 252): (124, 58, 237),
+        }
+        if rgb in light_map:
+            return light_map[rgb]
+        lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+        if lum > 155.0:
+            return (int(rgb[0] * 0.68), int(rgb[1] * 0.68), int(rgb[2] * 0.68))
+        return rgb
+
+    return boost_chart_color(color_str)
+
+
 def text_size(draw: ImageDraw.ImageDraw, text: str, font: FontType) -> tuple[int, int]:
     """Measure rendered text width and height safely across all font types."""
     bbox = draw.textbbox((0, 0), text, font=font)
     return (bbox[2] - bbox[0], bbox[3] - bbox[1])
+
+
+def draw_text_exact(
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    text: str,
+    font: FontType,
+    fill: tuple[int, ...] | int,
+    anchor: str = "lt",
+) -> tuple[int, int]:
+    """Draw text aligned by actual inked bounding box (avoids TrueType top-padding drift)."""
+    bbox = draw.textbbox((0, 0), text, font=font)
+    w = bbox[2] - bbox[0]
+    h = bbox[3] - bbox[1]
+    bx, by = bbox[0], bbox[1]
+    if "r" in anchor:
+        px = x - w - bx
+    elif "c" in anchor:
+        px = x - w / 2 - bx
+    else:
+        px = x - bx
+
+    if "b" in anchor:
+        py = y - h - by
+    elif "m" in anchor:
+        py = y - h / 2 - by
+    else:
+        py = y - by
+
+    draw.text((px, py), text, font=font, fill=fill)
+    return (w, h)
+
+
+def draw_dashed_hline(
+    draw: ImageDraw.ImageDraw,
+    x0: int,
+    x1: int,
+    y: int,
+    fill: tuple[int, ...] | int,
+    dash: int = 5,
+    gap: int = 5,
+) -> None:
+    """Draw a crisp horizontal dashed guide line."""
+    cx = x0
+    while cx < x1:
+        nx = min(x1, cx + dash)
+        draw.line((cx, y, nx, y), fill=fill, width=1)
+        cx += dash + gap
 
 
 def draw_centered_text(
@@ -249,76 +452,209 @@ def draw_dual_axis_time_chart(
     start_ts: float,
     end_ts: float,
     theme: ThemeConfig,
+    *,
+    canvas: Image.Image | None = None,
+    palette: ChartPalette | None = None,
+    card_bg: tuple[int, int, int] | None = None,
+    border_color: tuple[int, int, int] | None = None,
+    guide_color: tuple[int, int, int] | None = None,
+    x_tick_color: tuple[int, int, int] | None = None,
+    line_width: int = 4,
+    dot_radius: int = 5,
+    fill_alpha: int | None = None,
+    y_tick_size: int = 16,
+    x_tick_size: int = 15,
 ) -> None:
-    """Draw up to two time-series curves with independent left/right Y axes."""
+    """Draw up to three time-series curves with shared same-unit or dual Y axes and 3-row ticks."""
     x0, y0, x1, y1 = box
-    has_two = len(series) >= 2
-    left_pad = 40
-    right_pad = 38 if has_two else 10
-    top_pad = 8
-    bottom_pad = 18
+    is_rgba = canvas is not None and canvas.mode == "RGBA"
+    pal = palette or get_chart_palette("phosphor")
+
+    def _col(rgb: tuple[int, int, int], alpha: int = 255) -> tuple[int, ...]:
+        return rgb + (alpha,) if is_rgba else rgb
+
+    card_bg_rgb = card_bg or parse_color(pal.card_bg)
+    border_rgb = border_color or parse_color(pal.axis_border)
+    guide_rgb = guide_color or parse_color(pal.guide)
+    xtick_rgb = x_tick_color or parse_color(pal.x_tick)
+    shared_y_rgb = parse_color(pal.shared_y)
+
+    visible = list(series[:3])
+    is_three = len(visible) >= 3
+    eff_line_width = max(3, line_width - 1) if is_three else line_width
+    eff_dot_radius = max(4, dot_radius - 1) if is_three else dot_radius
+    base_alpha = fill_alpha if fill_alpha is not None else (pal.fill_alpha_3 if is_three else pal.fill_alpha_2)
+    eff_fill_alpha = min(base_alpha, pal.fill_alpha_3) if is_three else base_alpha
+
+    font_ytick = get_font(y_tick_size, bold=True)
+    font_xtick = get_font(x_tick_size, bold=True)
+
+    active_items: list[tuple[int, object, list[tuple[float, float]]]] = []
+    for idx, s in enumerate(visible):
+        raw_pts = list(getattr(s, "points", []) or [])
+        if raw_pts:
+            active_items.append((idx, s, raw_pts))
+
+    left_axis_meta: dict[str, object] | None = None
+    right_axis_meta: dict[str, object] | None = None
+    plot_items: list[dict[str, object]] = []
+    has_right_axis = False
+
+    if active_items:
+        if not is_three:
+            for idx, s, raw_pts in active_items:
+                vals = [float(v) for _, v in raw_pts]
+                lo, hi = _compute_axis_bounds(
+                    min(vals),
+                    max(vals),
+                    unit=str(getattr(s, "unit", "")),
+                    min_span=getattr(s, "min_span", None),
+                )
+                decimals = int(getattr(s, "decimals", 1))
+                col_rgb = resolve_chart_series_color(
+                    str(getattr(s, "color", theme.accent)), pal, idx, len(visible)
+                )
+                axis_meta = {
+                    "col_rgb": col_rgb,
+                    "tick_hi": _format_series_value(hi, decimals),
+                    "tick_mid": _format_series_value((hi + lo) / 2.0, decimals),
+                    "tick_lo": _format_series_value(lo, decimals),
+                }
+                if idx == 0:
+                    left_axis_meta = axis_meta
+                else:
+                    right_axis_meta = axis_meta
+                plot_items.append({"raw_pts": raw_pts, "lo": lo, "hi": hi, "col_rgb": col_rgb})
+            has_right_axis = len(visible) >= 2
+        else:
+            left_unit = str(getattr(active_items[0][1], "unit", "")).strip().lower()
+            left_group = [
+                it for it in active_items if str(getattr(it[1], "unit", "")).strip().lower() == left_unit
+            ]
+            right_group = [
+                it for it in active_items if str(getattr(it[1], "unit", "")).strip().lower() != left_unit
+            ]
+
+            def _group_bounds(grp: list[tuple[int, object, list[tuple[float, float]]]]) -> tuple[float, float, int]:
+                all_vals = [float(v) for _, _, pts in grp for _, v in pts]
+                spans = [
+                    float(getattr(s, "min_span"))
+                    for _, s, _ in grp
+                    if getattr(s, "min_span", None) is not None
+                ]
+                grp_min_span = max(spans) if spans else None
+                grp_unit = str(getattr(grp[0][1], "unit", ""))
+                lo, hi = _compute_axis_bounds(min(all_vals), max(all_vals), unit=grp_unit, min_span=grp_min_span)
+                decs = max(int(getattr(s, "decimals", 1)) for _, s, _ in grp)
+                return lo, hi, decs
+
+            l_lo, l_hi, l_dec = _group_bounds(left_group)
+            l_axis_col = (
+                shared_y_rgb
+                if len(left_group) > 1
+                else resolve_chart_series_color(
+                    str(getattr(left_group[0][1], "color", theme.accent)), pal, left_group[0][0], len(visible)
+                )
+            )
+            left_axis_meta = {
+                "col_rgb": l_axis_col,
+                "tick_hi": _format_series_value(l_hi, l_dec),
+                "tick_mid": _format_series_value((l_hi + l_lo) / 2.0, l_dec),
+                "tick_lo": _format_series_value(l_lo, l_dec),
+            }
+            for idx, s, raw_pts in left_group:
+                plot_items.append(
+                    {
+                        "raw_pts": raw_pts,
+                        "lo": l_lo,
+                        "hi": l_hi,
+                        "col_rgb": resolve_chart_series_color(
+                            str(getattr(s, "color", theme.accent)), pal, idx, len(visible)
+                        ),
+                    }
+                )
+
+            if right_group:
+                has_right_axis = True
+                r_lo, r_hi, r_dec = _group_bounds(right_group)
+                r_axis_col = (
+                    shared_y_rgb
+                    if len(right_group) > 1
+                    else resolve_chart_series_color(
+                        str(getattr(right_group[0][1], "color", theme.accent)),
+                        pal,
+                        right_group[0][0],
+                        len(visible),
+                    )
+                )
+                right_axis_meta = {
+                    "col_rgb": r_axis_col,
+                    "tick_hi": _format_series_value(r_hi, r_dec),
+                    "tick_mid": _format_series_value((r_hi + r_lo) / 2.0, r_dec),
+                    "tick_lo": _format_series_value(r_lo, r_dec),
+                }
+                for idx, s, raw_pts in right_group:
+                    plot_items.append(
+                        {
+                            "raw_pts": raw_pts,
+                            "lo": r_lo,
+                            "hi": r_hi,
+                            "col_rgb": resolve_chart_series_color(
+                                str(getattr(s, "color", theme.accent)), pal, idx, len(visible)
+                            ),
+                        }
+                    )
+
+    left_pad = 12
+    if left_axis_meta is not None:
+        left_pad = max(
+            text_size(draw, str(left_axis_meta[k]), font_ytick)[0]
+            for k in ("tick_hi", "tick_mid", "tick_lo")
+        ) + 18
+
+    right_pad = 12
+    if right_axis_meta is not None:
+        right_pad = max(
+            text_size(draw, str(right_axis_meta[k]), font_ytick)[0]
+            for k in ("tick_hi", "tick_mid", "tick_lo")
+        ) + 18
 
     px0 = x0 + left_pad
-    px1 = max(px0 + 10, x1 - right_pad)
-    py0 = y0 + top_pad
-    py1 = max(py0 + 10, y1 - bottom_pad)
+    px1 = max(px0 + 40, x1 - right_pad)
+    py0 = y0 + 16
+    py1 = max(py0 + 20, y1 - 28)
     pw = max(1, px1 - px0)
     ph = max(1, py1 - py0)
     mid_y = (py0 + py1) // 2
     mid_x = (px0 + px1) // 2
 
-    guide_col = parse_color(theme.track_bg)
-    axis_col = parse_color(theme.card_border)
-    draw.line((px0, py0, px1, py0), fill=guide_col, width=1)
-    draw.line((px0, mid_y, px1, mid_y), fill=guide_col, width=1)
-    draw.line((px0, py1, px1, py1), fill=guide_col, width=1)
-    draw.line((mid_x, py0, mid_x, py1), fill=guide_col, width=1)
-    draw.line((px0, py0, px0, py1), fill=axis_col, width=1)
-    if has_two:
-        draw.line((px1, py0, px1, py1), fill=axis_col, width=1)
+    draw.line((px0, py0, px1, py0), fill=_col(guide_rgb), width=1)
+    draw_dashed_hline(draw, px0, px1, mid_y, _col(guide_rgb), dash=5, gap=5)
+    draw.line((px0, py1, px1, py1), fill=_col(guide_rgb), width=1)
+    draw.line((mid_x, py0, mid_x, py1), fill=_col(guide_rgb), width=1)
+    draw.line((px0, py0, px0, py1), fill=_col(border_rgb), width=2)
+    if has_right_axis:
+        draw.line((px1, py0, px1, py1), fill=_col(border_rgb), width=2)
 
-    has_any = any(getattr(s, "points", None) for s in series[:2])
-    if not has_any:
+    if not plot_items:
         draw_centered_text(
             draw,
             (px0 + px1) / 2,
             (py0 + py1) / 2,
             "暂无历史数据",
-            get_font(14, bold=False),
-            parse_color(theme.text_muted),
+            get_font(16, weight="medium"),
+            _col(xtick_rgb),
         )
         return
 
     t_span = max(1.0, float(end_ts) - float(start_ts))
-    font_tick = get_font(10, bold=False)
-    card_bg_col = parse_color(theme.card_bg)
 
-    for idx, s in enumerate(series[:2]):
-        raw_pts = list(getattr(s, "points", []) or [])
-        if not raw_pts:
-            continue
-        vals = [float(v) for _, v in raw_pts]
-        vmin = min(vals)
-        vmax = max(vals)
-        lo, hi = _compute_axis_bounds(
-            vmin,
-            vmax,
-            unit=str(getattr(s, "unit", "")),
-            min_span=getattr(s, "min_span", None),
-        )
+    for item in plot_items:
+        raw_pts: list[tuple[float, float]] = item["raw_pts"]  # type: ignore[assignment]
+        lo = float(item["lo"])
+        hi = float(item["hi"])
         y_span = max(1e-6, hi - lo)
-        decimals = int(getattr(s, "decimals", 1))
-        col = parse_color(str(getattr(s, "color", theme.accent)))
-
-        tick_vals = ((hi, py0 - 5), ((hi + lo) / 2, mid_y - 5), (lo, py1 - 6))
-        for tval, ty in tick_vals:
-            lbl = _format_series_value(tval, decimals)
-            lw, _ = text_size(draw, lbl, font_tick)
-            if idx == 0:
-                tx = max(x0, px0 - 4 - lw)
-            else:
-                tx = min(x1 - lw, px1 + 4)
-            draw.text((tx, ty), lbl, font=font_tick, fill=col)
+        col_rgb: tuple[int, int, int] = item["col_rgb"]  # type: ignore[assignment]
 
         plot_pts = list(raw_pts)
         if len(plot_pts) == 1:
@@ -334,15 +670,42 @@ def draw_dual_axis_time_chart(
             return (tx, ty)
 
         coords = [_to_xy(ts, val) for ts, val in plot_pts]
-        draw.line(coords, fill=col, width=2, joint="curve")
 
-        if len(raw_pts) <= 40:
-            for ts, val in raw_pts[:-1]:
-                vx, vy = _to_xy(ts, val)
-                draw.ellipse((vx - 2, vy - 2, vx + 2, vy + 2), fill=col)
+        if is_rgba and canvas is not None and eff_fill_alpha > 0 and len(coords) >= 2:
+            poly_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+            pdraw = ImageDraw.Draw(poly_layer)
+            poly = [(coords[0][0], float(py1))] + coords + [(coords[-1][0], float(py1))]
+            pdraw.polygon(poly, fill=col_rgb + (eff_fill_alpha,))
+            canvas.alpha_composite(poly_layer)
+            draw = ImageDraw.Draw(canvas)
+
+        draw.line(coords, fill=_col(col_rgb), width=eff_line_width, joint="curve")
 
         ex, ey = coords[-1]
-        draw.ellipse((ex - 3, ey - 3, ex + 3, ey + 3), fill=col, outline=card_bg_col, width=1)
+        draw.ellipse(
+            (ex - eff_dot_radius, ey - eff_dot_radius, ex + eff_dot_radius, ey + eff_dot_radius),
+            fill=_col(col_rgb),
+            outline=_col(card_bg_rgb),
+            width=2,
+        )
+
+    if left_axis_meta is not None:
+        lcol: tuple[int, int, int] = left_axis_meta["col_rgb"]  # type: ignore[assignment]
+        for lbl, ty in (
+            (str(left_axis_meta["tick_hi"]), py0),
+            (str(left_axis_meta["tick_mid"]), mid_y),
+            (str(left_axis_meta["tick_lo"]), py1),
+        ):
+            draw_text_exact(draw, px0 - 7, ty, lbl, font_ytick, _col(lcol), anchor="rm")
+
+    if right_axis_meta is not None:
+        rcol: tuple[int, int, int] = right_axis_meta["col_rgb"]  # type: ignore[assignment]
+        for lbl, ty in (
+            (str(right_axis_meta["tick_hi"]), py0),
+            (str(right_axis_meta["tick_mid"]), mid_y),
+            (str(right_axis_meta["tick_lo"]), py1),
+        ):
+            draw_text_exact(draw, px1 + 7, ty, lbl, font_ytick, _col(rcol), anchor="lm")
 
     if t_span <= 24.5 * 3600:
         left_lbl = datetime.fromtimestamp(start_ts).strftime("%H:%M")
@@ -352,12 +715,9 @@ def draw_dual_axis_time_chart(
         mid_lbl = datetime.fromtimestamp(start_ts + t_span / 2).strftime("%m-%d")
     right_lbl = "现在"
 
-    muted_col = parse_color(theme.text_muted)
-    draw.text((px0, py1 + 4), left_lbl, font=font_tick, fill=muted_col)
-    mw, _ = text_size(draw, mid_lbl, font_tick)
-    draw.text((mid_x - mw / 2, py1 + 4), mid_lbl, font=font_tick, fill=muted_col)
-    rw, _ = text_size(draw, right_lbl, font_tick)
-    draw.text((px1 - rw, py1 + 4), right_lbl, font=font_tick, fill=muted_col)
+    draw_text_exact(draw, px0, py1 + 15, left_lbl, font_xtick, _col(xtick_rgb), anchor="lm")
+    draw_text_exact(draw, mid_x, py1 + 15, mid_lbl, font_xtick, _col(xtick_rgb), anchor="cm")
+    draw_text_exact(draw, px1, py1 + 15, right_lbl, font_xtick, _col(xtick_rgb), anchor="rm")
 
 
 def wrap_text(
