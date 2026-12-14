@@ -10,6 +10,8 @@
 
 面向 **3.5 寸 `320×480` USB 图灵智显副屏**（`VID 0x1A86`, `PID 0x5722`）的跨平台 Python 驱动（支持 `macOS` / `Windows` / `Linux`）、Home Assistant 智能家居桌面牌、Stream Deck 扩展屏以及 **MCP Server**。
 
+> **无需实体硬件**：加 `--no-hardware` 启动后，在 iPad/平板上打开 `http://127.0.0.1:8765/ipad` 全屏 Kiosk 页面，即可把副屏桌面牌直接跑在平板上，无需图灵小屏。
+
 ![界面实景画廊](docs/images/gallery.png)
 
 ---

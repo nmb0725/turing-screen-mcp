@@ -10,6 +10,8 @@ English | [简体中文](README.zh-CN.md)
 
 Cross-platform Python driver (`macOS` / `Windows` / `Linux`), Home Assistant smart-home HUD, Stream Deck companion, and Model Context Protocol (**MCP**) server for the 3.5-inch `320×480` USB Turing Smart Screen (`VID 0x1A86`, `PID 0x5722`).
 
+> **No hardware required**: start with `--no-hardware` and open `http://127.0.0.1:8765/ipad` on an iPad or tablet to run the dashboard as a fullscreen kiosk — no physical Turing screen needed.
+
 ![UI Gallery](docs/images/gallery.png)
 
 ---
