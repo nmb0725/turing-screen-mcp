@@ -437,3 +437,56 @@ def test_runtime_media_auto_switch_and_overlay_remaining_wakeup():
     assert rem is not None and 0.0 < rem <= 2.0
     runtime.clear_overlay()
     assert runtime.state.get_overlay_remaining_sec() is None
+
+
+def test_runtime_skips_png_reencode_and_system_metrics_when_unneeded():
+    from datetime import datetime
+    from turing_screen.state import AiContextState
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.media.auto_switch = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+    )
+
+    # 1. Only desk_home without AI/music takeover or overlay needs host CPU/mem sampling
+    assert rt._active_view_needs_system_metrics() is True
+    rt.state.ai_auto_active = True
+    rt.state.set_ai_context(AiContextState(conversation_id="c1", status="complete"))
+    assert rt._active_view_needs_system_metrics() is False
+    rt.state.ai_auto_suppressed = True
+    rt.state.media_auto_active = True
+    assert rt._active_view_needs_system_metrics() is False
+    rt.state.media_auto_suppressed = True
+    assert rt._active_view_needs_system_metrics() is True
+
+    rt.set_page("event_feed")
+    assert rt._active_view_needs_system_metrics() is False
+    rt.set_page("night_clock")
+    assert rt._active_view_needs_system_metrics() is False
+    rt.set_page("desk_home")
+    rt.show_notice("提醒", "内容", duration_sec=10.0)
+    assert rt._active_view_needs_system_metrics() is False
+    rt.clear_overlay()
+
+    # 2. Identical frame bytes skip redundant PNG re-encoding (same bytes object cached)
+    rt.state.ai_auto_active = False
+    rt.state.media_auto_active = False
+    fixed_dt = datetime(2026, 12, 14, 15, 20, 0)
+    rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+    png1 = rt.get_latest_png()
+    rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+    png2 = rt.get_latest_png()
+    assert png1 is png2
+
+    # Changing time/minute triggers fresh PNG encode
+    rt.render_once(push_hardware=False, sample_system=False, now=datetime(2026, 12, 14, 15, 21, 0))
+    png3 = rt.get_latest_png()
+    assert png3 != png1

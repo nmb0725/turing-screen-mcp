@@ -253,6 +253,8 @@ class MacOsMediaCollector:
         self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._cover_cache: OrderedDict[str, Image.Image] = OrderedDict()
+        self._cover_url_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._miss_db_stamp: OrderedDict[tuple[str, str], tuple[tuple[int, int], ...]] = OrderedDict()
 
     def _reset_process_locked(self) -> None:
         proc = self._proc
@@ -326,6 +328,43 @@ class MacOsMediaCollector:
         except Exception:
             return None
 
+    def _db_stamp(self) -> tuple[tuple[int, int], ...]:
+        if self.db_path is None:
+            return ()
+        parts: list[tuple[int, int]] = []
+        for path in (self.db_path, Path(f"{self.db_path}-wal")):
+            try:
+                st = path.stat()
+                parts.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append((0, 0))
+        return tuple(parts)
+
+    def _resolve_cover_url(self, title: str, artist: str, *, is_playing: bool) -> str:
+        track_key = (title, artist)
+        cached_url = self._cover_url_cache.get(track_key)
+        if cached_url is not None:
+            self._cover_url_cache.move_to_end(track_key)
+            return cached_url
+
+        cur_stamp = self._db_stamp()
+        miss_stamp = self._miss_db_stamp.get(track_key)
+        if miss_stamp is not None and (not is_playing or miss_stamp == cur_stamp):
+            return ""
+
+        url = lookup_netease_cover_url(self.db_path, title, artist)
+        if url:
+            self._cover_url_cache[track_key] = url
+            while len(self._cover_url_cache) > 64:
+                self._cover_url_cache.popitem(last=False)
+            self._miss_db_stamp.pop(track_key, None)
+            return url
+
+        self._miss_db_stamp[track_key] = cur_stamp
+        while len(self._miss_db_stamp) > 32:
+            self._miss_db_stamp.popitem(last=False)
+        return ""
+
     def poll(self) -> MediaPlaybackState:
         """Query macOS MediaRemote once via persistent /usr/bin/swift worker and attach artwork."""
         line = ""
@@ -350,7 +389,7 @@ class MacOsMediaCollector:
 
         state = parse_mediaremote_json(line, source_label=self.source_label)
         if state.title:
-            cover_url = lookup_netease_cover_url(self.db_path, state.title, state.artist)
+            cover_url = self._resolve_cover_url(state.title, state.artist, is_playing=state.is_playing)
             if cover_url:
                 state.artwork_url = cover_url
                 state.artwork = self._get_cached_artwork(cover_url)

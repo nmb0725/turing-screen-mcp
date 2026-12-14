@@ -88,6 +88,7 @@ class DisplayRuntime:
         self._render_lock = threading.RLock()
         self._png_lock = threading.Lock()
         self._latest_png: bytes = b""
+        self._last_frame_bytes: bytes = b""
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -707,14 +708,19 @@ class DisplayRuntime:
                 ):
                     self.state.ai_auto_active = False
                     self.state.ai_auto_suppressed = False
-            try:
-                self.render_once(push_hardware=True, sample_system=True, force_full=reconnected)
-            except Exception:
-                _LOGGER.exception("Render failed in background loop; falling back to desk_home")
+            if self.state.screen_on:
                 try:
-                    self._render_fallback_desk_home(push_hardware=True, force_full=reconnected)
+                    self.render_once(
+                        push_hardware=True,
+                        sample_system=self._active_view_needs_system_metrics(),
+                        force_full=reconnected,
+                    )
                 except Exception:
-                    _LOGGER.exception("Fallback desk_home render also failed")
+                    _LOGGER.exception("Render failed in background loop; falling back to desk_home")
+                    try:
+                        self._render_fallback_desk_home(push_hardware=True, force_full=reconnected)
+                    except Exception:
+                        _LOGGER.exception("Fallback desk_home render also failed")
             elapsed = time.monotonic() - t0
             wait = max(0.05, interval - elapsed)
             rem_overlay = self.state.get_overlay_remaining_sec()
@@ -765,6 +771,35 @@ class DisplayRuntime:
             self._wake_event.wait(timeout=wait)
             self._wake_event.clear()
 
+    def _active_view_needs_system_metrics(self) -> bool:
+        """Skip host vm_stat/psutil sampling when active page/overlay does not display CPU/memory."""
+        if self.state.get_active_overlay() is not None:
+            return False
+        active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
+        if active_page.type == "desk_home":
+            if (
+                self.config.ai_hud.enabled
+                and self.config.ai_hud.auto_switch
+                and self.state.ai_auto_active
+                and not self.state.ai_auto_suppressed
+            ):
+                return False
+            if self.state.media_auto_active and not self.state.media_auto_suppressed and self.config.media.auto_switch:
+                return False
+            return True
+        return active_page.type in ("system", "overview", "homelab", "custom")
+
+    def _update_png_cache(self, img: Image.Image) -> None:
+        frame_bytes = img.tobytes()
+        if frame_bytes == self._last_frame_bytes and self._latest_png:
+            return
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        with self._png_lock:
+            self._latest_png = png_bytes
+        self._last_frame_bytes = frame_bytes
+
     def _render_fallback_desk_home(
         self,
         *,
@@ -776,11 +811,7 @@ class DisplayRuntime:
             width, height = self.config.display.orientation.dimensions
             page = self.renderer._pages_by_id.get("desk_home") or self.config.pages[0]
             img = self.renderer._render_desk_home_page(page, self.state, datetime.now(), width, height)
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            png_bytes = buf.getvalue()
-            with self._png_lock:
-                self._latest_png = png_bytes
+            self._update_png_cache(img)
             if push_hardware and self._screen is not None and self.state.screen_on:
                 try:
                     stats = self._screen.present(img, force_full=force_full)
@@ -803,11 +834,7 @@ class DisplayRuntime:
             self.state.maybe_auto_rotate()
 
             img = self.renderer.render(self.state, now=now)
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            png_bytes = buf.getvalue()
-            with self._png_lock:
-                self._latest_png = png_bytes
+            self._update_png_cache(img)
 
             if push_hardware and self._screen is not None and self.state.screen_on:
                 try:
