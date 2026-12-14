@@ -1,8 +1,9 @@
 """Tests for tile-based dirty rectangle tracking."""
 
+import pytest
 from PIL import Image, ImageDraw
 
-from turing_screen.framebuffer import DirtyRect, DirtyRectTracker
+from turing_screen.framebuffer import DirtyRect, DirtyRectTracker, merge_dirty_rects
 
 
 def test_first_frame_is_full():
@@ -47,3 +48,36 @@ def test_reset_and_dimension_change_trigger_full_redraw():
 
     img2 = Image.new("RGB", (320, 480), (0, 0, 0))
     assert tracker.diff(img2) == [DirtyRect(0, 0, 320, 480)]
+
+
+def test_merge_dirty_rects_reduces_count_with_minimal_waste():
+    top_left = [
+        DirtyRect(x, y, 16, 16)
+        for y in (0, 16)
+        for x in (0, 32, 64)
+    ]
+    bottom_right = [
+        DirtyRect(x, y, 16, 16)
+        for y in (256, 272)
+        for x in (352, 384, 416)
+    ]
+    rects = top_left + bottom_right
+    assert len(rects) == 12
+
+    merged = merge_dirty_rects(rects, max_rects=4)
+    assert len(merged) <= 4
+    assert merged == sorted(merged, key=lambda r: (r.y, r.x))
+
+    for r in rects:
+        assert any(
+            m.x <= r.x
+            and m.y <= r.y
+            and m.x + m.width >= r.x + r.width
+            and m.y + m.height >= r.y + r.height
+            for m in merged
+        )
+
+    assert sum(m.area for m in merged) < 480 * 320 * 0.25
+
+    with pytest.raises(ValueError):
+        merge_dirty_rects(rects, max_rects=0)

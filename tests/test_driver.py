@@ -91,26 +91,36 @@ def test_present_coalesces_large_dirty_changes_into_single_full_frame():
             orientation=Orientation.REVERSE_LANDSCAPE,
             header_delay=0.0,
             post_bitmap_delay=0.0,
-            full_frame_area_threshold=0.60,
-            full_frame_rect_threshold=12,
         )
         screen.connect()
         f1 = Image.new("RGB", (480, 320), (0, 0, 0))
         screen.present(f1)
         fake_serial.writes.clear()
 
-        # Modify >12 scattered tiles -> should collapse into 1 full-frame blit (2 serial writes)
+        # Scenario A: 14 scattered small tiles merge down to <=4 rects with total area < 85% -> partial update
         f2 = f1.copy()
         draw = ImageDraw.Draw(f2)
         for idx in range(14):
             x = (idx * 32) % 448
             y = ((idx * 32) // 448) * 32 + (idx % 2) * 16
             draw.rectangle((x, y, x + 15, y + 15), fill=(20, 40, 80))
-        stats = screen.present(f2)
+        stats_a = screen.present(f2)
 
-    assert stats.rects == 1
-    assert stats.full_frame is True
-    assert stats.bytes_sent == 6 + 480 * 320 * 2
+        assert 1 <= stats_a.rects <= 4
+        assert stats_a.full_frame is False
+        assert stats_a.bytes_sent < 6 + 480 * 320 * 2
+
+        # Scenario B: >= 85% merged dirty area collapses into 1 full-frame blit (2 serial writes)
+        fake_serial.writes.clear()
+        f3 = f1.copy()
+        draw3 = ImageDraw.Draw(f3)
+        draw3.rectangle((0, 0, 479, 143), fill=(30, 60, 90))
+        draw3.rectangle((0, 160, 479, 319), fill=(30, 60, 90))
+        stats_b = screen.present(f3)
+
+    assert stats_b.rects == 1
+    assert stats_b.full_frame is True
+    assert stats_b.bytes_sent == 6 + 480 * 320 * 2
     assert len(fake_serial.writes[0]) == 6
     assert sum(len(w) for w in fake_serial.writes[1:]) == 480 * 320 * 2
 
@@ -158,6 +168,10 @@ class _FakeUsbDevice:
     def __init__(self) -> None:
         self.iSerialNumber = 1
         self.writes: list[tuple[int, bytes, int]] = []
+        self.cleared_halts: list[int] = []
+
+    def clear_halt(self, ep: int) -> None:
+        self.cleared_halts.append(ep)
 
     def is_kernel_driver_active(self, intf: int) -> bool:
         return True
@@ -177,7 +191,7 @@ class _FakeUsbDevice:
         return len(raw)
 
 
-def test_usb_bulk_transport_isolated_header_and_4096_chunks():
+def test_usb_bulk_transport_isolated_header_and_65536_chunks():
     fake_usb = _FakeUsbDevice()
 
     with (
@@ -200,18 +214,90 @@ def test_usb_bulk_transport_isolated_header_and_4096_chunks():
         assert dev.port == "usb:1A86:5722"
         assert screen.is_connected is True
         mock_claim.assert_called_once_with(fake_usb, 1)
+        assert fake_usb.cleared_halts == [0x03]
 
-        patch_img = Image.new("RGB", (64, 64), (0, 128, 255))
+        patch_img = Image.new("RGB", (256, 256), (0, 128, 255))
         written = screen.blit_region(patch_img, 0, 0)
         screen.close()
 
-    assert written == 6 + 8192
-    assert [len(call[1]) for call in fake_usb.writes] == [6, 4096, 4096]
+    assert written == 6 + 131072
+    assert [len(call[1]) for call in fake_usb.writes] == [6, 65536, 65536]
     assert all(call[0] == 0x03 for call in fake_usb.writes)
     assert fake_usb.writes[0][1][5] == Command.DISPLAY_BITMAP
     assert all(len(call[1]) % 64 == 0 for call in fake_usb.writes[1:])
     mock_release.assert_called_once_with(fake_usb, 1)
     assert screen.is_connected is False
+
+
+def test_usb_vs_serial_default_bitmap_delays():
+    fake_usb = _FakeUsbDevice()
+    usb_sleeps: list[float] = []
+    with (
+        patch("turing_screen.driver._get_libusb_backend", return_value=object()),
+        patch("usb.core.find", return_value=fake_usb),
+        patch("usb.util.claim_interface"),
+        patch("usb.util.release_interface"),
+        patch("usb.util.dispose_resources"),
+        patch("usb.util.get_string", return_value="USB35INCHIPSV2"),
+        patch("usb.util.find_descriptor", return_value=_FakeUsbEndpoint(0x03)),
+        patch("turing_screen.driver.time.sleep", side_effect=usb_sleeps.append),
+    ):
+        usb_screen = TuringScreen(port="auto", orientation=Orientation.REVERSE_LANDSCAPE, transport="usb")
+        usb_screen.connect()
+        assert usb_screen._resolve_bitmap_delays() == (0.002, 0.001)
+        usb_screen.blit_region(Image.new("RGB", (16, 16), (1, 2, 3)), 0, 0)
+        usb_screen.close()
+    assert usb_sleeps == [0.002, 0.001]
+
+    fake_dev = DetectedDevice(
+        port="COM4",
+        vid=0x1A86,
+        pid=0x5722,
+        serial_number="USB35INCHIPSV2",
+        description="USB Serial Device",
+        hwid="USB\\VID_1A86&PID_5722\\USB35INCHIPSV2",
+        is_v2=True,
+    )
+    fake_serial = _FakeSerial()
+    serial_sleeps: list[float] = []
+    with (
+        patch("turing_screen.driver.find_device", return_value=fake_dev),
+        patch("turing_screen.driver.serial.Serial", return_value=fake_serial),
+        patch("turing_screen.driver.time.sleep", side_effect=serial_sleeps.append),
+    ):
+        serial_screen = TuringScreen(
+            port="COM4",
+            orientation=Orientation.REVERSE_LANDSCAPE,
+            transport="serial",
+            write_chunk_size=65536,
+            flush_each_chunk=False,
+        )
+        serial_screen.connect()
+        assert serial_screen._resolve_bitmap_delays() == (0.01, 0.01)
+        serial_screen.blit_region(Image.new("RGB", (16, 16), (1, 2, 3)), 0, 0)
+        serial_screen.close()
+    assert serial_sleeps == [0.01, 0.01]
+
+    fake_usb2 = _FakeUsbDevice()
+    with (
+        patch("turing_screen.driver._get_libusb_backend", return_value=object()),
+        patch("usb.core.find", return_value=fake_usb2),
+        patch("usb.util.claim_interface"),
+        patch("usb.util.release_interface"),
+        patch("usb.util.dispose_resources"),
+        patch("usb.util.get_string", return_value="USB35INCHIPSV2"),
+        patch("usb.util.find_descriptor", return_value=_FakeUsbEndpoint(0x03)),
+    ):
+        override_screen = TuringScreen(
+            port="auto",
+            orientation=Orientation.REVERSE_LANDSCAPE,
+            transport="usb",
+            header_delay=0.005,
+            post_bitmap_delay=0.0,
+        )
+        override_screen.connect()
+        assert override_screen._resolve_bitmap_delays() == (0.005, 0.0)
+        override_screen.close()
 
 
 def test_macos_auto_transport_prefers_usb_bulk():

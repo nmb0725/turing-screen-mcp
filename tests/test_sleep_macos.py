@@ -95,7 +95,8 @@ def test_sleep_clears_to_black_before_screen_off():
 
     rt.handle_host_sleep()
     sleep_calls = [c[0] for c in mock_screen.mock_calls]
-    assert sleep_calls == ["to_black", "screen_off"]
+    assert sleep_calls == ["set_brightness", "to_black", "screen_off"]
+    mock_screen.set_brightness.assert_called_once_with(0)
 
     mock_screen.reset_mock()
     rt.handle_host_wake()

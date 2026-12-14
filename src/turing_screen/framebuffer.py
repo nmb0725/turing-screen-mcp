@@ -21,6 +21,50 @@ class DirtyRect:
         return self.width * self.height
 
 
+def merge_dirty_rects(
+    rects: list[DirtyRect],
+    max_rects: int = 4,
+) -> list[DirtyRect]:
+    """Greedily merge pairs of dirty rects with minimal bounding-box area waste down to <= max_rects."""
+    if max_rects <= 0:
+        raise ValueError("max_rects must be positive")
+    if len(rects) <= max_rects:
+        return sorted(rects, key=lambda r: (r.y, r.x))
+
+    cur = list(rects)
+    while len(cur) > max_rects:
+        best_i = 0
+        best_j = 1
+        best_key: tuple[int, int] | None = None
+        best_rect: DirtyRect | None = None
+        n = len(cur)
+        for i in range(n):
+            a = cur[i]
+            ax1 = a.x + a.width
+            ay1 = a.y + a.height
+            a_area = a.area
+            for j in range(i + 1, n):
+                b = cur[j]
+                x0 = min(a.x, b.x)
+                y0 = min(a.y, b.y)
+                x1 = max(ax1, b.x + b.width)
+                y1 = max(ay1, b.y + b.height)
+                union_area = (x1 - x0) * (y1 - y0)
+                waste = union_area - (a_area + b.area)
+                key = (waste, union_area)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_i = i
+                    best_j = j
+                    best_rect = DirtyRect(x0, y0, x1 - x0, y1 - y0)
+        assert best_rect is not None
+        cur[best_i] = best_rect
+        del cur[best_j]
+
+    cur.sort(key=lambda r: (r.y, r.x))
+    return cur
+
+
 class DirtyRectTracker:
     """Computes compact dirty rectangles between consecutive RGB frames."""
 

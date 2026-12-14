@@ -14,7 +14,7 @@ import serial
 from PIL import Image
 
 from .discovery import TURING_PID, TURING_VID, DetectedDevice, find_device
-from .framebuffer import DirtyRectTracker
+from .framebuffer import DirtyRect, DirtyRectTracker, merge_dirty_rects
 from .protocol import (
     DEFAULT_BAUDRATE,
     Command,
@@ -30,7 +30,11 @@ from .protocol import (
 
 USB_CDC_DATA_INTERFACE = 1
 USB_BULK_OUT_ENDPOINT = 0x03
-USB_BULK_CHUNK_SIZE = 4096  # exact multiple of 64-byte USB Full-Speed bulk packet
+USB_BULK_CHUNK_SIZE = 65536  # exact multiple of 64-byte USB Full-Speed bulk packet
+USB_DEFAULT_HEADER_DELAY = 0.002
+USB_DEFAULT_POST_BITMAP_DELAY = 0.001
+SERIAL_DEFAULT_HEADER_DELAY = 0.01
+SERIAL_DEFAULT_POST_BITMAP_DELAY = 0.01
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +79,11 @@ class TuringScreen:
         baudrate: int = DEFAULT_BAUDRATE,
         read_timeout: float = 1.0,
         write_timeout: float = 2.0,
-        header_delay: float = 0.01,
-        post_bitmap_delay: float = 0.01,
-        full_frame_area_threshold: float = 0.60,
+        header_delay: float | None = None,
+        post_bitmap_delay: float | None = None,
+        full_frame_area_threshold: float = 0.85,
         full_frame_rect_threshold: int = 12,
+        max_dirty_rects: int = 4,
         write_chunk_size: int | None = None,
         flush_each_chunk: bool | None = None,
         chunk_delay: float = 0.0,
@@ -87,6 +92,8 @@ class TuringScreen:
         transport_mode = str(transport or "auto").strip().lower()
         if transport_mode not in ("auto", "usb", "serial"):
             raise ValueError(f"Unsupported transport mode: {transport!r}")
+        if max_dirty_rects <= 0:
+            raise ValueError("max_dirty_rects must be positive")
 
         self._preferred_port = port
         self._orientation = orientation
@@ -97,6 +104,7 @@ class TuringScreen:
         self._post_bitmap_delay = post_bitmap_delay
         self._full_frame_area_threshold = full_frame_area_threshold
         self._full_frame_rect_threshold = full_frame_rect_threshold
+        self._max_dirty_rects = max_dirty_rects
         self._transport_mode = transport_mode
 
         is_darwin = sys.platform == "darwin"
@@ -181,6 +189,11 @@ class TuringScreen:
                 out_ep = int(ep_desc.bEndpointAddress)
         except Exception:
             out_ep = USB_BULK_OUT_ENDPOINT
+
+        try:
+            dev.clear_halt(out_ep)
+        except Exception:
+            pass
 
         serial_no = "USB35INCHIPSV2"
         try:
@@ -453,6 +466,18 @@ class TuringScreen:
         cmd = Command.INVERT_ON if enabled else Command.INVERT_OFF
         self._send_command(cmd, sleep_after=0.01)
 
+    def _resolve_bitmap_delays(self) -> tuple[float, float]:
+        if self._active_transport == "usb":
+            default_h = USB_DEFAULT_HEADER_DELAY
+            default_p = USB_DEFAULT_POST_BITMAP_DELAY
+        else:
+            default_h = SERIAL_DEFAULT_HEADER_DELAY
+            default_p = SERIAL_DEFAULT_POST_BITMAP_DELAY
+        return (
+            default_h if self._header_delay is None else self._header_delay,
+            default_p if self._post_bitmap_delay is None else self._post_bitmap_delay,
+        )
+
     def blit_region(self, img: Image.Image, x: int, y: int) -> int:
         """Upload a rectangular image region at (x, y) and return bytes written."""
         with self._lock:
@@ -469,17 +494,18 @@ class TuringScreen:
 
             header = encode_bitmap_header(x, y, width, height, fast=False)
             payload = image_to_rgb565_le(img)
+            header_delay, post_bitmap_delay = self._resolve_bitmap_delays()
 
             # Critical USB CDC boundary: the 6-byte DISPLAY_BITMAP header must be sent
             # as its own serial write followed by a short pause before pixel data;
             # otherwise the MCU discards the trailing 58 bytes (29 pixels) of the first
             # 64-byte USB bulk packet.
             self._write_all(header)
-            if self._header_delay > 0:
-                time.sleep(self._header_delay)
+            if header_delay > 0:
+                time.sleep(header_delay)
             self._write_all(payload)
-            if self._post_bitmap_delay > 0:
-                time.sleep(self._post_bitmap_delay)
+            if post_bitmap_delay > 0:
+                time.sleep(post_bitmap_delay)
             return len(header) + len(payload)
 
     def present(self, img: Image.Image, force_full: bool = False) -> PresentStats:
@@ -499,15 +525,16 @@ class TuringScreen:
                 return PresentStats(rects=0, bytes_sent=0, elapsed_ms=elapsed_ms, full_frame=False)
 
             if len(rects) > 1:
-                dirty_area = sum(r.area for r in rects)
                 total_area = expected_size[0] * expected_size[1]
+                merged = merge_dirty_rects(rects, max_rects=self._max_dirty_rects)
+                merged_area = sum(r.area for r in merged)
                 if (
-                    len(rects) > self._full_frame_rect_threshold
-                    or (total_area > 0 and dirty_area / total_area >= self._full_frame_area_threshold)
+                    len(merged) > self._full_frame_rect_threshold
+                    or (total_area > 0 and merged_area / total_area >= self._full_frame_area_threshold)
                 ):
-                    from .framebuffer import DirtyRect
-
                     rects = [DirtyRect(0, 0, expected_size[0], expected_size[1])]
+                else:
+                    rects = merged
 
             total_bytes = 0
             for rect in rects:

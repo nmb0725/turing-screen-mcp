@@ -968,6 +968,7 @@ class DisplayRuntime:
                     self._screen.screen_on()
                     self._screen.set_brightness(self.state.brightness)
                 else:
+                    self._screen.set_brightness(0)
                     self._screen.to_black()
                     self._screen.screen_off()
             except Exception:
