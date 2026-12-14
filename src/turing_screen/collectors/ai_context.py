@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import time
 from typing import Any
@@ -586,10 +587,10 @@ class AiContextCollector:
             for suffix in _VALID_SESSION_SUFFIXES:
                 fpath = conv_dir / f"{self._last_conv_id}{suffix}"
                 try:
-                    if not fpath.is_file(follow_symlinks=False):
-                        continue
                     fst = fpath.stat(follow_symlinks=False)
                 except OSError:
+                    continue
+                if not stat.S_ISREG(fst.st_mode):
                     continue
                 fast_files.append((fst.st_mtime_ns, fst.st_size))
             if fast_files:
