@@ -1,0 +1,498 @@
+"""Zero-token local Antigravity session collector backed by agy-powertools parseSessionData."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+from typing import Any
+
+from ..renderer.config import AiHudConfig
+from ..state import (
+    AiActivityItem,
+    AiContextCategory,
+    AiContextState,
+    AiTaskItem,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+_BUCKET_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("对话消息", "#34D399", ("chat messages", "messages", "输入上下文", "input")),
+    ("工具与 MCP", "#A78BFA", ("tools", "mcp tools")),
+    ("系统与规则", "#38BDF8", ("system prompt", "rules")),
+    ("技能与插件", "#FBBF24", ("skills", "subagents", "plugins", "unspecified")),
+)
+
+_NODE_EXTRACT_SCRIPT = """
+import { pathToFileURL } from 'node:url';
+const [, parserFile, convId, appDataDir] = process.argv;
+const mod = await import(pathToFileURL(parserFile).href);
+const opts = { includeSessions: false, includeToolDetails: true };
+if (appDataDir) opts.appDataDir = appDataDir;
+const data = mod.parseSessionData(convId || '', opts);
+const turns = Array.isArray(data?.turns) ? data.turns : [];
+const requests = Array.isArray(data?.requests) ? data.requests : [];
+const lastReq = requests.length ? requests[requests.length - 1] : null;
+const out = {
+  conversationId: data?.conversationId || convId || '',
+  modelName: data?.modelName || '',
+  latestResponseModel: data?.latestResponseModel || '',
+  workspace: data?.workspace || null,
+  workspaceDetails: data?.workspaceDetails || null,
+  contextWindow: data?.contextWindow ? {
+    usedTokens: data.contextWindow.usedTokens ?? 0,
+    maxTokens: data.contextWindow.maxTokens ?? 0,
+    usedPercent: data.contextWindow.usedPercent ?? 0,
+    categories: Array.isArray(data.contextWindow.categories)
+      ? data.contextWindow.categories.map(c => ({
+          key: c?.key || '',
+          label: c?.label || '',
+          tokens: c?.tokens ?? 0,
+          percent: c?.percent ?? 0,
+          tone: c?.tone || '',
+        }))
+      : [],
+  } : null,
+  telemetry: data?.telemetry || null,
+  latestRequestCacheHitPercent: lastReq?.cacheHitPercent ?? null,
+  contextHistory: turns.map(t => Number(t?.contextTokens || 0)).filter(v => v > 0).slice(-24),
+  progress: data?.progress || null,
+};
+process.stdout.write(JSON.stringify(out));
+""".strip()
+
+_VALID_SESSION_SUFFIXES = (".db-wal", ".db", ".pb", ".sqlite")
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float | None = None) -> float | None:
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def format_model_badge(model_name: str, latest_response_model: str = "") -> str:
+    """Format a full model name into a compact HUD badge (e.g. 'G4 Neon', 'G4 Hydrogen')."""
+    raw = str(model_name or latest_response_model or "").strip()
+    if not raw or raw == "未知模型":
+        raw = str(latest_response_model or "").strip()
+    if not raw:
+        return ""
+    clean = re.sub(r"\s*\([^)]*\)\s*", " ", raw).strip()
+    clean = re.sub(r"-(?:high|xhigh|medium|low|trial|n)$", "", clean, flags=re.IGNORECASE).strip()
+
+    m_g4 = re.match(r"^gemini[\s-]+4[\s-]+([a-z0-9]+)", clean, flags=re.IGNORECASE)
+    if m_g4:
+        variant = m_g4.group(1)
+        return f"G4 {variant[:1].upper()}{variant[1:].lower()}"
+
+    m_gv = re.match(r"^gemini[\s-]+(\d+(?:\.\d+)?)[\s-]+(pro|flash)", clean, flags=re.IGNORECASE)
+    if m_gv:
+        ver, tier = m_gv.group(1), m_gv.group(2)
+        return f"G{ver} {tier[:1].upper()}{tier[1:].lower()}"
+
+    m_claude = re.match(r"^claude[\s-]+([a-z0-9.\-]+)", clean, flags=re.IGNORECASE)
+    if m_claude:
+        tail = m_claude.group(1).replace("-", " ")
+        return f"Claude {tail}"[:16].strip()
+
+    return clean[:16].strip()
+
+
+def aggregate_context_categories(
+    raw_categories: list[dict[str, Any]] | None,
+    *,
+    max_tokens: int,
+    used_tokens: int,
+) -> list[AiContextCategory]:
+    """Aggregate parseSessionData contextWindow.categories into 4 fixed Chinese buckets."""
+    totals: dict[str, int] = {spec[0]: 0 for spec in _BUCKET_SPECS}
+
+    for item in raw_categories or []:
+        if not isinstance(item, dict):
+            continue
+        tone = str(item.get("tone") or "").strip().lower()
+        key = str(item.get("key") or "").strip().lower()
+        label = str(item.get("label") or "").strip()
+        label_low = label.lower()
+        if tone == "free" or key == "free" or label_low in ("free", "剩余空间"):
+            continue
+        tokens = max(0, _safe_int(item.get("tokens"), 0))
+        if tokens <= 0:
+            continue
+
+        matched_bucket = "技能与插件"
+        for bucket_name, _, aliases in _BUCKET_SPECS:
+            if label_low in aliases or key in aliases:
+                matched_bucket = bucket_name
+                break
+        totals[matched_bucket] += tokens
+
+    denom = float(max_tokens if max_tokens > 0 else max(used_tokens, 1))
+    result: list[AiContextCategory] = []
+    for bucket_name, color, _ in _BUCKET_SPECS:
+        tok = totals[bucket_name]
+        pct = round(tok / denom * 100.0, 1) if tok > 0 else 0.0
+        result.append(AiContextCategory(label=bucket_name, tokens=tok, percent=pct, color=color))
+
+    result.sort(key=lambda c: c.tokens, reverse=True)
+    return result
+
+
+def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None = None) -> AiContextState:
+    """Convert raw parseSessionData JSON output into an AiContextState snapshot."""
+    if not isinstance(payload, dict):
+        return AiContextState()
+
+    conv_id = str(payload.get("conversationId") or "").strip()
+    ws_details = payload.get("workspaceDetails") if isinstance(payload.get("workspaceDetails"), dict) else {}
+    ws = payload.get("workspace") if isinstance(payload.get("workspace"), dict) else {}
+    ws_list = ws_details.get("workspaces") if isinstance(ws_details.get("workspaces"), list) else []
+    first_ws = ws_list[0] if ws_list and isinstance(ws_list[0], dict) else {}
+
+    repo_name = str(
+        ws_details.get("name")
+        or first_ws.get("name")
+        or ws.get("name")
+        or ""
+    ).strip()
+    branch = str(ws_details.get("recordedBranch") or first_ws.get("recordedBranch") or "").strip()
+    if repo_name and branch:
+        repo_label = f"{repo_name} · {branch}"
+    else:
+        repo_label = repo_name or branch or "Antigravity"
+
+    model_badge = format_model_badge(
+        str(payload.get("modelName") or ""),
+        str(payload.get("latestResponseModel") or ""),
+    )
+
+    ctx = payload.get("contextWindow") if isinstance(payload.get("contextWindow"), dict) else {}
+    used_tokens = max(0, _safe_int(ctx.get("usedTokens"), 0))
+    max_tokens = max(0, _safe_int(ctx.get("maxTokens"), 0))
+    used_pct = _safe_float(ctx.get("usedPercent"), None)
+    if used_pct is None:
+        used_pct = round(used_tokens / max_tokens * 100.0, 1) if max_tokens > 0 else 0.0
+
+    categories = aggregate_context_categories(
+        ctx.get("categories") if isinstance(ctx.get("categories"), list) else [],
+        max_tokens=max_tokens,
+        used_tokens=used_tokens,
+    )
+
+    tel = payload.get("telemetry") if isinstance(payload.get("telemetry"), dict) else {}
+    cache_hit = _safe_float(tel.get("cacheHitPercent"), None)
+
+    latest_cache_hit = _safe_float(payload.get("latestRequestCacheHitPercent"), None)
+    if latest_cache_hit is None:
+        reqs = payload.get("requests")
+        if isinstance(reqs, list) and reqs and isinstance(reqs[-1], dict):
+            latest_cache_hit = _safe_float(reqs[-1].get("cacheHitPercent"), None)
+
+    latest_tps = _safe_float(tel.get("latestTps"), None)
+    avg_ttft_ms = _safe_float(tel.get("avgTtftMs"), None)
+    thinking_tokens = max(0, _safe_int(tel.get("thinkingTokens"), 0))
+    output_tokens = max(0, _safe_int(tel.get("outputTokens"), 0))
+    thinking_ratio: float | None = None
+    if thinking_tokens + output_tokens > 0:
+        thinking_ratio = round(thinking_tokens / (thinking_tokens + output_tokens) * 100.0, 1)
+
+    request_count = max(0, _safe_int(tel.get("requestCount"), 0))
+    tool_count = max(0, _safe_int(tel.get("toolCount"), 0))
+    turn_count = max(0, _safe_int(tel.get("turnCount"), 0))
+
+    raw_hist = payload.get("contextHistory")
+    if not isinstance(raw_hist, list):
+        turns = payload.get("turns")
+        if isinstance(turns, list):
+            raw_hist = [t.get("contextTokens", 0) for t in turns if isinstance(t, dict)]
+        else:
+            raw_hist = []
+    context_history = [v for v in (_safe_int(x, 0) for x in raw_hist) if v > 0][-24:]
+
+    prog = payload.get("progress") if isinstance(payload.get("progress"), dict) else {}
+    status = str(prog.get("status") or "idle").strip().lower() or "idle"
+    phase = str(prog.get("phase") or "").strip().lower()
+    phase_detail = str(prog.get("phaseDetail") or "").strip()
+    elapsed_ms = _safe_float(prog.get("elapsedMs"), None)
+    phase_elapsed_ms = _safe_float(prog.get("phaseElapsedMs"), None)
+    prog_tool_count = _safe_int(prog.get("toolCount"), -1)
+    if prog_tool_count >= 0:
+        tool_count = max(tool_count, prog_tool_count)
+
+    tasks: list[AiTaskItem] = []
+    for item in prog.get("tasks") or []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        raw_st = str(item.get("status") or "pending").strip().lower()
+        if raw_st in ("complete", "done"):
+            norm_st = "complete"
+        elif raw_st in ("running", "in_progress"):
+            norm_st = "running"
+        elif raw_st in ("skipped", "failed"):
+            norm_st = raw_st
+        else:
+            norm_st = "pending"
+        tasks.append(AiTaskItem(title=title, status=norm_st))
+
+    total = max(0, _safe_int(prog.get("total"), len(tasks)))
+    completed = max(0, _safe_int(prog.get("completed"), sum(1 for t in tasks if t.status == "complete")))
+    percent = _safe_float(prog.get("percent"), None)
+    if percent is None and total > 0:
+        percent = round(completed / total * 100.0, 1)
+    tasks_stale = bool(prog.get("stale", False))
+
+    recent_activity: list[AiActivityItem] = []
+    for item in (prog.get("recentActivity") or [])[-4:]:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("toolName") or "").strip()
+        if not label:
+            continue
+        recent_activity.append(
+            AiActivityItem(
+                label=label,
+                detail=str(item.get("detail") or "").strip(),
+                status=str(item.get("status") or "complete").strip().lower() or "complete",
+                duration_ms=_safe_float(item.get("durationMs"), None),
+            )
+        )
+
+    retry_count = max(0, _safe_int(prog.get("retryCount"), 0))
+    retry_summary = prog.get("retrySummary") if isinstance(prog.get("retrySummary"), dict) else {}
+    retry_reason_zh = str(retry_summary.get("zh") or prog.get("retryError") or "").strip()
+    silent_ms = _safe_float(prog.get("silentMs"), None)
+    active_subagents = max(0, _safe_int(prog.get("activeSubagentCount"), 0))
+    task_title = str(prog.get("title") or prog.get("focus") or "").strip()
+
+    return AiContextState(
+        conversation_id=conv_id,
+        repo_label=repo_label,
+        model_badge=model_badge,
+        used_tokens=used_tokens,
+        max_tokens=max_tokens,
+        used_percent=max(0.0, float(used_pct)),
+        categories=categories,
+        cache_hit_percent=cache_hit,
+        latest_cache_hit_percent=latest_cache_hit,
+        latest_tps=latest_tps,
+        avg_ttft_ms=avg_ttft_ms,
+        thinking_ratio_percent=thinking_ratio,
+        request_count=request_count,
+        tool_count=tool_count,
+        turn_count=turn_count,
+        context_history=context_history,
+        status=status,
+        phase=phase,
+        phase_detail=phase_detail,
+        elapsed_ms=elapsed_ms,
+        phase_elapsed_ms=phase_elapsed_ms,
+        tasks=tasks,
+        completed=completed,
+        total=total,
+        percent=percent,
+        tasks_stale=tasks_stale,
+        recent_activity=recent_activity,
+        retry_count=retry_count,
+        retry_reason_zh=retry_reason_zh,
+        silent_ms=silent_ms,
+        active_subagents=active_subagents,
+        task_title=task_title,
+        updated_at=time.monotonic() if updated_at is None else float(updated_at),
+    )
+
+
+def _extract_conversation_id(filename: str) -> str | None:
+    if not filename or filename.startswith(".") or filename.endswith("-shm"):
+        return None
+    for suffix in _VALID_SESSION_SUFFIXES:
+        if filename.endswith(suffix):
+            stem = filename[: -len(suffix)]
+            if re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$", stem):
+                return stem
+            return None
+    return None
+
+
+class AiContextCollector:
+    """Two-stage zero-spin local collector for Antigravity session health."""
+
+    def __init__(self, config: AiHudConfig) -> None:
+        self.config = config
+        self._last_conv_id: str = ""
+        self._last_stamp: tuple[int, ...] | None = None
+        self._last_status: str = ""
+        self._warned_reason: str = ""
+        self._fail_streak: int = 0
+        self._backoff_until: float = 0.0
+
+    @property
+    def conversations_dir(self) -> Path:
+        return Path(os.path.expanduser(self.config.conversations_dir))
+
+    @property
+    def parser_path(self) -> Path:
+        return Path(os.path.expanduser(self.config.powertools_parser_path))
+
+    @property
+    def app_data_dir(self) -> Path:
+        return self.conversations_dir.parent
+
+    def _warn_once(self, reason_key: str, message: str) -> None:
+        if self._warned_reason != reason_key:
+            self._warned_reason = reason_key
+            _LOGGER.warning(message)
+
+    def _record_failure(self, now_mono: float) -> None:
+        self._fail_streak = min(self._fail_streak + 1, 6)
+        delay = min(60.0, 5.0 * (2 ** (self._fail_streak - 1)))
+        self._backoff_until = now_mono + delay
+
+    def _scan_latest_session(self) -> tuple[str, tuple[int, ...]] | None:
+        """Level 1 mtime gate via os.scandir. Returns (conversation_id, stamp) or None."""
+        conv_dir = self.conversations_dir
+        if not conv_dir.is_dir():
+            return None
+
+        best_id = ""
+        best_mtime_ns = -1
+        files_by_id: dict[str, list[tuple[int, int]]] = {}
+
+        try:
+            with os.scandir(conv_dir) as it:
+                for entry in it:
+                    conv_id = _extract_conversation_id(entry.name)
+                    if not conv_id:
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    files_by_id.setdefault(conv_id, []).append((st.st_mtime_ns, st.st_size))
+                    if st.st_mtime_ns > best_mtime_ns:
+                        best_mtime_ns = st.st_mtime_ns
+                        best_id = conv_id
+        except OSError:
+            return None
+
+        if not best_id:
+            return None
+
+        stamp_parts: list[int] = []
+        for mtime_ns, size in sorted(files_by_id.get(best_id, [])):
+            stamp_parts.extend((mtime_ns, size))
+
+        brain_dir = self.app_data_dir / "brain" / best_id
+        for extra in (
+            brain_dir / ".system_generated" / "logs" / "transcript.jsonl",
+            brain_dir / "task.md",
+        ):
+            try:
+                est = extra.stat()
+                stamp_parts.extend((est.st_mtime_ns, est.st_size))
+            except OSError:
+                stamp_parts.extend((0, 0))
+
+        return (best_id, tuple(stamp_parts))
+
+    def _invoke_parser(self, conversation_id: str) -> dict[str, Any] | None:
+        parser = self.parser_path
+        if not parser.is_file():
+            self._warn_once("missing_parser", f"agy-powertools session-parser.mjs not found: {parser}")
+            return None
+
+        cmd = [
+            self.config.node_path or "node",
+            "--input-type=module",
+            "-e",
+            _NODE_EXTRACT_SCRIPT,
+            str(parser.resolve()),
+            conversation_id,
+            str(self.app_data_dir.resolve()) if self.app_data_dir.exists() else "",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+        except FileNotFoundError:
+            self._warn_once("missing_node", f"Node binary not found: {self.config.node_path!r}")
+            return None
+        except subprocess.TimeoutExpired:
+            self._warn_once("timeout", "parseSessionData timed out after 5s")
+            return None
+        except OSError as exc:
+            self._warn_once("os_error", f"Failed to run parseSessionData: {exc}")
+            return None
+
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
+            self._warn_once("nonzero", f"parseSessionData exited {proc.returncode}: {err_tail[0]}")
+            return None
+
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            self._warn_once("bad_json", f"Invalid JSON from parseSessionData: {exc}")
+            return None
+
+        if not isinstance(parsed, dict):
+            return None
+        self._warned_reason = ""
+        return parsed
+
+    def poll(self, *, force: bool = False, now_mono: float | None = None) -> AiContextState | None:
+        """Check for session changes and parse only when mtime changed or status is running."""
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        if not force and now_m < self._backoff_until:
+            return None
+
+        scanned = self._scan_latest_session()
+        if scanned is None:
+            return None
+
+        conv_id, stamp = scanned
+        unchanged = (
+            conv_id == self._last_conv_id
+            and stamp == self._last_stamp
+            and self._last_status != "running"
+        )
+        if unchanged and not force:
+            return None
+
+        payload = self._invoke_parser(conv_id)
+        if payload is None:
+            self._record_failure(now_m)
+            return None
+
+        self._fail_streak = 0
+        self._backoff_until = 0.0
+        state = parse_session_payload(payload, updated_at=now_m)
+        self._last_conv_id = conv_id
+        self._last_stamp = stamp
+        self._last_status = state.status
+        return state

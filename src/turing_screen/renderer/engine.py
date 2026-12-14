@@ -7,15 +7,26 @@ import time
 
 from PIL import Image, ImageDraw, ImageOps
 
-from ..state import AppState, CardOverlay, ChartOverlay, ImageOverlay, NoticeOverlay
+from ..state import (
+    AiContextState,
+    AiTaskItem,
+    AiTrendsOverlay,
+    AppState,
+    CardOverlay,
+    ChartOverlay,
+    ImageOverlay,
+    NoticeOverlay,
+)
 from .config import AppConfig, PageConfig, SensorSlotConfig
 from .fonts import get_font
 from .widgets import (
     draw_card,
     draw_centered_text,
     draw_dual_axis_time_chart,
+    draw_mini_music_bar,
     draw_progress_bar,
     draw_ring_gauge,
+    draw_segmented_bar,
     draw_sparkline,
     draw_text_exact,
     draw_top_bar,
@@ -118,12 +129,23 @@ class PageRenderer:
                 height,
                 default_theme=state.chart_theme or self.config.theme.chart_theme,
             )
+        if isinstance(overlay, AiTrendsOverlay):
+            return self._render_ai_trends_overlay(overlay, width, height)
 
         page = self._pages_by_id.get(state.active_page_id) or self.config.pages[0]
         if page.type == "desk_home":
+            if (
+                self.config.ai_hud.enabled
+                and self.config.ai_hud.auto_switch
+                and state.ai_auto_active
+                and not state.ai_auto_suppressed
+            ):
+                return self._render_ai_hud_page(page, state, dt, width, height)
             if state.media_auto_active and not state.media_auto_suppressed and self.config.media.auto_switch:
                 return self._render_now_playing_page(page, state, dt, width, height, auto_mode=True)
             return self._render_desk_home_page(page, state, dt, width, height)
+        if page.type == "ai_hud":
+            return self._render_ai_hud_page(page, state, dt, width, height)
         if page.type == "event_feed":
             return self._render_event_feed_page(page, state, dt, width, height)
         if page.type == "now_playing":
@@ -626,6 +648,18 @@ class PageRenderer:
 
     def _render_notice_overlay(self, overlay: NoticeOverlay, width: int, height: int) -> Image.Image:
         theme = self.config.theme
+        has_enhanced = any(
+            [
+                bool(overlay.source_badge),
+                bool(overlay.sub_tag),
+                bool(overlay.meta_text),
+                bool(overlay.right_value),
+                overlay.bar_ratio is not None,
+            ]
+        )
+        if has_enhanced:
+            return self._render_enhanced_notice_overlay(overlay, width, height)
+
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -636,6 +670,9 @@ class PageRenderer:
         elif level in ("warn", "warning"):
             accent = parse_color(theme.warn)
             tag = "提醒"
+        elif level in ("ok", "success"):
+            accent = parse_color(theme.ok)
+            tag = "完成"
         else:
             accent = parse_color(theme.accent)
             tag = "远程通知"
@@ -696,6 +733,110 @@ class PageRenderer:
             ratio = max(0.0, min(1.0, rem_f / total_f))
             fill_x1 = max(bar_x0 + 8, int(bar_x0 + (bar_x1 - bar_x0) * ratio))
             draw.rounded_rectangle((bar_x0, bar_y0, fill_x1, bar_y1), radius=4, fill=accent)
+
+        return img
+
+    def _render_enhanced_notice_overlay(self, overlay: NoticeOverlay, width: int, height: int) -> Image.Image:
+        """Render A3 AI alert / completion feedback overlay matching the reference prototype."""
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        level = (overlay.level or "info").lower()
+        if level in ("alert", "error", "danger"):
+            accent = parse_color(theme.danger)
+            default_pill = "异常告警"
+        elif level in ("warn", "warning"):
+            accent = parse_color(theme.warn)
+            default_pill = "等待确认"
+        elif level in ("ok", "success"):
+            accent = parse_color(theme.ok)
+            default_pill = "任务完成"
+        else:
+            accent = parse_color(theme.accent)
+            default_pill = "Antigravity"
+
+        draw_card(draw, (10, 10, width - 10, height - 10), theme, accent_color=accent, radius=12)
+
+        pill_txt = overlay.source_badge or default_pill
+        f_pill = get_font(17, bold=True)
+        pw, _ = text_size(draw, pill_txt, f_pill)
+        px0, py0 = 30, 22
+        px1 = px0 + pw + 24
+        py1 = py0 + 36
+        draw.rounded_rectangle((px0, py0, px1, py1), radius=10, fill=accent)
+        draw_centered_text(draw, (px0 + px1) / 2, (py0 + py1) / 2, pill_txt, f_pill, (11, 16, 32))
+
+        if overlay.sub_tag:
+            f_tag = get_font(15, bold=True)
+            tag_txt = _truncate_text_to_width(draw, overlay.sub_tag, f_tag, max(60.0, float(width - px1 - 154)))
+            tw, _ = text_size(draw, tag_txt, f_tag)
+            tx0 = px1 + 10
+            tx1 = tx0 + tw + 20
+            draw.rounded_rectangle(
+                (tx0, py0 + 2, tx1, py1 - 2),
+                radius=9,
+                fill=parse_color("#1E293B"),
+                outline=accent,
+                width=1,
+            )
+            draw_centered_text(draw, (tx0 + tx1) / 2, (py0 + py1) / 2, tag_txt, f_tag, accent)
+
+        now_ts = time.time()
+        right_num = overlay.right_value
+        right_sub = overlay.right_label
+        if not right_num and overlay.expires_at is not None:
+            rem = max(0, int(round(overlay.expires_at - now_ts)))
+            right_num = f"{rem}s"
+            if not right_sub:
+                right_sub = "后恢复"
+
+        if right_num:
+            f_rem = get_font(24, bold=True)
+            f_rem_sub = get_font(14, bold=True)
+            rsw, _ = text_size(draw, right_sub, f_rem_sub) if right_sub else (0, 0)
+            if right_sub:
+                draw_text_exact(draw, width - 26, 41, right_sub, f_rem_sub, parse_color(theme.text_muted), anchor="rm")
+                draw_text_exact(draw, width - 26 - rsw - 6, 40, right_num, f_rem, accent, anchor="rm")
+            else:
+                draw_text_exact(draw, width - 26, 40, right_num, f_rem, accent, anchor="rm")
+
+        draw.line((30, 70, width - 26, 70), fill=parse_color(theme.card_border), width=1)
+
+        max_text_w = float(width - 58)
+        f_title, sz_title, title_lines = _fit_wrapped_lines(
+            draw, overlay.title, (30, 26, 22), max_text_w, max_lines=2, bold=True
+        )
+        ty = 84
+        for line in title_lines:
+            draw_text_exact(draw, 30, ty, line, f_title, parse_color(theme.text_primary), anchor="lt")
+            ty += sz_title + 8
+
+        f_body = get_font(19, bold=False)
+        body_lines = wrap_text(draw, overlay.body, f_body, max_text_w, max_lines=4)
+        by = ty + 10
+        body_bottom = 248 if overlay.meta_text else 276
+        for line in body_lines:
+            if by + 23 > body_bottom:
+                break
+            draw_text_exact(draw, 30, by, line, f_body, parse_color("#CBD5E1"), anchor="lt")
+            by += 28
+
+        if overlay.meta_text:
+            f_meta = get_font(15, bold=False)
+            fit_meta = _truncate_text_to_width(draw, overlay.meta_text, f_meta, max_text_w)
+            draw_text_exact(draw, 30, 262, fit_meta, f_meta, parse_color(theme.text_muted), anchor="lt")
+
+        ratio = overlay.bar_ratio
+        if ratio is None and overlay.expires_at is not None:
+            rem_f = max(0.0, overlay.expires_at - now_ts)
+            total_f = overlay.duration_sec if (overlay.duration_sec and overlay.duration_sec > 0) else max(rem_f, 1.0)
+            ratio = max(0.0, min(1.0, rem_f / total_f))
+        if ratio is not None:
+            bx0, by0, bx1, by1 = 30, 288, width - 26, 296
+            draw.rounded_rectangle((bx0, by0, bx1, by1), radius=4, fill=parse_color(theme.track_bg))
+            fill_x1 = max(bx0 + 8, int(bx0 + (bx1 - bx0) * max(0.0, min(1.0, float(ratio)))))
+            draw.rounded_rectangle((bx0, by0, fill_x1, by1), radius=4, fill=accent)
 
         return img
 
@@ -1744,6 +1885,663 @@ class PageRenderer:
                 252,
                 "打开网易云播放后自动显示封面与曲目",
                 get_font(14, bold=False),
+                parse_color(theme.text_muted),
+            )
+
+        return img
+
+    @staticmethod
+    def _format_tokens_short(tokens: int) -> str:
+        n = max(0, int(tokens))
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.1f}M"
+        if n >= 100_000:
+            return f"{n / 1000.0:.0f}K"
+        if n >= 1_000:
+            return f"{n / 1000.0:.1f}K"
+        return str(n)
+
+    @staticmethod
+    def _format_elapsed_mmss(ms: float | None) -> str:
+        if ms is None or ms < 0:
+            return "00:00"
+        sec = int(ms // 1000.0)
+        return f"{sec // 60:02d}:{sec % 60:02d}"
+
+    @staticmethod
+    def _format_duration_short(ms: float | None) -> str:
+        if ms is None or ms < 0:
+            return ""
+        if ms < 1000.0:
+            return f"{int(round(ms))}ms"
+        if ms < 60_000.0:
+            return f"{ms / 1000.0:.1f}s"
+        mins = int(ms // 60_000.0)
+        secs = int((ms % 60_000.0) // 1000.0)
+        return f"{mins}m {secs}s"
+
+    @staticmethod
+    def _draw_step_status_icon(
+        draw: ImageDraw.ImageDraw,
+        cx: float,
+        cy: float,
+        status: str,
+        theme,
+    ) -> None:
+        """Draw crisp vector checkmark/dot icons (PingFang SC lacks U+2713 glyph)."""
+        st = (status or "pending").lower()
+        if st in ("complete", "done"):
+            col = parse_color(theme.ok)
+            draw.line(
+                [(cx - 5, cy), (cx - 1, cy + 4), (cx + 6, cy - 4)],
+                fill=col,
+                width=2,
+            )
+        elif st == "running":
+            col = parse_color(theme.accent)
+            draw.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), fill=col)
+        elif st == "failed":
+            col = parse_color(theme.danger)
+            draw.line([(cx - 4, cy - 4), (cx + 4, cy + 4)], fill=col, width=2)
+            draw.line([(cx + 4, cy - 4), (cx - 4, cy + 4)], fill=col, width=2)
+        else:
+            col = parse_color("#475569")
+            draw.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), outline=col, width=2)
+
+    @staticmethod
+    def _select_visible_tasks(tasks: list[AiTaskItem], limit: int = 5) -> list[AiTaskItem]:
+        if len(tasks) <= limit:
+            return tasks
+        active_idx = next(
+            (i for i, t in enumerate(tasks) if t.status == "running"),
+            next((i for i, t in enumerate(tasks) if t.status != "complete"), 0),
+        )
+        start = max(0, min(active_idx - 2, len(tasks) - limit))
+        return tasks[start : start + limit]
+
+    def _draw_optional_mini_music_bar(
+        self,
+        draw: ImageDraw.ImageDraw,
+        state: AppState,
+        width: int,
+        height: int,
+    ) -> bool:
+        media = state.get_media()
+        if not (media.is_playing and media.title):
+            return False
+        elapsed = media.current_elapsed_sec()
+        dur_txt = self._format_mmss(media.duration_sec) if media.duration_sec > 0 else "--:--"
+        time_txt = f"{self._format_mmss(elapsed)} / {dur_txt}"
+        ratio = (elapsed / media.duration_sec) if media.duration_sec > 0 else 0.0
+        draw_mini_music_bar(
+            draw,
+            self.config.theme,
+            title=media.title,
+            artist=media.artist,
+            time_txt=time_txt,
+            progress_ratio=ratio,
+            width=width,
+            y0=height - 46,
+            y1=height - 10,
+            accent_hex="#EF4444",
+        )
+        return True
+
+    def _render_ai_hud_page(
+        self,
+        page: PageConfig,
+        state: AppState,
+        dt: datetime,
+        width: int,
+        height: int,
+    ) -> Image.Image:
+        """Render AI HUD A1 (context distribution) or A2 (live execution progress)."""
+        ai = state.get_ai_context()
+        if ai.status == "running":
+            if ai.tasks and not ai.tasks_stale:
+                return self._render_ai_a2_steps(ai, state, width, height)
+            return self._render_ai_a2_activity(ai, state, width, height)
+        return self._render_ai_a1_context(ai, state, width, height)
+
+    @staticmethod
+    def _draw_inline_pill(
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        cy: float,
+        text: str,
+        bg_rgb: tuple[int, int, int],
+        *,
+        font_size: int = 12,
+        pad_x: int = 12,
+        height: int = 20,
+        fg_rgb: tuple[int, int, int] = (11, 16, 32),
+        radius: int = 6,
+    ) -> int:
+        f_pill = get_font(font_size, bold=True)
+        tw, _ = text_size(draw, text, f_pill)
+        w = int(tw + pad_x * 2)
+        y0 = cy - height / 2
+        y1 = cy + height / 2
+        draw.rounded_rectangle((x, y0, x + w, y1), radius=radius, fill=bg_rgb)
+        draw_centered_text(draw, x + w / 2, cy, text, f_pill, fg_rgb)
+        return w
+
+    def _render_ai_a1_context(
+        self,
+        ai: AiContextState,
+        state: AppState,
+        width: int,
+        height: int,
+    ) -> Image.Image:
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        show_music = self._draw_optional_mini_music_bar(draw, state, width, height)
+        bottom_y = height - 54 if show_music else height - 10
+
+        if not ai.conversation_id and ai.used_tokens <= 0 and not ai.categories:
+            draw_card(draw, (10, 10, width - 10, bottom_y), theme, top_accent_color=parse_color(theme.accent))
+            cy_mid = (10 + bottom_y) / 2
+            draw_centered_text(
+                draw,
+                width / 2,
+                cy_mid - 16,
+                "等待 Antigravity 活跃会话",
+                get_font(22, bold=True),
+                parse_color(theme.text_primary),
+            )
+            draw_centered_text(
+                draw,
+                width / 2,
+                cy_mid + 18,
+                "0 Token 本地采集已就绪，发起对话后自动展示",
+                get_font(15, bold=False),
+                parse_color("#CBD5E1"),
+            )
+            return img
+
+        ctx_warn_th = float(self.config.ai_hud.context_warn_threshold)
+        cache_warn_th = float(self.config.ai_hud.cache_warn_threshold)
+        is_ctx_warn = ai.used_percent >= ctx_warn_th
+        cache_drop = (
+            ai.latest_cache_hit_percent is not None
+            and ai.latest_cache_hit_percent < cache_warn_th
+            and ai.used_tokens > 20_000
+        )
+
+        # Upper Hero card (10, 10, width - 10, 120) matching Screens 1-3 card style
+        hero_accent = parse_color(theme.warn if is_ctx_warn else theme.accent)
+        draw_card(draw, (10, 10, width - 10, 120), theme, top_accent_color=hero_accent)
+
+        used_str = self._format_tokens_short(ai.used_tokens)
+        max_str = self._format_tokens_short(ai.max_tokens) if ai.max_tokens > 0 else "--"
+        right_top = f"{used_str} / {max_str}"
+        f_top = get_font(15, bold=True)
+        rt_w, _ = text_size(draw, right_top, f_top)
+        draw_text_exact(draw, width - 22, 26, right_top, f_top, parse_color(theme.text_muted), anchor="rm")
+
+        badge = ai.model_badge or ""
+        badge_w = (text_size(draw, badge, get_font(12, bold=True))[0] + 16) if badge else 0
+        max_repo_w = max(80.0, float((width - 22) - rt_w - badge_w - 58))
+        repo_fit = _truncate_text_to_width(draw, ai.repo_label or "Antigravity", f_top, max_repo_w)
+        draw_text_exact(draw, 22, 26, repo_fit, f_top, parse_color("#CBD5E1"), anchor="lm")
+        repo_w, _ = text_size(draw, repo_fit, f_top)
+        if badge:
+            self._draw_inline_pill(
+                draw,
+                22 + repo_w + 8,
+                26,
+                badge,
+                parse_color(theme.accent),
+                font_size=12,
+                pad_x=8,
+                height=20,
+                radius=5,
+            )
+
+        # Hero KPI row
+        f_big = get_font(44, bold=True)
+        pct_str = f"{ai.used_percent:.1f}%"
+        pct_color = parse_color(theme.warn if is_ctx_warn else theme.text_primary)
+        draw_text_exact(draw, 22, 41, pct_str, f_big, pct_color, anchor="lt")
+        bw, _ = text_size(draw, pct_str, f_big)
+
+        if is_ctx_warn:
+            pill_txt, pill_col = "建议压缩", parse_color(theme.warn)
+        elif ai.used_percent >= 55.0:
+            pill_txt, pill_col = "上下文适中", parse_color(theme.accent)
+        else:
+            pill_txt, pill_col = "上下文充裕", parse_color(theme.ok)
+
+        f_pill = get_font(14, bold=True)
+        pw, _ = text_size(draw, pill_txt, f_pill)
+        px1 = width - 22
+        px0 = px1 - (pw + 22)
+        self._draw_inline_pill(draw, px0, 62, pill_txt, pill_col, font_size=14, pad_x=11, height=28, radius=8)
+
+        # Two clean stacked metric lines between giant % and status pill
+        rem_tok = max(0, ai.max_tokens - ai.used_tokens) if ai.max_tokens > 0 else 0
+        rem_str = self._format_tokens_short(rem_tok) if ai.max_tokens > 0 else "--"
+        tps_part = f" · {ai.latest_tps:.0f}/s" if ai.latest_tps and ai.latest_tps > 0 else ""
+        line1 = f"剩余 {rem_str}{tps_part}"
+
+        if cache_drop:
+            line2 = f"缓存骤降 {ai.latest_cache_hit_percent:.1f}%"
+            line2_col = parse_color(theme.danger)
+        elif ai.cache_hit_percent is not None:
+            line2 = f"缓存命中 {ai.cache_hit_percent:.1f}%"
+            line2_col = parse_color(theme.ok)
+        else:
+            line2 = ""
+            line2_col = parse_color(theme.text_muted)
+
+        sx = 22 + bw + 14
+        max_mid_w = max(50.0, float(px0 - sx - 10))
+        f_mid = get_font(14, bold=True)
+        if line2:
+            draw_text_exact(draw, sx, 52, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
+            draw_text_exact(draw, sx, 72, _truncate_text_to_width(draw, line2, f_mid, max_mid_w), f_mid, line2_col, anchor="lm")
+        else:
+            draw_text_exact(draw, sx, 62, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
+
+        buckets = list(ai.categories[:4])
+        segs = [(float(cat.tokens), parse_color(cat.color)) for cat in buckets]
+        bar_total = float(ai.max_tokens if ai.max_tokens > 0 else max(ai.used_tokens, 1))
+        draw_segmented_bar(
+            draw,
+            (22, 93, width - 22, 109),
+            segs,
+            total=bar_total,
+            track_color=parse_color(theme.track_bg),
+            gap=4,
+            radius=5,
+        )
+
+        # Lower Breakdown card (10, 128, width - 10, bottom_y)
+        draw_card(draw, (10, 128, width - 10, bottom_y), theme)
+        if not buckets:
+            draw_centered_text(
+                draw,
+                width / 2,
+                (128 + bottom_y) / 2,
+                "暂无分类明细",
+                get_font(16, bold=True),
+                parse_color(theme.text_muted),
+            )
+            return img
+
+        if show_music:
+            f_lbl = get_font(15, bold=True)
+            f_val = get_font(15, bold=True)
+            f_pct = get_font(14, bold=True)
+            row_h, start_y = 33, 131
+        else:
+            f_lbl = get_font(17, bold=True)
+            f_val = get_font(17, bold=True)
+            f_pct = get_font(15, bold=True)
+            row_h, start_y = 44, 131
+
+        max_tok = max((cat.tokens for cat in buckets), default=1)
+        bar_x0, bar_x1 = 166, width - 158
+        for idx, cat in enumerate(buckets):
+            cy = start_y + idx * row_h + row_h / 2
+            if idx > 0:
+                sep_y = start_y + idx * row_h
+                draw.line((22, sep_y, width - 22, sep_y), fill=parse_color("#1D273E"), width=1)
+            col = parse_color(cat.color)
+            draw.ellipse((22, cy - 5, 32, cy + 5), fill=col)
+            draw_text_exact(draw, 42, cy, cat.label, f_lbl, parse_color(theme.text_primary), anchor="lm")
+
+            draw.rounded_rectangle((bar_x0, cy - 5, bar_x1, cy + 5), radius=5, fill=parse_color(theme.track_bg))
+            if cat.tokens > 0:
+                fill_w = max(8, int((bar_x1 - bar_x0 - 2) * (cat.tokens / max(1.0, float(max_tok)))))
+                draw.rounded_rectangle(
+                    (bar_x0 + 1, cy - 4, min(bar_x1 - 1, bar_x0 + 1 + fill_w), cy + 4),
+                    radius=4,
+                    fill=col,
+                )
+
+            draw_text_exact(
+                draw,
+                width - 88,
+                cy,
+                self._format_tokens_short(cat.tokens),
+                f_val,
+                parse_color(theme.text_primary),
+                anchor="rm",
+            )
+            draw_text_exact(
+                draw,
+                width - 22,
+                cy,
+                f"{cat.percent:.1f}%",
+                f_pct,
+                parse_color("#CBD5E1"),
+                anchor="rm",
+            )
+
+        return img
+
+    def _render_ai_a2_steps(
+        self,
+        ai: AiContextState,
+        state: AppState,
+        width: int,
+        height: int,
+    ) -> Image.Image:
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        show_music = self._draw_optional_mini_music_bar(draw, state, width, height)
+        bottom_y = height - 54 if show_music else height - 10
+
+        elapsed_txt = self._format_elapsed_mmss(ai.elapsed_ms)
+        if ai.active_subagents > 0:
+            badge_txt = f"{ai.active_subagents} 子代理"
+            badge_col = (167, 139, 250)
+        else:
+            badge_txt = ai.model_badge or "执行中"
+            badge_col = parse_color(theme.accent)
+
+        repo_only = (ai.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
+
+        # Upper Progress card (10, 10, width - 10, 88)
+        draw_card(draw, (10, 10, width - 10, 88), theme, top_accent_color=parse_color(theme.accent))
+        f_top = get_font(15, bold=True)
+        f_elap = get_font(16, bold=True)
+        el_w, _ = text_size(draw, elapsed_txt, f_elap)
+        draw_text_exact(draw, width - 22, 26, elapsed_txt, f_elap, parse_color(theme.text_primary), anchor="rm")
+
+        bw = text_size(draw, badge_txt, get_font(12, bold=True))[0] + 16
+        max_repo_w = max(80.0, float((width - 22) - el_w - bw - 36))
+        repo_fit = _truncate_text_to_width(draw, repo_only, f_top, max_repo_w)
+        draw_text_exact(draw, 22, 26, repo_fit, f_top, parse_color("#CBD5E1"), anchor="lm")
+        rw, _ = text_size(draw, repo_fit, f_top)
+        self._draw_inline_pill(draw, 22 + rw + 8, 26, badge_txt, badge_col, font_size=12, pad_x=8, height=20, radius=5)
+
+        total = max(len(ai.tasks), ai.total)
+        completed = min(total, ai.completed)
+        pct = float(ai.percent) if ai.percent is not None else (completed / total * 100.0 if total > 0 else 0.0)
+        prog_title = f"总进度 {round(pct):.0f}% · {completed}/{total}"
+        f_prog = get_font(17, bold=True)
+        draw_text_exact(draw, 22, 50, prog_title, f_prog, parse_color(theme.text_primary), anchor="lm")
+
+        phase_hint = self._format_phase_hint(ai)
+        if phase_hint:
+            f_hint = get_font(14, bold=True)
+            pt_w, _ = text_size(draw, prog_title, f_prog)
+            max_hint_w = max(60.0, float((width - 22) - (22 + pt_w + 12)))
+            fit_hint = _truncate_text_to_width(draw, phase_hint, f_hint, max_hint_w)
+            draw_text_exact(draw, width - 22, 50, fit_hint, f_hint, parse_color(theme.accent), anchor="rm")
+        draw_progress_bar(draw, (22, 68, width - 22, 78), pct, parse_color(theme.accent), theme, radius=5)
+
+        # Lower Steps card (10, 96, width - 10, bottom_y)
+        draw_card(draw, (10, 96, width - 10, bottom_y), theme)
+        visible_tasks = self._select_visible_tasks(ai.tasks, limit=4 if show_music else 5)
+        if show_music:
+            f_step = get_font(15, bold=False)
+            f_step_b = get_font(16, bold=True)
+            f_meta = get_font(14, bold=True)
+            row_h, sy = 40, 101
+        else:
+            f_step = get_font(16, bold=False)
+            f_step_b = get_font(16, bold=True)
+            f_meta = get_font(14, bold=True)
+            row_h, sy = 41, 100
+
+        for idx, item in enumerate(visible_tasks):
+            y0 = sy + idx * row_h
+            y1 = y0 + row_h - 4
+            cy = (y0 + y1) / 2
+            st = (item.status or "pending").lower()
+            if st == "running":
+                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color("#1E293B"))
+                draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(theme.accent))
+                lcol, rcol, lfont, right_txt = (
+                    parse_color(theme.text_primary),
+                    parse_color(theme.accent),
+                    f_step_b,
+                    "进行中",
+                )
+            elif st in ("complete", "done"):
+                lcol, rcol, lfont, right_txt = (
+                    parse_color(theme.text_muted),
+                    parse_color(theme.ok),
+                    f_step,
+                    "已完成",
+                )
+            elif st == "failed":
+                lcol, rcol, lfont, right_txt = (
+                    parse_color(theme.danger),
+                    parse_color(theme.danger),
+                    f_step_b,
+                    "失败",
+                )
+            elif st == "skipped":
+                lcol, rcol, lfont, right_txt = (
+                    parse_color("#64748B"),
+                    parse_color("#64748B"),
+                    f_step,
+                    "已跳过",
+                )
+            else:
+                lcol, rcol, lfont, right_txt = (
+                    parse_color("#64748B"),
+                    parse_color("#64748B"),
+                    f_step,
+                    "待执行",
+                )
+
+            self._draw_step_status_icon(draw, 37, cy, st, theme)
+            fit_lbl = _truncate_text_to_width(draw, item.title, lfont, float(width - 144))
+            draw_text_exact(draw, 54, cy, fit_lbl, lfont, lcol, anchor="lm")
+            draw_text_exact(draw, width - 26, cy, right_txt, f_meta, rcol, anchor="rm")
+
+        return img
+
+    @staticmethod
+    def _format_phase_hint(ai: AiContextState) -> str:
+        phase = (ai.phase or "").lower()
+        detail = (ai.phase_detail or "").strip()
+        if phase == "tool" and detail:
+            return f"跑工具: {detail}"
+        if phase == "subagent" and detail:
+            return f"子代理: {detail}"
+        if phase == "thinking":
+            return "深度思考中"
+        if phase == "streaming":
+            return "输出回复中"
+        if phase == "background":
+            return "后台执行中"
+        if phase == "waiting":
+            return f"等待确认: {detail}" if detail else "等待确认"
+        if phase == "retrying":
+            return f"重试 #{ai.retry_count}" if ai.retry_count else "重试中"
+        return detail
+
+    @staticmethod
+    def _format_phase_banner_title(phase: str) -> str:
+        labels = {
+            "tool": "当前阶段: 执行工具 (tool)",
+            "thinking": "当前阶段: 深度思考 (thinking)",
+            "streaming": "当前阶段: 生成回复 (streaming)",
+            "subagent": "当前阶段: 子代理协作 (subagent)",
+            "background": "当前阶段: 后台任务 (background)",
+            "waiting": "当前阶段: 等待确认 (waiting)",
+            "retrying": "当前阶段: 异常重试 (retrying)",
+        }
+        return labels.get((phase or "").lower(), f"当前阶段: {phase or 'running'}")
+
+    def _render_ai_a2_activity(
+        self,
+        ai: AiContextState,
+        state: AppState,
+        width: int,
+        height: int,
+    ) -> Image.Image:
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        show_music = self._draw_optional_mini_music_bar(draw, state, width, height)
+        bottom_y = height - 54 if show_music else height - 10
+
+        elapsed_txt = self._format_elapsed_mmss(ai.elapsed_ms)
+        if ai.active_subagents > 0:
+            badge_txt = f"{ai.active_subagents} 子代理"
+            badge_col = (167, 139, 250)
+        else:
+            badge_txt = "执行中"
+            badge_col = parse_color(theme.accent)
+
+        repo_only = (ai.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
+
+        # Upper Phase Hero Card (10, 10, width - 10, 94)
+        draw_card(draw, (10, 10, width - 10, 94), theme, accent_color=parse_color(theme.accent))
+        f_top = get_font(14, bold=True)
+        f_elap = get_font(16, bold=True)
+        el_w, _ = text_size(draw, elapsed_txt, f_elap)
+        draw_text_exact(draw, width - 22, 24, elapsed_txt, f_elap, parse_color(theme.text_primary), anchor="rm")
+
+        bw = text_size(draw, badge_txt, get_font(12, bold=True))[0] + 16
+        max_repo_w = max(80.0, float((width - 22) - el_w - bw - 36))
+        repo_fit = _truncate_text_to_width(draw, repo_only, f_top, max_repo_w)
+        draw_text_exact(draw, 24, 24, repo_fit, f_top, parse_color(theme.text_muted), anchor="lm")
+        rw, _ = text_size(draw, repo_fit, f_top)
+        self._draw_inline_pill(draw, 24 + rw + 8, 24, badge_txt, badge_col, font_size=12, pad_x=8, height=20, radius=5)
+
+        phase_title = self._format_phase_banner_title(ai.phase)
+        f_phase = get_font(19, bold=True)
+        draw_text_exact(draw, 24, 50, phase_title, f_phase, parse_color(theme.text_primary), anchor="lm")
+        if ai.phase_elapsed_ms is not None:
+            pe_txt = f"本阶段 {self._format_duration_short(ai.phase_elapsed_ms)}"
+            draw_text_exact(draw, width - 22, 50, pe_txt, get_font(14, bold=True), parse_color(theme.accent), anchor="rm")
+
+        detail_txt = ai.phase_detail or ai.task_title or "正在处理当前会话请求"
+        fit_det = _truncate_text_to_width(draw, detail_txt, get_font(14, bold=False), float(width - 48))
+        draw_text_exact(draw, 24, 75, fit_det, get_font(14, bold=False), parse_color("#CBD5E1"), anchor="lm")
+
+        # Lower Recent Activity Card (10, 102, width - 10, bottom_y)
+        draw_card(draw, (10, 102, width - 10, bottom_y), theme)
+        acts = list(ai.recent_activity[-4:])
+        if not acts:
+            draw_centered_text(
+                draw,
+                width / 2,
+                (102 + bottom_y) / 2,
+                "等待工具调用轨迹…",
+                get_font(16, bold=True),
+                parse_color(theme.text_muted),
+            )
+            return img
+
+        if show_music:
+            f_row = get_font(15, bold=False)
+            f_row_b = get_font(15, bold=True)
+            f_meta = get_font(14, bold=True)
+            row_h, sy = 39, 106
+        else:
+            f_row = get_font(17, bold=False)
+            f_row_b = get_font(17, bold=True)
+            f_meta = get_font(15, bold=True)
+            row_h, sy = 50, 106
+
+        for idx, act in enumerate(acts):
+            y0 = sy + idx * row_h
+            y1 = y0 + row_h - 4
+            cy = (y0 + y1) / 2
+            st = (act.status or "complete").lower()
+            if st == "running":
+                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color("#1E293B"))
+                draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(theme.accent))
+                lcol, rcol, lf = parse_color(theme.text_primary), parse_color(theme.accent), f_row_b
+                rt = "运行中"
+                icon_st = "running"
+            else:
+                if idx > 0 and (acts[idx - 1].status or "").lower() != "running":
+                    draw.line((24, y0 - 1, width - 24, y0 - 1), fill=parse_color("#1D273E"), width=1)
+                lcol, rcol, lf = parse_color("#CBD5E1"), parse_color(theme.ok), f_row
+                rt = self._format_duration_short(act.duration_ms) or "完成"
+                icon_st = "complete"
+            self._draw_step_status_icon(draw, 37, cy, icon_st, theme)
+            lbl = f"{act.label} · {act.detail}" if act.detail else act.label
+            fit_lbl = _truncate_text_to_width(draw, lbl, lf, float(width - 144))
+            draw_text_exact(draw, 54, cy, fit_lbl, lf, lcol, anchor="lm")
+            draw_text_exact(draw, width - 26, cy, rt, f_meta, rcol, anchor="rm")
+
+        return img
+
+    def _render_ai_trends_overlay(self, overlay: AiTrendsOverlay, width: int, height: int) -> Image.Image:
+        """Render Demo 8 session health KPI tiles + context growth sparkline matching Screens 1-3."""
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        tps_val = f"{overlay.latest_tps:.0f}/s" if overlay.latest_tps and overlay.latest_tps > 0 else "--"
+        ttft_val = f"{overlay.avg_ttft_sec:.1f}s" if overlay.avg_ttft_sec is not None else "--"
+        cache_val = f"{overlay.cache_hit_percent:.1f}%" if overlay.cache_hit_percent is not None else "--"
+        think_val = f"{overlay.thinking_percent:.0f}%" if overlay.thinking_percent is not None else "--"
+
+        kpis = [
+            ("最新速度", tps_val, theme.accent),
+            ("平均 TTFT", ttft_val, theme.ok),
+            ("缓存命中", cache_val, theme.ok),
+            ("思考占比", think_val, "#A78BFA"),
+        ]
+        gap = 8
+        cw = (width - 20 - gap * 3) // 4
+        f_kl = get_font(14, bold=True)
+        for idx, (kl, kv, col_hex) in enumerate(kpis):
+            x0 = 10 + idx * (cw + gap)
+            x1 = x0 + cw
+            draw_card(draw, (x0, 10, x1, 96), theme, top_accent_color=parse_color(col_hex))
+            draw_text_exact(draw, x0 + 11, 29, kl, f_kl, parse_color(theme.text_muted), anchor="lm")
+            f_kv = get_font(24, bold=True)
+            if text_size(draw, kv, f_kv)[0] > cw - 20:
+                f_kv = get_font(20, bold=True)
+            draw_text_exact(draw, x0 + 11, 66, kv, f_kv, parse_color(theme.text_primary), anchor="lm")
+
+        # Lower Sparkline card (10, 104, width - 10, height - 10)
+        draw_card(draw, (10, 104, width - 10, height - 10), theme)
+        hist = [float(v) for v in overlay.context_history if v > 0]
+        turn_n = len(hist)
+        card_title = f"上下文增长趋势 ({turn_n} 轮)" if turn_n else "上下文增长趋势"
+        f_ct = get_font(16, bold=True)
+        draw_text_exact(draw, 22, 125, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
+        ct_w, _ = text_size(draw, card_title, f_ct)
+        req_badge = f"{overlay.request_count} 请求"
+        self._draw_inline_pill(draw, 22 + ct_w + 10, 125, req_badge, parse_color(theme.accent), font_size=12, pad_x=8, height=20, radius=5)
+
+        if hist:
+            first_str = self._format_tokens_short(int(hist[0]))
+            last_str = self._format_tokens_short(int(hist[-1]))
+            range_str = f"{first_str} → {last_str}" if turn_n > 1 else last_str
+            draw_text_exact(draw, width - 22, 125, range_str, get_font(16, bold=True), parse_color(theme.accent), anchor="rm")
+            max_hist = max(hist)
+            chart_max = max(max_hist * 1.15, float(overlay.max_tokens) * 0.35 if overlay.max_tokens > 0 else max_hist, 1000.0)
+            draw_sparkline(draw, (22, 150, width - 22, height - 44), hist, parse_color(theme.accent), theme, max_val=chart_max, line_width=3)
+
+            f_ax = get_font(13, bold=True)
+            draw_text_exact(draw, 22, height - 26, "T1", f_ax, parse_color(theme.text_muted), anchor="lm")
+            if turn_n >= 3:
+                mid_t = f"T{(turn_n + 1) // 2}"
+                draw_text_exact(draw, width / 2, height - 26, mid_t, f_ax, parse_color(theme.text_muted), anchor="cm")
+            cur_pct = (
+                f"{hist[-1] / overlay.max_tokens * 100.0:.0f}% / {self._format_tokens_short(overlay.max_tokens)}"
+                if overlay.max_tokens > 0
+                else last_str
+            )
+            right_ax = f"现在 ({cur_pct}) · {overlay.elapsed_text}"
+            draw_text_exact(draw, width - 22, height - 26, right_ax, f_ax, parse_color(theme.accent), anchor="rm")
+        else:
+            draw_centered_text(
+                draw,
+                width / 2,
+                208,
+                "暂无多轮上下文趋势数据",
+                get_font(16, bold=True),
                 parse_color(theme.text_muted),
             )
 

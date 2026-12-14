@@ -329,6 +329,111 @@ def draw_progress_bar(
         draw.rounded_rectangle((x0 + 1, y0 + 1, x0 + 1 + fill_w, y1 - 1), radius=max(2, radius - 1), fill=color)
 
 
+def _truncate_widget_text(draw: ImageDraw.ImageDraw, text: str, font: FontType, max_w: float) -> str:
+    raw = str(text or "")
+    if max_w <= 0 or not raw:
+        return ""
+    if text_size(draw, raw, font)[0] <= max_w:
+        return raw
+    ell = "…"
+    if text_size(draw, ell, font)[0] >= max_w:
+        return ell
+    lo, hi = 0, len(raw)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = raw[:mid] + ell
+        if text_size(draw, cand, font)[0] <= max_w:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best or ell
+
+
+def draw_segmented_bar(
+    draw: ImageDraw.ImageDraw,
+    box: tuple[int, int, int, int],
+    segments: Sequence[tuple[float, tuple[int, int, int]]],
+    total: float,
+    track_color: tuple[int, int, int],
+    gap: int = 4,
+    radius: int = 5,
+) -> None:
+    """Draw a multi-segment horizontal bar inside a rounded track."""
+    x0, y0, x1, y1 = box
+    draw.rounded_rectangle((x0, y0, x1, y1), radius=radius, fill=track_color)
+    if total <= 0 or not segments:
+        return
+    inner_x0, inner_y0, inner_x1, inner_y1 = x0 + 2, y0 + 2, x1 - 2, y1 - 2
+    inner_w = max(0, inner_x1 - inner_x0)
+    active = [(float(v), col) for v, col in segments if v > 0]
+    if not active or inner_w <= 0:
+        return
+    avail_w = max(0, inner_w - gap * max(0, len(active) - 1))
+    cur_x = float(inner_x0)
+    inner_r = max(2, radius - 2)
+    for val, col in active:
+        ratio = max(0.0, min(1.0, val / total))
+        seg_w = max(5.0, avail_w * ratio)
+        sx0 = int(round(cur_x))
+        sx1 = int(round(min(float(inner_x1), cur_x + seg_w)))
+        if sx1 > sx0 + 2:
+            draw.rounded_rectangle((sx0, inner_y0, sx1, inner_y1), radius=inner_r, fill=col)
+        cur_x += seg_w + gap
+        if cur_x >= inner_x1:
+            break
+
+
+def draw_mini_music_bar(
+    draw: ImageDraw.ImageDraw,
+    theme: ThemeConfig,
+    title: str,
+    artist: str = "",
+    time_txt: str = "",
+    progress_ratio: float = 0.0,
+    width: int = 480,
+    y0: int = 274,
+    y1: int = 310,
+    accent_hex: str = "#EF4444",
+) -> None:
+    """Draw a compact 36px bottom music bar matching Screen 3 (now_playing) red accent."""
+    accent_rgb = parse_color(accent_hex)
+    draw_card(draw, (10, y0, width - 10, y1), theme, accent_color=accent_rgb, radius=10)
+    draw.rounded_rectangle((22, y0 + 6, 42, y0 + 24), radius=5, fill=accent_rgb)
+    icon_fg = (255, 255, 255)
+    draw.rectangle((26, y0 + 14, 28, y0 + 21), fill=icon_fg)
+    draw.rectangle((31, y0 + 9, 33, y0 + 21), fill=icon_fg)
+    draw.rectangle((36, y0 + 12, 38, y0 + 21), fill=icon_fg)
+
+    f_time = get_font(14, bold=True)
+    tw = 0
+    if time_txt:
+        tw, _ = text_size(draw, time_txt, f_time)
+        draw_text_exact(draw, width - 20, y0 + 15, time_txt, f_time, parse_color(theme.text_muted), anchor="rm")
+
+    f_song = get_font(15, bold=True)
+    f_art = get_font(14, bold=False)
+    right_reserve = (tw + 14) if tw > 0 else 12
+    max_song_area = float((width - 20) - right_reserve - 50)
+    art_suffix = f" · {artist}" if artist else ""
+    aw, _ = text_size(draw, art_suffix, f_art) if art_suffix else (0, 0)
+    title_max_w = max(60.0, max_song_area - min(aw, max_song_area * 0.45))
+    fit_title = _truncate_widget_text(draw, title, f_song, title_max_w)
+    draw_text_exact(draw, 50, y0 + 15, fit_title, f_song, parse_color(theme.text_primary), anchor="lm")
+    ftw, _ = text_size(draw, fit_title, f_song)
+    rem_w = max_song_area - ftw
+    if art_suffix and rem_w > 24:
+        fit_art = _truncate_widget_text(draw, art_suffix, f_art, rem_w)
+        draw_text_exact(draw, 50 + ftw, y0 + 15, fit_art, f_art, parse_color("#CBD5E1"), anchor="lm")
+
+    pb_x0, pb_y0, pb_x1, pb_y1 = 22, y0 + 28, width - 20, y0 + 32
+    draw.rounded_rectangle((pb_x0, pb_y0, pb_x1, pb_y1), radius=2, fill=parse_color(theme.track_bg))
+    if progress_ratio > 0:
+        pb_fill_x1 = int(pb_x0 + (pb_x1 - pb_x0) * max(0.02, min(1.0, progress_ratio)))
+        draw.rounded_rectangle((pb_x0, pb_y0, pb_fill_x1, pb_y1), radius=2, fill=accent_rgb)
+
+
 def draw_sparkline(
     draw: ImageDraw.ImageDraw,
     box: tuple[int, int, int, int],
@@ -336,6 +441,7 @@ def draw_sparkline(
     color: tuple[int, int, int],
     theme: ThemeConfig,
     max_val: float = 100.0,
+    line_width: int = 2,
 ) -> None:
     """Draw a compact line chart inside box with subtle guide lines."""
     x0, y0, x1, y1 = box
@@ -361,7 +467,7 @@ def draw_sparkline(
         py = y1 - ratio * h
         coords.append((px, py))
 
-    draw.line(coords, fill=color, width=2)
+    draw.line(coords, fill=color, width=max(1, int(line_width)))
 
 
 def _format_series_value(value: float, decimals: int) -> str:

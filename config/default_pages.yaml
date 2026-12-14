@@ -56,6 +56,21 @@ media:
   return_delay_sec: 15.0
   source_label: "网易云音乐"
 
+ai_hud:
+  enabled: false
+  auto_switch: true
+  poll_interval_sec: 3.0
+  idle_return_sec: 90.0
+  long_task_notify_sec: 30.0
+  cache_warn_threshold: 40.0
+  context_warn_threshold: 80.0
+  alert_on_waiting: true
+  alert_on_retrying: true
+  alert_on_task_done: true
+  node_path: "node"
+  powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
+  conversations_dir: "~/.gemini/antigravity/conversations"
+
 # Demo / fallback sensor values
 demo_sensors:
   weather_city: "我的家"
@@ -122,3 +137,8 @@ pages:
       city_key: weather_city
       temp_key: weather_temp
       desc_key: weather_desc
+
+  # Optional explicit AI HUD page (uncomment to include in page rotation / Stream Deck page switch):
+  # - id: ai_hud
+  #   title: "AI 会话"
+  #   type: ai_hud
