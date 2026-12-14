@@ -1,6 +1,6 @@
 # 图灵 3.5 寸副屏跨平台驱动与智能桌面信息牌 —— 项目进度与技术方案文档
 
-> 文档更新日期：2026-12-13  
+> 文档更新日期：2026-12-14  
 > 适用对象：后续在 **Mac mini (macOS)** 上继续开发、调试与部署（开发者本人或 AI 编程助手可直接据此上下文无缝接续）  
 > 相关设计规范：[UI 设计风格规范 (UI_STYLE_GUIDE.md)](UI_STYLE_GUIDE.md) ｜ [AI HUD 设计规格 (AI_HUD_DESIGN.md)](AI_HUD_DESIGN.md)
 
@@ -24,7 +24,7 @@
 
 ---
 
-## 2. 当前开发进度（截至 2026-12-13）
+## 2. 当前开发进度（截至 2026-12-14）
 
 ### 已完成（第 1 步 ~ 第 5 步全部核心模块已落地）
 - [x] **串口协议逆向与官方校对**：完整还原并核验 [protocol.md](protocol.md)，包含官方 `255` 冷启动探测与唤醒序列。
@@ -54,11 +54,12 @@
   - Stream Deck 主配置新增「门前画面」键（展示实体绑定对应 `switch.<camera_power>` 保持纯图标无背景图；短按推 `20s` 再按关闭，长按强制刷新 `60s`）；
   - HA `automations.yaml` 新增自动化 **`automation.front_door_motion_snapshot`**（监听 `event.<camera_motion>`，仅在 `light.turing_35_desk_backlight == on` 且 `07:30–23:00` 触发，推送 `门前有人` 20s 弹窗 + 30s 冷却）；
   - **命名规范**：所有 HA 实体 ID、自动化 ID、MQTT 主题及代码标识符一律使用英文，禁止拼音。
-  - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）与图表配色切换（`screen_set_chart_theme`），共 13 个 `screen_*` 工具。
+  - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）、图表配色切换（`screen_set_chart_theme`）与 AI 会话趋势（`screen_show_ai_trends`），共 14 个 `screen_*` 工具。
 
 - [x] **Mac 息屏/睡眠联动熄屏**：通过 `collectors/sleep_macos.py`（`/usr/bin/swift` 监听 `NSWorkspace` 息屏/睡眠/唤醒 + `CGDisplayIsAsleep` 兜底，`display.sleep_with_host: true`）在 Mac 息屏/休眠时先推整屏纯黑帧（`to_black()` + `_tracker.reset()`）再执行 `screen_off()` 关闭背光并停刷，唤醒时仅恢复此前自动关闭的背光并强制整屏重绘
 - [x] **注册 MCP 到 Antigravity**：已将 `http://127.0.0.1:8765/mcp` 挂载至 `~/.gemini/config/mcp_config.json`（`turing-screen`）
 - [x] **macOS 应用程序手动启动器**：新增 `deploy/macos/TuringScreenApp.swift` 与 `scripts/install_macos_app.sh`，生成 `/Applications/Turing Screen.app` 菜单栏应用（手动点击启动、单实例防冲突、状态/预览/启停/重启/查看及清空日志），默认抑制 `uvicorn`/`httpx` 常规访问轮询刷屏（可通过 `--verbose` 恢复），并将 `~/Library/Logs/turing-screen.log` 实时截断限制在 `<= 500,000` 字节（500 KB）以内
+- [x] **零 Token AI 会话 HUD（`ai_hud`）与审阅加固**：新增 `collectors/ai_context.py`（两级 mtime 门控 + `agy-powertools` 本地解析）、A1/A2/A3 视图与 `AiTrendsOverlay`、`screen_show_ai_trends` MCP 工具及 `/api/sd/ai/cycle`、`/api/sd/ai/trends`；支持竖屏 `320×480` 响应式排布、渲染异常日志兜底、Windows UTF-8 子进程解码、`maxTokens` 缺失语义、首轮防缓存误报、连续失败降级及静默告警独立配置
 
 ### 待完成（仅剩可选暂缓项）
 - [ ] **（暂缓）启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）
@@ -76,7 +77,7 @@ flowchart TD
         HAREST["HaRestCollector<br/>(HA /api/states 实体直连轮询)"]
         MQTT["HA & MQTT 接入<br/>(Discovery 实体 + 主题控制)"]
         API["HTTP API (Stream Deck / 脚本)<br/>(/api/image, /api/notify, /api/card)"]
-        MCP["Streamable HTTP /mcp & stdio<br/>(13 个 screen_* 工具)"]
+        MCP["Streamable HTTP /mcp & stdio<br/>(14 个 screen_* 工具)"]
     end
 
     STATE["AppState (线程安全共享状态总线)<br/>system指标 / sensors键值表 / active_page / overlay / 亮度电源"]
@@ -122,13 +123,14 @@ flowchart TD
 | [src/turing_screen/state.py](../src/turing_screen/state.py) | 线程安全 `AppState`（系统指标、历史趋势、传感器键值、页面与插播过期控制、`ImageOverlay.overlay_key`、`ChartOverlay`） |
 | [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS `vm_stat` / Windows `psutil` / Linux `MemAvailable` 自适应内存口径与磁盘/网络速率） |
 | [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连采集器（属性提取、缩放、中文天气、历史曲线、摄像头抓拍） |
+| [src/turing_screen/collectors/ai_context.py](../src/turing_screen/collectors/ai_context.py) | 零 Token Antigravity 会话健康采集器（两级 mtime 门控、UTF-8 编码、分类分桶与失败健康状态） |
 | [src/turing_screen/collectors/media_macos.py](../src/turing_screen/collectors/media_macos.py) | macOS `MediaRemote` 播放状态 + 网易云音乐只读 `sqlite_storage.sqlite3` 专辑封面采集器 |
 | [src/turing_screen/collectors/sleep_macos.py](../src/turing_screen/collectors/sleep_macos.py) | macOS `NSWorkspace` + `CGDisplayIsAsleep` 息屏/睡眠/唤醒监听模块 |
 | [src/turing_screen/integrations/mqtt_ha.py](../src/turing_screen/integrations/mqtt_ha.py) | HA MQTT Discovery 自动注册（`light`/`select`/`button`）与通知/卡片/曲线/摄像头/图片主题订阅 |
 | [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（`desk_home`/`event_feed`/`now_playing`/`night_clock` 及兼容页面、动态卡片、图片与双 Y 轴曲线插播） |
 | [src/turing_screen/app.py](../src/turing_screen/app.py) | `DisplayRuntime` 主运行时（采集、HA/MQTT 联动、历史曲线与摄像头抓拍插播、PNG 预览缓存与 USB 自动重连） |
 | [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/api/*` 与 `/api/sd/*` 控制/曲线/摄像头接口、内嵌 `/mcp` 端点 |
-| [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 13 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
+| [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 14 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
 | [scripts/selftest.py](../scripts/selftest.py) | 硬件自检脚本（彩条、边框、亮度、息屏、脏矩形基准测试） |
 | [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`，默认抑制访问刷屏、`--verbose` 恢复） |
 | [scripts/run_mcp.py](../scripts/run_mcp.py) | 可选 `stdio` / `SSE` MCP 代理运行入口 |
@@ -136,7 +138,7 @@ flowchart TD
 | [deploy/macos/TuringScreenApp.swift](../deploy/macos/TuringScreenApp.swift) | macOS 手动点击启动菜单栏 App 源码（含 500 KB 日志自动截断） |
 | [scripts/install_macos_app.sh](../scripts/install_macos_app.sh) | 编译生成图标并安装 `/Applications/Turing Screen.app` 的脚本 |
 | [Dockerfile](../Dockerfile) | 轻量 Python 3.12 容器构建模板（可选树莓派/Linux 部署） |
-| [tests/](../tests/) | 11 个测试模块（57 条用例）：`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py`、`test_system.py` |
+| [tests/](../tests/) | 12 个测试模块（75 条用例）：`test_ai_context.py`、`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py`、`test_system.py` |
 
 ---
 

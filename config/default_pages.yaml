@@ -66,6 +66,8 @@ ai_hud:
   context_warn_threshold: 80.0
   alert_on_waiting: true
   alert_on_retrying: true
+  alert_on_silent: true
+  silent_alert_sec: 90.0
   alert_on_task_done: true
   node_path: "node"
   powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"

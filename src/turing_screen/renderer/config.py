@@ -139,6 +139,8 @@ class AiHudConfig:
     context_warn_threshold: float = 80.0
     alert_on_waiting: bool = True
     alert_on_retrying: bool = True
+    alert_on_silent: bool = True
+    silent_alert_sec: float = 90.0
     alert_on_task_done: bool = True
     node_path: str = "node"
     powertools_parser_path: str = "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
@@ -368,6 +370,8 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         context_warn_threshold=max(0.0, min(100.0, float(ai_raw.get("context_warn_threshold", 80.0)))),
         alert_on_waiting=bool(ai_raw.get("alert_on_waiting", True)),
         alert_on_retrying=bool(ai_raw.get("alert_on_retrying", True)),
+        alert_on_silent=bool(ai_raw.get("alert_on_silent", True)),
+        silent_alert_sec=max(5.0, float(ai_raw.get("silent_alert_sec", 90.0))),
         alert_on_task_done=bool(ai_raw.get("alert_on_task_done", True)),
         node_path=str(ai_raw.get("node_path", "node") or "node"),
         powertools_parser_path=str(

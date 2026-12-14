@@ -20,7 +20,7 @@ Cross-platform Python driver (`macOS` / `Windows` / `Linux`), Home Assistant sma
 - **4 Companion Dashboard Pages + Browser Virtual Preview**: Built-in `desk_home`, `event_feed`, `now_playing`, and `night_clock` (plus legacy system/homelab layouts) rendered with Pillow and previewable anytime in a browser with `--no-hardware`.
 - **Home Assistant Bidirectional Integration**: Direct REST polling (`/api/states`, `/api/history/period`, `/api/camera_proxy`) with automatic `friendly_name` syncing + MQTT Discovery (`light`, `select`, `button` entities + `{prefix}/notify`, `{prefix}/card`, `{prefix}/chart`, `{prefix}/camera`, `{prefix}/image` topics).
 - **Interactive Overlays (Charts, Camera Snapshots, Dynamic Cards)**: Up to 3-series dual-Y-axis history charts preserving exact caller colors (`phosphor`, `inverted`, and `dark` palettes), live camera snapshots, AI-rendered KPI cards, and full-screen alerts with repeat-press toggle-off.
-- **Native MCP Server (`/mcp` & `stdio`)**: Built-in Streamable HTTP MCP endpoint at `http://127.0.0.1:8765/mcp` exposing **13 `screen_*` tools** (including `screen_get_preview` returning screenshots so multimodal AI agents can visually verify the display).
+- **Native MCP Server (`/mcp` & `stdio`)**: Built-in Streamable HTTP MCP endpoint at `http://127.0.0.1:8765/mcp` exposing **14 `screen_*` tools** (including `screen_get_preview` returning screenshots so multimodal AI agents can visually verify the display, and `screen_show_ai_trends` for AI session health curves).
 - **Stream Deck Silent Control (`/api/sd/*`)**: Background HTTP GET endpoints designed for Elgato Stream Deck's native Website action (`openInBrowser: false`) for instant, windowless page toggling, brightness, chart theme switching, and overlays.
 - **Platform-Adaptive System Metrics**: Consistent cross-platform CPU% (`psutil.cpu_percent`) and OS-aware memory sampling (macOS `vm_stat` matching Activity Monitor, Windows `psutil` matching Task Manager, Linux/Raspberry Pi `MemAvailable` excluding reclaimable cache).
 - **Optional macOS Desktop Enhancements**: Display/system sleep sync (full-frame pure-black clear before backlight off), `MediaRemote` + NetEase Cloud Music playback auto-switch, and a native Swift menu-bar launcher (`/Applications/Turing Screen.app`).
@@ -116,6 +116,7 @@ Copy [config/config.example.yaml](config/config.example.yaml) to `config.yaml` (
 - `ha_api.sync_friendly_names: true` automatically strips common integration suffixes from HA `attributes.friendly_name` and updates dashboard & timeline labels periodically without restarting.
 - Optional per-entity `label:` overrides take priority over HA's `friendly_name`.
 - Customize page order, weather bindings, and default theme (`phosphor`, `inverted`, `dark`) in `config.yaml` or [config/default_pages.yaml](config/default_pages.yaml).
+- **Optional Zero-Token AI HUD (`ai_hud.enabled: true`)**: Monitors local Antigravity session status, context breakdown, and waiting/retry alerts with zero LLM tokens. Requires Node.js (`ai_hud.node_path`, e.g., `"node"` or full binary path on macOS/Windows/Linux) and the `agy-powertools` plugin's `session-parser.mjs` (`ai_hud.powertools_parser_path`).
 
 ---
 
@@ -145,6 +146,7 @@ Or run as a `stdio` proxy (`scripts/run_mcp.py --api-url http://127.0.0.1:8765`)
 | `screen_show_ha_chart` | Plot 1–3 Home Assistant history series + optional switch badges |
 | `screen_show_ha_camera` | Fetch and show a live HA camera snapshot (`/api/camera_proxy`) |
 | `screen_set_chart_theme` | Switch chart theme (`phosphor` / `inverted` / `dark` / `toggle`) |
+| `screen_show_ai_trends` | Display AI session health KPI tiles & context growth sparkline overlay |
 | `screen_clear_overlay` | Dismiss the active overlay immediately |
 | `screen_set_sensor` | Push custom sensor key-value metrics |
 | `screen_switch_page` | Switch active dashboard page |
@@ -161,6 +163,7 @@ Bind Elgato Stream Deck's built-in **Website** action with **GET request in back
 - **Power & Brightness**: `GET .../api/sd/power/{on|off|toggle}` and `GET .../api/sd/brightness/{up|down|0..100}`
 - **Chart Theme Toggle**: `GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
 - **Charts & Cameras**: `GET .../api/sd/chart/ha?entity_id=...&hours=24`, `GET .../api/sd/camera/ha?entity_id=...`
+- **AI HUD Cycle & Trends**: `GET .../api/sd/ai/cycle`, `GET .../api/sd/ai/trends?duration_sec=30&toggle=true`
 - **Overlays**: `GET .../api/sd/notify?title=...&body=...&level=warn&duration_sec=15`, `GET .../api/sd/card/status`, `GET .../api/sd/overlay/clear`
 
 ### 3. HTTP JSON & MQTT Notifications

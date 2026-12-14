@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import json
+import logging
 import os
 import subprocess
 from unittest.mock import MagicMock
@@ -22,6 +23,7 @@ from turing_screen.collectors.ai_context import (
 )
 from turing_screen.mcp_server import HttpApiBackend, LocalRuntimeBackend, create_mcp_server
 from turing_screen.preview import create_app
+from turing_screen.protocol import Orientation
 from turing_screen.renderer import PageRenderer, load_config
 from turing_screen.renderer.config import DEFAULT_CONFIG_PATH, PageConfig
 from turing_screen.renderer.widgets import draw_sparkline, parse_color
@@ -30,6 +32,8 @@ from turing_screen.state import (
     AiContextCategory,
     AiContextState,
     AiTaskItem,
+    CardItem,
+    CardOverlay,
     MediaPlaybackState,
     NoticeOverlay,
 )
@@ -115,6 +119,8 @@ def test_ai_hud_config_defaults_and_yaml(tmp_path):
     assert default_cfg.ai_hud.context_warn_threshold == 80.0
     assert default_cfg.ai_hud.alert_on_waiting is True
     assert default_cfg.ai_hud.alert_on_retrying is True
+    assert default_cfg.ai_hud.alert_on_silent is True
+    assert default_cfg.ai_hud.silent_alert_sec == 90.0
     assert default_cfg.ai_hud.alert_on_task_done is True
     assert default_cfg.ai_hud.node_path == "node"
 
@@ -131,6 +137,8 @@ ai_hud:
   context_warn_threshold: 75.0
   alert_on_waiting: false
   alert_on_retrying: false
+  alert_on_silent: false
+  silent_alert_sec: 45.0
   alert_on_task_done: false
   node_path: "/opt/homebrew/bin/node"
 pages:
@@ -150,6 +158,8 @@ pages:
     assert cfg.ai_hud.context_warn_threshold == 75.0
     assert cfg.ai_hud.alert_on_waiting is False
     assert cfg.ai_hud.alert_on_retrying is False
+    assert cfg.ai_hud.alert_on_silent is False
+    assert cfg.ai_hud.silent_alert_sec == 45.0
     assert cfg.ai_hud.alert_on_task_done is False
     assert cfg.ai_hud.node_path == "/opt/homebrew/bin/node"
     assert [p.type for p in cfg.pages] == ["ai_hud"]
@@ -179,22 +189,26 @@ def test_parse_session_payload_4_buckets_and_metrics():
     assert len(ctx.context_history) == 24
     assert ctx.context_history[0] == 7000
 
-    # Verify 4 fixed Chinese buckets, free skipped, descending sort
-    assert [c.label for c in ctx.categories] == ["对话消息", "工具与 MCP", "系统与规则", "技能与插件"]
-    assert [c.tokens for c in ctx.categories] == [103_000, 11_600, 7_900, 7_100]
-    assert [c.color for c in ctx.categories] == ["#34D399", "#A78BFA", "#38BDF8", "#FBBF24"]
+    # Verify 4 fixed Chinese buckets + fallback '其他' for Unspecified, free skipped, descending sort
+    assert [c.label for c in ctx.categories] == ["对话消息", "工具与 MCP", "系统与规则", "技能与插件", "其他"]
+    assert [c.tokens for c in ctx.categories] == [103_000, 11_600, 7_900, 6_500, 600]
+    assert [c.color for c in ctx.categories] == ["#34D399", "#A78BFA", "#38BDF8", "#FBBF24", "#94A3B8"]
 
-    # Free entries by key/label without tone should also be skipped
+    # Free entries skipped; keyword matching maps Custom Tool -> 工具与 MCP and unrecognized -> 其他
     buckets = aggregate_context_categories(
         [
             {"label": "free", "tokens": 999_999},
             {"key": "free", "label": "Remaining", "tokens": 999_999},
             {"label": "Custom Tool", "tokens": 1_000, "tone": "active"},
+            {"label": "Files", "tokens": 500, "tone": "active"},
         ],
         max_tokens=10_000,
-        used_tokens=1_000,
+        used_tokens=1_500,
     )
-    assert sum(b.tokens for b in buckets) == 1_000
+    by_label = {b.label: b.tokens for b in buckets}
+    assert by_label["工具与 MCP"] == 1_000
+    assert by_label["其他"] == 500
+    assert sum(b.tokens for b in buckets) == 1_500
 
 
 def test_ai_context_collector_mtime_gating_and_degradation(tmp_path, monkeypatch):
@@ -730,3 +744,281 @@ def test_v2_visual_spec_red_mini_bar_and_a2_window():
         line_width=3,
     )
     assert canvas.size == (480, 320)
+
+
+def test_portrait_ai_hud_and_run_loop_exception_fallback(caplog):
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.display.orientation = Orientation.PORTRAIT
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 14, 12, 30, 0)
+
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    rt.state.ai_auto_active = True
+    rt.state.set_media(
+        MediaPlaybackState(
+            is_playing=True,
+            title="I Am Me Once More",
+            artist="Zee Avi",
+            duration_sec=208.0,
+            elapsed_sec=102.0,
+        )
+    )
+
+    # A1 portrait (with categories + music and without music)
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="complete", used_tokens=130_000)))
+    assert renderer.render(rt.state, now=now).size == (320, 480)
+    rt.state.set_media(MediaPlaybackState(is_playing=False))
+    assert renderer.render(rt.state, now=now).size == (320, 480)
+
+    # A2 steps & activity & Trends portrait
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="running")))
+    assert renderer.render(rt.state, now=now).size == (320, 480)
+    p_stale = _sample_payload(status="running")
+    p_stale["progress"]["stale"] = True
+    rt.state.set_ai_context(parse_session_payload(p_stale))
+    assert renderer.render(rt.state, now=now).size == (320, 480)
+    rt.show_ai_trends(duration_sec=30.0, toggle=True)
+    assert renderer.render(rt.state, now=now).size == (320, 480)
+
+    # _run_loop logs exceptions instead of swallowing silently, and renders desk_home fallback
+    rt.render_once = MagicMock(side_effect=RuntimeError("boom-render"))
+    orig_fallback = rt._render_fallback_desk_home
+
+    def _fallback_and_stop(**kwargs):
+        img = orig_fallback(**kwargs)
+        rt._stop_event.set()
+        return img
+
+    rt._render_fallback_desk_home = _fallback_and_stop
+    with caplog.at_level(logging.ERROR):
+        rt._run_loop()
+    assert "Render failed in background loop" in caplog.text
+    assert len(rt.get_latest_png()) > 0
+
+
+def test_windows_utf8_subprocess_encoding_and_decode_error(tmp_path, monkeypatch):
+    app_dir = tmp_path / "antigravity"
+    conv_dir = app_dir / "conversations"
+    conv_dir.mkdir(parents=True)
+    (conv_dir / "conv-zh.db").write_bytes(b"v1")
+    parser_file = tmp_path / "session-parser.mjs"
+    parser_file.write_text("export function parseSessionData() { return {}; }", encoding="utf-8")
+
+    cfg = load_config(DEFAULT_CONFIG_PATH).ai_hud
+    cfg.enabled = True
+    cfg.conversations_dir = str(conv_dir)
+    cfg.powertools_parser_path = str(parser_file)
+    collector = AiContextCollector(cfg)
+
+    seen_kwargs: dict[str, object] = {}
+    zh_payload = _sample_payload(status="complete")
+    zh_payload["workspaceDetails"]["name"] = "中文项目测试"
+    zh_payload["progress"]["title"] = "修复编码问题"
+
+    def _fake_run(cmd, **kwargs):
+        seen_kwargs.update(kwargs)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps(zh_payload, ensure_ascii=False),
+            stderr="",
+        )
+
+    monkeypatch.setattr("turing_screen.collectors.ai_context.subprocess.run", _fake_run)
+    ctx = collector.poll(now_mono=10.0)
+    assert seen_kwargs.get("encoding") == "utf-8"
+    assert seen_kwargs.get("errors") == "replace"
+    assert ctx is not None
+    assert "中文项目测试" in ctx.repo_label
+    assert ctx.task_title == "修复编码问题"
+
+    # Defensive handling if UnicodeDecodeError ever surfaces
+    def _raise_decode(*args, **kwargs):
+        raise UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr("turing_screen.collectors.ai_context.subprocess.run", _raise_decode)
+    assert collector.poll(force=True, now_mono=20.0) is None
+    assert collector.fail_streak == 1
+    assert "decode" in collector.last_error.lower()
+
+
+def test_unknown_capacity_used_percent_none_semantics():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.long_task_notify_sec = 30.0
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 14, 12, 30, 0)
+
+    payload = _sample_payload(status="complete", used_tokens=600_000, max_tokens=512_000)
+    payload["contextWindow"]["maxTokens"] = None
+    payload["contextWindow"]["usedPercent"] = None
+    ctx = parse_session_payload(payload, updated_at=50.0)
+    assert ctx.max_tokens == 0
+    assert ctx.used_percent is None
+
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    mock_ai = MagicMock()
+    rt._ai_collector = mock_ai
+
+    p_run = _sample_payload(status="running", used_tokens=600_000, max_tokens=512_000)
+    p_run["contextWindow"]["maxTokens"] = None
+    p_run["contextWindow"]["usedPercent"] = None
+    mock_ai.poll.return_value = parse_session_payload(p_run, updated_at=40.0)
+    rt.poll_ai_context_once(now_mono=40.0)
+
+    mock_ai.poll.return_value = ctx
+    rt.poll_ai_context_once(now_mono=50.0)
+    ov = rt.state.get_active_overlay()
+    assert isinstance(ov, NoticeOverlay) and ov.notice_key == "ai:task_done"
+    assert "容量未知" in ov.body
+
+    st = rt.state.snapshot_status()
+    assert st["ai_used_percent"] is None
+
+    rt.state.clear_overlay()
+    assert renderer.render(rt.state, now=now).size == (480, 320)
+    cfg.display.orientation = Orientation.PORTRAIT
+    assert PageRenderer(cfg).render(rt.state, now=now).size == (320, 480)
+
+
+def test_cache_drop_requires_multiturn_baseline():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.cache_warn_threshold = 40.0
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 14, 12, 30, 0)
+    danger_rgb = parse_color(cfg.theme.danger)
+
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    rt.state.ai_auto_active = True
+
+    # Turn 1 with 0% cache hit >20K tokens should NOT trigger red cache-drop warning
+    p_turn1 = _sample_payload(status="complete", used_tokens=30_000)
+    p_turn1["telemetry"]["requestCount"] = 1
+    p_turn1["telemetry"]["cacheHitPercent"] = 0.0
+    p_turn1["latestRequestCacheHitPercent"] = 0.0
+    rt.state.set_ai_context(parse_session_payload(p_turn1))
+    img_t1 = renderer.render(rt.state, now=now)
+    hero_pixels_t1 = [img_t1.getpixel((x, y)) for x in range(16, 464, 2) for y in range(16, 116, 2)]
+    assert danger_rgb not in hero_pixels_t1
+
+    # Multi-turn session with healthy baseline (85%) dropping to 10% SHOULD trigger red warning
+    p_drop = _sample_payload(status="complete", used_tokens=30_000)
+    p_drop["telemetry"]["requestCount"] = 5
+    p_drop["telemetry"]["cacheHitPercent"] = 85.0
+    p_drop["latestRequestCacheHitPercent"] = 10.0
+    rt.state.set_ai_context(parse_session_payload(p_drop))
+    img_drop = renderer.render(rt.state, now=now)
+    hero_pixels_drop = [img_drop.getpixel((x, y)) for x in range(16, 464, 2) for y in range(16, 116, 2)]
+    assert danger_rgb in hero_pixels_drop
+
+
+def test_collector_consecutive_failures_degrade_running_to_stale(tmp_path, monkeypatch):
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    (conv_dir / "conv-fail.db").write_bytes(b"v1")
+    parser_file = tmp_path / "session-parser.mjs"
+    parser_file.write_text("export function parseSessionData() { return {}; }", encoding="utf-8")
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.idle_return_sec = 90.0
+    cfg.ai_hud.conversations_dir = str(conv_dir)
+    cfg.ai_hud.powertools_parser_path = str(parser_file)
+
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=True)
+    monkeypatch.setattr(
+        "turing_screen.collectors.ai_context.subprocess.run",
+        lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(_sample_payload(status="running")), stderr=""
+        ),
+    )
+    assert rt.poll_ai_context_once(now_mono=10.0) is True
+    assert rt.state.get_ai_context().status == "running"
+    assert rt.state.snapshot_status()["ai_collector_ok"] is True
+
+    def _fail_run(*args, **kwargs):
+        return subprocess.CompletedProcess(["node"], 1, stdout="", stderr="broken parser")
+
+    monkeypatch.setattr("turing_screen.collectors.ai_context.subprocess.run", _fail_run)
+    assert rt.poll_ai_context_once(force=True, now_mono=15.0) is False
+    assert rt.state.get_ai_context().status == "running"
+    assert rt.poll_ai_context_once(force=True, now_mono=25.0) is False
+    assert rt.state.get_ai_context().status == "running"
+
+    # 3rd consecutive failure degrades running -> stale and exposes health fields
+    assert rt.poll_ai_context_once(force=True, now_mono=45.0) is True
+    assert rt.state.get_ai_context().status == "stale"
+    st = rt.state.snapshot_status()
+    assert st["ai_collector_ok"] is False
+    assert "broken parser" in st["ai_last_error"]
+
+    # After idle_return_sec since last success (now_mono=10 -> 105), auto-switch releases
+    assert rt.poll_ai_context_once(now_mono=105.0) is True
+    assert rt.state.ai_auto_active is False
+
+
+def test_silent_alert_decoupled_from_retrying():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.alert_on_retrying = False
+    cfg.ai_hud.alert_on_silent = True
+    cfg.ai_hud.silent_alert_sec = 60.0
+
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    mock_ai = MagicMock()
+    rt._ai_collector = mock_ai
+
+    p_sil = _sample_payload(status="running")
+    p_sil["progress"]["phase"] = "streaming"
+    p_sil["progress"]["silentMs"] = 65_000
+    mock_ai.poll.return_value = parse_session_payload(p_sil)
+    rt.poll_ai_context_once(now_mono=10.0)
+    ov = rt.state.get_active_overlay()
+    assert isinstance(ov, NoticeOverlay) and ov.notice_key == "ai:silent"
+
+    cfg.ai_hud.alert_on_silent = False
+    rt2 = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    rt2._ai_collector = MagicMock()
+    p_sil["telemetry"]["turnCount"] = 99
+    rt2._ai_collector.poll.return_value = parse_session_payload(p_sil)
+    rt2.poll_ai_context_once(now_mono=10.0)
+    assert rt2.state.get_active_overlay() is None
+
+
+def test_select_visible_tasks_all_complete_shows_latest_window():
+    tasks = [AiTaskItem(title=f"Step {i}", status="complete") for i in range(7)]
+    visible = PageRenderer._select_visible_tasks(tasks, limit=5)
+    assert [t.title for t in visible] == ["Step 2", "Step 3", "Step 4", "Step 5", "Step 6"]
+
+
+def test_ai_task_done_does_not_clobber_user_overlay_but_waiting_preempts():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.long_task_notify_sec = 30.0
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    mock_ai = MagicMock()
+    rt._ai_collector = mock_ai
+
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="running"))
+    rt.poll_ai_context_once(now_mono=10.0)
+
+    # User is viewing a CardOverlay; low-priority ai:task_done must NOT overwrite it
+    rt.state.show_card(title="机房温度", items=[CardItem(label="弱电箱", value="22.1", unit="°C")], duration_sec=60.0)
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"))
+    rt.poll_ai_context_once(now_mono=20.0)
+    assert isinstance(rt.state.get_active_overlay(), CardOverlay)
+
+    # High-priority ai:waiting still preempts user overlay
+    p_wait = _sample_payload(status="running")
+    p_wait["progress"]["phase"] = "waiting"
+    p_wait["progress"]["phaseDetail"] = "run_command"
+    mock_ai.poll.return_value = parse_session_payload(p_wait)
+    rt.poll_ai_context_once(now_mono=30.0)
+    ov = rt.state.get_active_overlay()
+    assert isinstance(ov, NoticeOverlay) and ov.notice_key == "ai:waiting"

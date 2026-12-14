@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import io
+import logging
 import sys
 import threading
 import time
@@ -37,6 +39,8 @@ from .state import (
     MediaPlaybackState,
     NoticeOverlay,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class DisplayRuntime:
@@ -470,12 +474,12 @@ class DisplayRuntime:
             self._last_ai_retry_count = 0
 
         if (
-            ai_cfg.alert_on_retrying
+            ai_cfg.alert_on_silent
             and ctx.status == "running"
             and not is_retrying
             and not is_waiting
             and ctx.silent_ms is not None
-            and ctx.silent_ms >= 90_000.0
+            and ctx.silent_ms >= ai_cfg.silent_alert_sec * 1000.0
         ):
             silent_key = (ctx.conversation_id, int(ctx.turn_count))
             if self._last_ai_silent_alert_key != silent_key:
@@ -495,7 +499,7 @@ class DisplayRuntime:
                     notice_key="ai:silent",
                 )
 
-        # 3. Long task completion feedback (5s green notice)
+        # 3. Long task completion feedback (5s green notice; avoid preempting user overlays)
         if (
             ai_cfg.alert_on_task_done
             and ctx.conversation_id
@@ -505,26 +509,32 @@ class DisplayRuntime:
             and ctx.elapsed_ms is not None
             and ctx.elapsed_ms >= ai_cfg.long_task_notify_sec * 1000.0
         ):
-            dur_txt = PageRenderer._format_duration_short(ctx.elapsed_ms)
-            used_str = PageRenderer._format_tokens_short(ctx.used_tokens)
-            max_str = PageRenderer._format_tokens_short(ctx.max_tokens) if ctx.max_tokens > 0 else "--"
-            step_part = f"共完成 {ctx.completed}/{ctx.total} 步 · " if ctx.total > 0 else ""
-            body = (
-                f"{step_part}耗时 {dur_txt} · 调用工具 {ctx.tool_count} 次\n"
-                f"当前上下文占用 {ctx.used_percent:.1f}% ({used_str} / {max_str})"
+            active_ov = self.state.get_active_overlay()
+            has_user_overlay = active_ov is not None and not (
+                isinstance(active_ov, NoticeOverlay) and (active_ov.notice_key or "").startswith("ai:")
             )
-            self.state.show_notice(
-                title=ctx.task_title or "本轮 AI 任务已完成",
-                body=body,
-                level="ok",
-                duration_sec=5.0,
-                source_badge="任务完成",
-                sub_tag=repo_short,
-                right_value="5s",
-                right_label="后恢复",
-                meta_text=f"来源: parseSessionData · {ctx.model_badge}".strip(" ·"),
-                notice_key="ai:task_done",
-            )
+            if not has_user_overlay:
+                dur_txt = PageRenderer._format_duration_short(ctx.elapsed_ms)
+                used_str = PageRenderer._format_tokens_short(ctx.used_tokens)
+                max_str = PageRenderer._format_tokens_short(ctx.max_tokens) if ctx.max_tokens > 0 else "--"
+                step_part = f"共完成 {ctx.completed}/{ctx.total} 步 · " if ctx.total > 0 else ""
+                if ctx.used_percent is not None:
+                    ctx_line = f"当前上下文占用 {ctx.used_percent:.1f}% ({used_str} / {max_str})"
+                else:
+                    ctx_line = f"当前已用上下文 {used_str} (容量未知)"
+                body = f"{step_part}耗时 {dur_txt} · 调用工具 {ctx.tool_count} 次\n{ctx_line}"
+                self.state.show_notice(
+                    title=ctx.task_title or "本轮 AI 任务已完成",
+                    body=body,
+                    level="ok",
+                    duration_sec=5.0,
+                    source_badge="任务完成",
+                    sub_tag=repo_short,
+                    right_value="5s",
+                    right_label="后恢复",
+                    meta_text=f"来源: parseSessionData · {ctx.model_badge}".strip(" ·"),
+                    notice_key="ai:task_done",
+                )
 
         self._last_ai_conv_id = ctx.conversation_id
         self._last_ai_status = ctx.status
@@ -541,11 +551,27 @@ class DisplayRuntime:
 
         try:
             ctx = self._ai_collector.poll(force=force, now_mono=now_m)
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning("AI collector poll failed unexpectedly: %s", exc)
             ctx = None
+
+        raw_streak = getattr(self._ai_collector, "fail_streak", 0)
+        fail_streak = raw_streak if isinstance(raw_streak, int) else 0
+        raw_err = getattr(self._ai_collector, "last_error", "")
+        last_err = raw_err if isinstance(raw_err, str) else ""
+        self.state.ai_collector_ok = fail_streak < 3
+        self.state.ai_last_error = last_err if fail_streak > 0 else ""
 
         if ctx is None:
             cur = prev_ctx
+            degraded = False
+            if fail_streak >= 3 and cur.status == "running":
+                self.state.set_ai_context(
+                    replace(cur, status="stale"),
+                    updated_at=self.state.ai_last_updated_at or now_m,
+                )
+                cur = self.state.get_ai_context()
+                degraded = True
             idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
             if (
                 self.state.ai_auto_active
@@ -556,7 +582,7 @@ class DisplayRuntime:
                 self.state.ai_auto_active = False
                 self.state.ai_auto_suppressed = False
                 return True
-            return False
+            return degraded
 
         self.state.set_ai_context(ctx, updated_at=now_m)
         next_auto = bool(self.config.ai_hud.auto_switch)
@@ -679,7 +705,11 @@ class DisplayRuntime:
             try:
                 self.render_once(push_hardware=True, sample_system=True, force_full=reconnected)
             except Exception:
-                pass
+                _LOGGER.exception("Render failed in background loop; falling back to desk_home")
+                try:
+                    self._render_fallback_desk_home(push_hardware=True, force_full=reconnected)
+                except Exception:
+                    _LOGGER.exception("Fallback desk_home render also failed")
             elapsed = time.monotonic() - t0
             wait = max(0.05, interval - elapsed)
             rem_overlay = self.state.get_overlay_remaining_sec()
@@ -729,6 +759,30 @@ class DisplayRuntime:
                     wait = min(wait, max(0.05, rem_ai + 0.05))
             self._wake_event.wait(timeout=wait)
             self._wake_event.clear()
+
+    def _render_fallback_desk_home(
+        self,
+        *,
+        push_hardware: bool = True,
+        force_full: bool = False,
+    ) -> Image.Image:
+        """Render desk_home directly as an emergency fallback if primary rendering fails."""
+        with self._render_lock:
+            width, height = self.config.display.orientation.dimensions
+            page = self.renderer._pages_by_id.get("desk_home") or self.config.pages[0]
+            img = self.renderer._render_desk_home_page(page, self.state, datetime.now(), width, height)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+            with self._png_lock:
+                self._latest_png = png_bytes
+            if push_hardware and self._screen is not None and self.state.screen_on:
+                try:
+                    stats = self._screen.present(img, force_full=force_full)
+                    self.state.last_present_stats = stats
+                except Exception:
+                    self.disconnect_hardware()
+            return img
 
     def render_once(
         self,
@@ -1190,7 +1244,6 @@ class DisplayRuntime:
         avg_ttft_sec = round(ai.avg_ttft_ms / 1000.0, 1) if ai.avg_ttft_ms is not None else None
         elapsed_text = PageRenderer._format_elapsed_mmss(ai.elapsed_ms)
         self.state.show_ai_trends(
-            title="会话体检 · 趋势",
             model_badge=ai.model_badge,
             request_count=ai.request_count,
             elapsed_text=elapsed_text,

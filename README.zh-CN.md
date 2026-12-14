@@ -20,7 +20,7 @@
 - **4 套大字体桌面页面 + 浏览器虚拟预览**：内置 `desk_home`（桌面主屏）、`event_feed`（近期动态）、`now_playing`（正在播放）、`night_clock`（极简夜钟）及兼容系统监控页；支持 `--no-hardware` 无硬件浏览器实时预览调试。
 - **Home Assistant 双向联动**：通过 `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连轮询实体、历史曲线和摄像头抓拍，自动同步并清洗 HA `friendly_name`（无需写死设备名）；同时支持 MQTT Discovery 自动注册 `light` / `select` / `button` 实体与多类主题插播。
 - **丰富的全屏插播层**：支持最多 3 曲线双 Y 轴历史趋势图（严格按传入 `color` 原样渲染，提供 `phosphor` 示波器磷绿、`inverted` 倒色亮底和 `dark` 配色并支持一键切换）、摄像头实时抓拍、AI 动态 KPI 卡片与通知弹窗，支持再次按键关闭。
-- **原生 MCP Server（`/mcp` & `stdio`）**：守护进程启动后直接在 `http://127.0.0.1:8765/mcp` 暴露 Streamable HTTP MCP 端点，提供 **13 个 `screen_*` 工具**（包含 `screen_get_preview` 让多模态 AI 直接“看到”小屏实时画面）。
+- **原生 MCP Server（`/mcp` & `stdio`）**：守护进程启动后直接在 `http://127.0.0.1:8765/mcp` 暴露 Streamable HTTP MCP 端点，提供 **14 个 `screen_*` 工具**（包含 `screen_get_preview` 让多模态 AI 直接“看到”小屏实时画面，以及 `screen_show_ai_trends` 展示 AI 会话趋势）。
 - **Stream Deck 静默无弹窗控制（`/api/sd/*`）**：配合 Elgato Stream Deck「网站 → 后台 GET 请求（`openInBrowser: false`）」实现零窗口切页、调亮度、开关屏、切图表配色及弹窗。
 - **跨平台自适应系统监控**：CPU 全平台统一按逻辑核心总占用采样，内存自动适配各系统真实口径（macOS 读取 `vm_stat` 对齐活动监视器、Windows 对齐任务管理器 `psutil`、Linux/树莓派按 `MemAvailable` 排除可回收缓存）。
 - **macOS 桌面可选增强**：支持 Mac 息屏/休眠联动熄屏（先推整屏纯黑帧再关背光）、`MediaRemote` 媒体播放自动切页以及原生 Swift 菜单栏启动器（`/Applications/Turing Screen.app`）。
@@ -116,6 +116,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 - `ha_api.sync_friendly_names: true`：自动读取并清洗 HA 实体的 `friendly_name`，并在后台轮询时动态更新设备名称，无需硬编码。
 - 单个实体若想自定义显示名，可在配置中添加可选的 `label:` 字段覆盖。
 - 可在 `config.yaml` 或 [config/default_pages.yaml](config/default_pages.yaml) 中调整页面列表、刷新频率、图表默认主题（`phosphor` / `inverted` / `dark`）与联动息屏开关。
+- **可选零 Token AI 会话 HUD（`ai_hud.enabled: true`）**：本地零 Token 监控 Antigravity 会话状态、上下文分类占用及等待/重试告警；需安装 Node.js（通过 `ai_hud.node_path` 配置，Windows/Linux 请调整为本机路径）及 `agy-powertools` 插件的 `session-parser.mjs`（`ai_hud.powertools_parser_path`）。
 
 ---
 
@@ -135,7 +136,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 }
 ```
 
-也可通过 `scripts/run_mcp.py --api-url http://127.0.0.1:8765` 以 `stdio` 模式挂载。内置 13 个 `screen_*` 工具：
+也可通过 `scripts/run_mcp.py --api-url http://127.0.0.1:8765` 以 `stdio` 模式挂载。内置 14 个 `screen_*` 工具：
 
 | 工具名 | 用途 |
 | :--- | :--- |
@@ -145,6 +146,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 | `screen_show_ha_chart` | 绘制 1–3 条 HA 历史曲线（含顶部开关状态徽章） |
 | `screen_show_ha_camera` | 拉取 HA `/api/camera_proxy` 实时抓拍画面并插播 |
 | `screen_set_chart_theme` | 切换图表配色方案（`phosphor` / `inverted` / `dark` / `toggle`） |
+| `screen_show_ai_trends` | 展示 AI 会话体检 KPI 与上下文增长趋势曲线插播 |
 | `screen_clear_overlay` | 立即关闭当前插播层 |
 | `screen_set_sensor` | 写入自定义传感器键值 |
 | `screen_switch_page` | 切换当前常驻页面 |
@@ -161,6 +163,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 - **开关与亮度**：`GET .../api/sd/power/{on|off|toggle}`、`GET .../api/sd/brightness/{up|down|0..100}`
 - **图表配色切换**：`GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
 - **曲线与抓拍**：`GET .../api/sd/chart/ha?entity_id=...&hours=24`、`GET .../api/sd/camera/ha?entity_id=...`
+- **AI 视图轮切与趋势**：`GET .../api/sd/ai/cycle`、`GET .../api/sd/ai/trends?duration_sec=30&toggle=true`
 - **通知与清屏**：`GET .../api/sd/notify?title=...&body=...&level=warn&duration_sec=15`、`GET .../api/sd/card/status`、`GET .../api/sd/overlay/clear`
 
 ### 3. HTTP JSON 与 MQTT 推送

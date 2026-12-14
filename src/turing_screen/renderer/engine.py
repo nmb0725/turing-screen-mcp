@@ -1954,7 +1954,7 @@ class PageRenderer:
             return tasks
         active_idx = next(
             (i for i, t in enumerate(tasks) if t.status == "running"),
-            next((i for i, t in enumerate(tasks) if t.status != "complete"), 0),
+            next((i for i, t in enumerate(tasks) if t.status != "complete"), len(tasks) - 1),
         )
         start = max(0, min(active_idx - 2, len(tasks) - limit))
         return tasks[start : start + limit]
@@ -2063,27 +2063,34 @@ class PageRenderer:
 
         ctx_warn_th = float(self.config.ai_hud.context_warn_threshold)
         cache_warn_th = float(self.config.ai_hud.cache_warn_threshold)
-        is_ctx_warn = ai.used_percent >= ctx_warn_th
+        narrow = width < 430
+        is_ctx_warn = ai.used_percent is not None and ai.used_percent >= ctx_warn_th
         cache_drop = (
             ai.latest_cache_hit_percent is not None
             and ai.latest_cache_hit_percent < cache_warn_th
             and ai.used_tokens > 20_000
+            and ai.request_count >= 2
+            and ai.cache_hit_percent is not None
+            and ai.cache_hit_percent >= cache_warn_th
         )
 
-        # Upper Hero card (10, 10, width - 10, 120) matching Screens 1-3 card style
-        hero_accent = parse_color(theme.warn if is_ctx_warn else theme.accent)
-        draw_card(draw, (10, 10, width - 10, 120), theme, top_accent_color=hero_accent)
+        # Upper Hero card matching Screens 1-3 card style
+        hero_y1 = 142 if narrow else 120
+        hero_accent = parse_color(
+            theme.danger if not state.ai_collector_ok else (theme.warn if is_ctx_warn else theme.accent)
+        )
+        draw_card(draw, (10, 10, width - 10, hero_y1), theme, top_accent_color=hero_accent)
 
         used_str = self._format_tokens_short(ai.used_tokens)
         max_str = self._format_tokens_short(ai.max_tokens) if ai.max_tokens > 0 else "--"
         right_top = f"{used_str} / {max_str}"
-        f_top = get_font(15, bold=True)
+        f_top = get_font(14 if narrow else 15, bold=True)
         rt_w, _ = text_size(draw, right_top, f_top)
         draw_text_exact(draw, width - 22, 26, right_top, f_top, parse_color(theme.text_muted), anchor="rm")
 
         badge = ai.model_badge or ""
         badge_w = (text_size(draw, badge, get_font(12, bold=True))[0] + 16) if badge else 0
-        max_repo_w = max(80.0, float((width - 22) - rt_w - badge_w - 58))
+        max_repo_w = max(50.0 if narrow else 80.0, float((width - 22) - rt_w - badge_w - (48 if narrow else 58)))
         repo_fit = _truncate_text_to_width(draw, ai.repo_label or "Antigravity", f_top, max_repo_w)
         draw_text_exact(draw, 22, 26, repo_fit, f_top, parse_color("#CBD5E1"), anchor="lm")
         repo_w, _ = text_size(draw, repo_fit, f_top)
@@ -2101,26 +2108,43 @@ class PageRenderer:
             )
 
         # Hero KPI row
-        f_big = get_font(44, bold=True)
-        pct_str = f"{ai.used_percent:.1f}%"
-        pct_color = parse_color(theme.warn if is_ctx_warn else theme.text_primary)
-        draw_text_exact(draw, 22, 41, pct_str, f_big, pct_color, anchor="lt")
+        f_big = get_font(36 if narrow else 44, bold=True)
+        pct_str = f"{ai.used_percent:.1f}%" if ai.used_percent is not None else "—"
+        pct_color = parse_color(
+            theme.warn if is_ctx_warn else (theme.text_primary if ai.used_percent is not None else theme.text_muted)
+        )
+        draw_text_exact(draw, 22, 42 if narrow else 41, pct_str, f_big, pct_color, anchor="lt")
         bw, _ = text_size(draw, pct_str, f_big)
 
-        if is_ctx_warn:
-            pill_txt, pill_col = "建议压缩", parse_color(theme.warn)
+        if not state.ai_collector_ok:
+            pill_txt, pill_col, pill_fg = "采集中断", parse_color(theme.danger), (11, 16, 32)
+        elif ai.used_percent is None:
+            pill_txt, pill_col, pill_fg = "容量未知", parse_color("#475569"), (248, 250, 252)
+        elif is_ctx_warn:
+            pill_txt, pill_col, pill_fg = "建议压缩", parse_color(theme.warn), (11, 16, 32)
         elif ai.used_percent >= 55.0:
-            pill_txt, pill_col = "上下文适中", parse_color(theme.accent)
+            pill_txt, pill_col, pill_fg = "上下文适中", parse_color(theme.accent), (11, 16, 32)
         else:
-            pill_txt, pill_col = "上下文充裕", parse_color(theme.ok)
+            pill_txt, pill_col, pill_fg = "上下文充裕", parse_color(theme.ok), (11, 16, 32)
 
-        f_pill = get_font(14, bold=True)
+        f_pill = get_font(13 if narrow else 14, bold=True)
         pw, _ = text_size(draw, pill_txt, f_pill)
         px1 = width - 22
         px0 = px1 - (pw + 22)
-        self._draw_inline_pill(draw, px0, 62, pill_txt, pill_col, font_size=14, pad_x=11, height=28, radius=8)
+        self._draw_inline_pill(
+            draw,
+            px0,
+            64 if narrow else 62,
+            pill_txt,
+            pill_col,
+            font_size=13 if narrow else 14,
+            pad_x=11,
+            height=28,
+            fg_rgb=pill_fg,
+            radius=8,
+        )
 
-        # Two clean stacked metric lines between giant % and status pill
+        # Metric lines: stacked beside big % on landscape, dedicated info line below KPI row on portrait
         rem_tok = max(0, ai.max_tokens - ai.used_tokens) if ai.max_tokens > 0 else 0
         rem_str = self._format_tokens_short(rem_tok) if ai.max_tokens > 0 else "--"
         tps_part = f" · {ai.latest_tps:.0f}/s" if ai.latest_tps and ai.latest_tps > 0 else ""
@@ -2136,21 +2160,40 @@ class PageRenderer:
             line2 = ""
             line2_col = parse_color(theme.text_muted)
 
-        sx = 22 + bw + 14
-        max_mid_w = max(50.0, float(px0 - sx - 10))
-        f_mid = get_font(14, bold=True)
-        if line2:
-            draw_text_exact(draw, sx, 52, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
-            draw_text_exact(draw, sx, 72, _truncate_text_to_width(draw, line2, f_mid, max_mid_w), f_mid, line2_col, anchor="lm")
+        if narrow:
+            f_mid = get_font(13, bold=True)
+            if line2:
+                l2_w, _ = text_size(draw, line2, f_mid)
+                max_l2_w = min(float(l2_w), float(width - 44) * 0.55)
+                fit_l2 = _truncate_text_to_width(draw, line2, f_mid, max_l2_w)
+                fit_l2_w, _ = text_size(draw, fit_l2, f_mid)
+                max_l1_w = max(40.0, float(width - 44 - fit_l2_w - 10))
+                draw_text_exact(
+                    draw, 22, 98, _truncate_text_to_width(draw, line1, f_mid, max_l1_w), f_mid, parse_color("#CBD5E1"), anchor="lm"
+                )
+                draw_text_exact(draw, width - 22, 98, fit_l2, f_mid, line2_col, anchor="rm")
+            else:
+                draw_text_exact(
+                    draw, 22, 98, _truncate_text_to_width(draw, line1, f_mid, float(width - 44)), f_mid, parse_color("#CBD5E1"), anchor="lm"
+                )
+            bar_box = (22, 116, width - 22, 130)
         else:
-            draw_text_exact(draw, sx, 62, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
+            sx = 22 + bw + 14
+            max_mid_w = max(50.0, float(px0 - sx - 10))
+            f_mid = get_font(14, bold=True)
+            if line2:
+                draw_text_exact(draw, sx, 52, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
+                draw_text_exact(draw, sx, 72, _truncate_text_to_width(draw, line2, f_mid, max_mid_w), f_mid, line2_col, anchor="lm")
+            else:
+                draw_text_exact(draw, sx, 62, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
+            bar_box = (22, 93, width - 22, 109)
 
         buckets = list(ai.categories[:4])
         segs = [(float(cat.tokens), parse_color(cat.color)) for cat in buckets]
         bar_total = float(ai.max_tokens if ai.max_tokens > 0 else max(ai.used_tokens, 1))
         draw_segmented_bar(
             draw,
-            (22, 93, width - 22, 109),
+            bar_box,
             segs,
             total=bar_total,
             track_color=parse_color(theme.track_bg),
@@ -2158,17 +2201,58 @@ class PageRenderer:
             radius=5,
         )
 
-        # Lower Breakdown card (10, 128, width - 10, bottom_y)
-        draw_card(draw, (10, 128, width - 10, bottom_y), theme)
+        # Lower Breakdown card
+        card_y0 = 150 if narrow else 128
+        draw_card(draw, (10, card_y0, width - 10, bottom_y), theme)
         if not buckets:
             draw_centered_text(
                 draw,
                 width / 2,
-                (128 + bottom_y) / 2,
+                (card_y0 + bottom_y) / 2,
                 "暂无分类明细",
                 get_font(16, bold=True),
                 parse_color(theme.text_muted),
             )
+            return img
+
+        max_tok = max((cat.tokens for cat in buckets), default=1)
+        show_pct = ai.max_tokens > 0
+
+        if narrow:
+            f_lbl = get_font(15, bold=True)
+            f_val = get_font(15, bold=True)
+            f_pct = get_font(14, bold=True)
+            avail_h = max(120, bottom_y - card_y0 - 8)
+            row_h = min(74, max(44, avail_h // max(1, len(buckets))))
+            start_y = card_y0 + 4
+            for idx, cat in enumerate(buckets):
+                y0 = start_y + idx * row_h
+                if idx > 0:
+                    draw.line((22, y0, width - 22, y0), fill=parse_color("#1D273E"), width=1)
+                col = parse_color(cat.color)
+                cy1 = y0 + row_h * 0.34
+                draw.ellipse((22, cy1 - 5, 32, cy1 + 5), fill=col)
+                tok_str = self._format_tokens_short(cat.tokens)
+                if show_pct:
+                    draw_text_exact(draw, width - 78, cy1, tok_str, f_val, parse_color(theme.text_primary), anchor="rm")
+                    draw_text_exact(draw, width - 22, cy1, f"{cat.percent:.1f}%", f_pct, parse_color("#CBD5E1"), anchor="rm")
+                    max_lbl_w = max(60.0, float(width - 170))
+                else:
+                    draw_text_exact(draw, width - 22, cy1, tok_str, f_val, parse_color(theme.text_primary), anchor="rm")
+                    max_lbl_w = max(80.0, float(width - 115))
+                fit_lbl = _truncate_text_to_width(draw, cat.label, f_lbl, max_lbl_w)
+                draw_text_exact(draw, 40, cy1, fit_lbl, f_lbl, parse_color(theme.text_primary), anchor="lm")
+
+                y_bar = y0 + row_h * 0.74
+                bar_x0, bar_x1 = 22, width - 22
+                draw.rounded_rectangle((bar_x0, y_bar - 5, bar_x1, y_bar + 5), radius=5, fill=parse_color(theme.track_bg))
+                if cat.tokens > 0:
+                    fill_w = max(8, int((bar_x1 - bar_x0 - 2) * (cat.tokens / max(1.0, float(max_tok)))))
+                    draw.rounded_rectangle(
+                        (bar_x0 + 1, y_bar - 4, min(bar_x1 - 1, bar_x0 + 1 + fill_w), y_bar + 4),
+                        radius=4,
+                        fill=col,
+                    )
             return img
 
         if show_music:
@@ -2182,8 +2266,8 @@ class PageRenderer:
             f_pct = get_font(15, bold=True)
             row_h, start_y = 44, 131
 
-        max_tok = max((cat.tokens for cat in buckets), default=1)
-        bar_x0, bar_x1 = 166, width - 158
+        bar_x0 = 166
+        bar_x1 = max(214, (width - 158) if show_pct else (width - 96))
         for idx, cat in enumerate(buckets):
             cy = start_y + idx * row_h + row_h / 2
             if idx > 0:
@@ -2202,24 +2286,35 @@ class PageRenderer:
                     fill=col,
                 )
 
-            draw_text_exact(
-                draw,
-                width - 88,
-                cy,
-                self._format_tokens_short(cat.tokens),
-                f_val,
-                parse_color(theme.text_primary),
-                anchor="rm",
-            )
-            draw_text_exact(
-                draw,
-                width - 22,
-                cy,
-                f"{cat.percent:.1f}%",
-                f_pct,
-                parse_color("#CBD5E1"),
-                anchor="rm",
-            )
+            if show_pct:
+                draw_text_exact(
+                    draw,
+                    width - 88,
+                    cy,
+                    self._format_tokens_short(cat.tokens),
+                    f_val,
+                    parse_color(theme.text_primary),
+                    anchor="rm",
+                )
+                draw_text_exact(
+                    draw,
+                    width - 22,
+                    cy,
+                    f"{cat.percent:.1f}%",
+                    f_pct,
+                    parse_color("#CBD5E1"),
+                    anchor="rm",
+                )
+            else:
+                draw_text_exact(
+                    draw,
+                    width - 22,
+                    cy,
+                    self._format_tokens_short(cat.tokens),
+                    f_val,
+                    parse_color(theme.text_primary),
+                    anchor="rm",
+                )
 
         return img
 
@@ -2484,6 +2579,7 @@ class PageRenderer:
         cache_val = f"{overlay.cache_hit_percent:.1f}%" if overlay.cache_hit_percent is not None else "--"
         think_val = f"{overlay.thinking_percent:.0f}%" if overlay.thinking_percent is not None else "--"
 
+        narrow = width < 430
         kpis = [
             ("最新速度", tps_val, theme.accent),
             ("平均 TTFT", ttft_val, theme.ok),
@@ -2491,37 +2587,99 @@ class PageRenderer:
             ("思考占比", think_val, "#A78BFA"),
         ]
         gap = 8
-        cw = (width - 20 - gap * 3) // 4
         f_kl = get_font(14, bold=True)
-        for idx, (kl, kv, col_hex) in enumerate(kpis):
-            x0 = 10 + idx * (cw + gap)
-            x1 = x0 + cw
-            draw_card(draw, (x0, 10, x1, 96), theme, top_accent_color=parse_color(col_hex))
-            draw_text_exact(draw, x0 + 11, 29, kl, f_kl, parse_color(theme.text_muted), anchor="lm")
-            f_kv = get_font(24, bold=True)
-            if text_size(draw, kv, f_kv)[0] > cw - 20:
-                f_kv = get_font(20, bold=True)
-            draw_text_exact(draw, x0 + 11, 66, kv, f_kv, parse_color(theme.text_primary), anchor="lm")
+        if narrow:
+            cw = (width - 20 - gap) // 2
+            tile_h = 74
+            for idx, (kl, kv, col_hex) in enumerate(kpis):
+                col_i = idx % 2
+                row_i = idx // 2
+                x0 = 10 + col_i * (cw + gap)
+                x1 = x0 + cw
+                y0 = 10 + row_i * (tile_h + gap)
+                y1 = y0 + tile_h
+                draw_card(draw, (x0, y0, x1, y1), theme, top_accent_color=parse_color(col_hex))
+                draw_text_exact(draw, x0 + 11, y0 + 18, kl, f_kl, parse_color(theme.text_muted), anchor="lm")
+                f_kv = get_font(24, bold=True)
+                if text_size(draw, kv, f_kv)[0] > cw - 20:
+                    f_kv = get_font(20, bold=True)
+                draw_text_exact(draw, x0 + 11, y0 + 50, kv, f_kv, parse_color(theme.text_primary), anchor="lm")
+            card_y0 = 10 + tile_h * 2 + gap * 2
+        else:
+            cw = (width - 20 - gap * 3) // 4
+            for idx, (kl, kv, col_hex) in enumerate(kpis):
+                x0 = 10 + idx * (cw + gap)
+                x1 = x0 + cw
+                draw_card(draw, (x0, 10, x1, 96), theme, top_accent_color=parse_color(col_hex))
+                draw_text_exact(draw, x0 + 11, 29, kl, f_kl, parse_color(theme.text_muted), anchor="lm")
+                f_kv = get_font(24, bold=True)
+                if text_size(draw, kv, f_kv)[0] > cw - 20:
+                    f_kv = get_font(20, bold=True)
+                draw_text_exact(draw, x0 + 11, 66, kv, f_kv, parse_color(theme.text_primary), anchor="lm")
+            card_y0 = 104
 
-        # Lower Sparkline card (10, 104, width - 10, height - 10)
-        draw_card(draw, (10, 104, width - 10, height - 10), theme)
+        # Lower Sparkline card
+        draw_card(draw, (10, card_y0, width - 10, height - 10), theme)
         hist = [float(v) for v in overlay.context_history if v > 0]
         turn_n = len(hist)
         card_title = f"上下文增长趋势 ({turn_n} 轮)" if turn_n else "上下文增长趋势"
-        f_ct = get_font(16, bold=True)
-        draw_text_exact(draw, 22, 125, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
+        f_ct = get_font(15 if narrow else 16, bold=True)
+        title_y = card_y0 + 21
+        draw_text_exact(draw, 22, title_y, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
         ct_w, _ = text_size(draw, card_title, f_ct)
         req_badge = f"{overlay.request_count} 请求"
-        self._draw_inline_pill(draw, 22 + ct_w + 10, 125, req_badge, parse_color(theme.accent), font_size=12, pad_x=8, height=20, radius=5)
 
+        range_str = ""
+        range_w = 0
         if hist:
             first_str = self._format_tokens_short(int(hist[0]))
             last_str = self._format_tokens_short(int(hist[-1]))
             range_str = f"{first_str} → {last_str}" if turn_n > 1 else last_str
-            draw_text_exact(draw, width - 22, 125, range_str, get_font(16, bold=True), parse_color(theme.accent), anchor="rm")
+            range_w, _ = text_size(draw, range_str, get_font(15 if narrow else 16, bold=True))
+
+        req_x = 22 + ct_w + 10
+        req_w = self._draw_inline_pill(
+            draw,
+            req_x,
+            title_y,
+            req_badge,
+            parse_color(theme.accent),
+            font_size=12,
+            pad_x=8,
+            height=20,
+            radius=5,
+        )
+        if overlay.model_badge:
+            mb_w = text_size(draw, overlay.model_badge, get_font(12, bold=True))[0] + 16
+            if req_x + req_w + 6 + mb_w < (width - 22 - range_w - 8):
+                self._draw_inline_pill(
+                    draw,
+                    req_x + req_w + 6,
+                    title_y,
+                    overlay.model_badge,
+                    parse_color("#334155"),
+                    font_size=12,
+                    pad_x=8,
+                    height=20,
+                    fg_rgb=(248, 250, 252),
+                    radius=5,
+                )
+
+        if hist:
+            draw_text_exact(
+                draw, width - 22, title_y, range_str, get_font(15 if narrow else 16, bold=True), parse_color(theme.accent), anchor="rm"
+            )
             max_hist = max(hist)
             chart_max = max(max_hist * 1.15, float(overlay.max_tokens) * 0.35 if overlay.max_tokens > 0 else max_hist, 1000.0)
-            draw_sparkline(draw, (22, 150, width - 22, height - 44), hist, parse_color(theme.accent), theme, max_val=chart_max, line_width=3)
+            draw_sparkline(
+                draw,
+                (22, card_y0 + 46, width - 22, height - 44),
+                hist,
+                parse_color(theme.accent),
+                theme,
+                max_val=chart_max,
+                line_width=3,
+            )
 
             f_ax = get_font(13, bold=True)
             draw_text_exact(draw, 22, height - 26, "T1", f_ax, parse_color(theme.text_muted), anchor="lm")
@@ -2539,7 +2697,7 @@ class PageRenderer:
             draw_centered_text(
                 draw,
                 width / 2,
-                208,
+                (card_y0 + 40 + height - 10) / 2,
                 "暂无多轮上下文趋势数据",
                 get_font(16, bold=True),
                 parse_color(theme.text_muted),

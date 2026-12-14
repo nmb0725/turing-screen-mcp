@@ -205,7 +205,7 @@ class AiContextState:
     model_badge: str = ""
     used_tokens: int = 0
     max_tokens: int = 0
-    used_percent: float = 0.0
+    used_percent: float | None = None
     categories: list[AiContextCategory] = field(default_factory=list)
     cache_hit_percent: float | None = None
     latest_cache_hit_percent: float | None = None
@@ -239,7 +239,6 @@ class AiContextState:
 class AiTrendsOverlay:
     """Temporary on-demand session health & context growth curve overlay (Demo 8)."""
 
-    title: str
     model_badge: str = ""
     request_count: int = 0
     elapsed_text: str = "00:00"
@@ -296,6 +295,8 @@ class AppState:
         self.ai_auto_active: bool = False
         self.ai_auto_suppressed: bool = False
         self.ai_last_updated_at: float = 0.0
+        self.ai_collector_ok: bool = True
+        self.ai_last_error: str = ""
 
         self.last_present_stats: PresentStats | None = None
         self.hardware_connected: bool = False
@@ -578,7 +579,6 @@ class AppState:
 
     def show_ai_trends(
         self,
-        title: str,
         model_badge: str = "",
         request_count: int = 0,
         elapsed_text: str = "00:00",
@@ -593,7 +593,6 @@ class AppState:
         with self._lock:
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
             self.overlay = AiTrendsOverlay(
-                title=title,
                 model_badge=model_badge,
                 request_count=int(request_count),
                 elapsed_text=elapsed_text,
@@ -641,8 +640,10 @@ class AppState:
                 "ai_auto_active": self.ai_auto_active,
                 "ai_auto_suppressed": self.ai_auto_suppressed,
                 "ai_status": self.ai_context.status,
-                "ai_used_percent": round(self.ai_context.used_percent, 1),
+                "ai_used_percent": round(self.ai_context.used_percent, 1) if self.ai_context.used_percent is not None else None,
                 "ai_model": self.ai_context.model_badge,
+                "ai_collector_ok": self.ai_collector_ok,
+                "ai_last_error": self.ai_last_error,
                 "recent_events_count": len(self.recent_events),
                 "forecast_days": len(self.weather_forecast),
                 "sensors": {k: v.value for k, v in self.sensors.items()},

@@ -25,7 +25,7 @@ _BUCKET_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("对话消息", "#34D399", ("chat messages", "messages", "输入上下文", "input")),
     ("工具与 MCP", "#A78BFA", ("tools", "mcp tools")),
     ("系统与规则", "#38BDF8", ("system prompt", "rules")),
-    ("技能与插件", "#FBBF24", ("skills", "subagents", "plugins", "unspecified")),
+    ("技能与插件", "#FBBF24", ("skills", "subagents", "plugins")),
 )
 
 _NODE_EXTRACT_SCRIPT = """
@@ -46,8 +46,8 @@ const out = {
   workspaceDetails: data?.workspaceDetails || null,
   contextWindow: data?.contextWindow ? {
     usedTokens: data.contextWindow.usedTokens ?? 0,
-    maxTokens: data.contextWindow.maxTokens ?? 0,
-    usedPercent: data.contextWindow.usedPercent ?? 0,
+    maxTokens: data.contextWindow.maxTokens ?? null,
+    usedPercent: data.contextWindow.usedPercent ?? null,
     categories: Array.isArray(data.contextWindow.categories)
       ? data.contextWindow.categories.map(c => ({
           key: c?.key || '',
@@ -121,8 +121,9 @@ def aggregate_context_categories(
     max_tokens: int,
     used_tokens: int,
 ) -> list[AiContextCategory]:
-    """Aggregate parseSessionData contextWindow.categories into 4 fixed Chinese buckets."""
+    """Aggregate parseSessionData contextWindow.categories into 4 fixed Chinese buckets plus fallback '其他'."""
     totals: dict[str, int] = {spec[0]: 0 for spec in _BUCKET_SPECS}
+    other_tokens = 0
 
     for item in raw_categories or []:
         if not isinstance(item, dict):
@@ -137,12 +138,25 @@ def aggregate_context_categories(
         if tokens <= 0:
             continue
 
-        matched_bucket = "技能与插件"
+        matched_bucket: str | None = None
         for bucket_name, _, aliases in _BUCKET_SPECS:
             if label_low in aliases or key in aliases:
                 matched_bucket = bucket_name
                 break
-        totals[matched_bucket] += tokens
+        if matched_bucket is None:
+            combined = f"{label_low} {key}"
+            if "mcp" in combined or "tool" in combined:
+                matched_bucket = "工具与 MCP"
+            elif "system" in combined or "rule" in combined:
+                matched_bucket = "系统与规则"
+            elif "skill" in combined or "plugin" in combined or "subagent" in combined:
+                matched_bucket = "技能与插件"
+            elif "message" in combined or "chat" in combined or "history" in combined or "input" in combined:
+                matched_bucket = "对话消息"
+        if matched_bucket is None:
+            other_tokens += tokens
+        else:
+            totals[matched_bucket] += tokens
 
     denom = float(max_tokens if max_tokens > 0 else max(used_tokens, 1))
     result: list[AiContextCategory] = []
@@ -150,6 +164,15 @@ def aggregate_context_categories(
         tok = totals[bucket_name]
         pct = round(tok / denom * 100.0, 1) if tok > 0 else 0.0
         result.append(AiContextCategory(label=bucket_name, tokens=tok, percent=pct, color=color))
+    if other_tokens > 0:
+        result.append(
+            AiContextCategory(
+                label="其他",
+                tokens=other_tokens,
+                percent=round(other_tokens / denom * 100.0, 1),
+                color="#94A3B8",
+            )
+        )
 
     result.sort(key=lambda c: c.tokens, reverse=True)
     return result
@@ -186,9 +209,13 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
     ctx = payload.get("contextWindow") if isinstance(payload.get("contextWindow"), dict) else {}
     used_tokens = max(0, _safe_int(ctx.get("usedTokens"), 0))
     max_tokens = max(0, _safe_int(ctx.get("maxTokens"), 0))
-    used_pct = _safe_float(ctx.get("usedPercent"), None)
-    if used_pct is None:
-        used_pct = round(used_tokens / max_tokens * 100.0, 1) if max_tokens > 0 else 0.0
+    if max_tokens <= 0:
+        used_pct: float | None = None
+    else:
+        used_pct = _safe_float(ctx.get("usedPercent"), None)
+        if used_pct is None:
+            used_pct = round(used_tokens / max_tokens * 100.0, 1)
+        used_pct = max(0.0, float(used_pct))
 
     categories = aggregate_context_categories(
         ctx.get("categories") if isinstance(ctx.get("categories"), list) else [],
@@ -290,7 +317,7 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
         model_badge=model_badge,
         used_tokens=used_tokens,
         max_tokens=max_tokens,
-        used_percent=max(0.0, float(used_pct)),
+        used_percent=used_pct,
         categories=categories,
         cache_hit_percent=cache_hit,
         latest_cache_hit_percent=latest_cache_hit,
@@ -344,6 +371,24 @@ class AiContextCollector:
         self._warned_reason: str = ""
         self._fail_streak: int = 0
         self._backoff_until: float = 0.0
+        self._last_error: str = ""
+        self._last_success_at: float = 0.0
+
+    @property
+    def fail_streak(self) -> int:
+        return self._fail_streak
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
+    @property
+    def last_success_at(self) -> float:
+        return self._last_success_at
+
+    @property
+    def is_healthy(self) -> bool:
+        return self._fail_streak < 3
 
     @property
     def conversations_dir(self) -> Path:
@@ -419,7 +464,8 @@ class AiContextCollector:
     def _invoke_parser(self, conversation_id: str) -> dict[str, Any] | None:
         parser = self.parser_path
         if not parser.is_file():
-            self._warn_once("missing_parser", f"agy-powertools session-parser.mjs not found: {parser}")
+            self._last_error = f"agy-powertools session-parser.mjs not found: {parser}"
+            self._warn_once("missing_parser", self._last_error)
             return None
 
         cmd = [
@@ -436,33 +482,47 @@ class AiContextCollector:
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5.0,
                 check=False,
             )
         except FileNotFoundError:
-            self._warn_once("missing_node", f"Node binary not found: {self.config.node_path!r}")
+            self._last_error = f"Node binary not found: {self.config.node_path!r}"
+            self._warn_once("missing_node", self._last_error)
             return None
         except subprocess.TimeoutExpired:
-            self._warn_once("timeout", "parseSessionData timed out after 5s")
+            self._last_error = "parseSessionData timed out after 5s"
+            self._warn_once("timeout", self._last_error)
+            return None
+        except UnicodeDecodeError as exc:
+            self._last_error = f"Failed to decode parseSessionData output: {exc}"
+            self._warn_once("decode_error", self._last_error)
             return None
         except OSError as exc:
-            self._warn_once("os_error", f"Failed to run parseSessionData: {exc}")
+            self._last_error = f"Failed to run parseSessionData: {exc}"
+            self._warn_once("os_error", self._last_error)
             return None
 
         if proc.returncode != 0:
             err_tail = (proc.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
-            self._warn_once("nonzero", f"parseSessionData exited {proc.returncode}: {err_tail[0]}")
+            self._last_error = f"parseSessionData exited {proc.returncode}: {err_tail[0]}"
+            self._warn_once("nonzero", self._last_error)
             return None
 
         try:
             parsed = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            self._warn_once("bad_json", f"Invalid JSON from parseSessionData: {exc}")
+            self._last_error = f"Invalid JSON from parseSessionData: {exc}"
+            self._warn_once("bad_json", self._last_error)
             return None
 
         if not isinstance(parsed, dict):
+            self._last_error = "Invalid payload type from parseSessionData"
+            self._warn_once("bad_type", self._last_error)
             return None
         self._warned_reason = ""
+        self._last_error = ""
         return parsed
 
     def poll(self, *, force: bool = False, now_mono: float | None = None) -> AiContextState | None:
@@ -491,6 +551,8 @@ class AiContextCollector:
 
         self._fail_streak = 0
         self._backoff_until = 0.0
+        self._last_error = ""
+        self._last_success_at = now_m
         state = parse_session_payload(payload, updated_at=now_m)
         self._last_conv_id = conv_id
         self._last_stamp = stamp
