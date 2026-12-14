@@ -86,8 +86,18 @@ class DisplayRuntime:
 
         self._screen: TuringScreen | None = None
         self._render_lock = threading.RLock()
+        self._hw_op_lock = threading.RLock()
+        self._present_lock = threading.Lock()
+        self._present_event = threading.Event()
+        self._present_idle_event = threading.Event()
+        self._present_idle_event.set()
+        self._pending_frame: Image.Image | None = None
+        self._pending_force_full: bool = False
+        self._presenting: bool = False
+        self._present_thread: threading.Thread | None = None
         self._png_lock = threading.Lock()
         self._latest_png: bytes = b""
+        self._frame_seq: int = 0
         self._last_frame_bytes: bytes = b""
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -159,23 +169,92 @@ class DisplayRuntime:
                 mirror=self.config.display.mirror,
                 invert=self.config.display.invert,
             )
-            self._screen = screen
-            self.state.hardware_connected = True
-            self.state.hardware_port = dev.port
+            with self._hw_op_lock:
+                self._screen = screen
+                self.state.hardware_connected = True
+                self.state.hardware_port = dev.port
             return True
         except Exception:
-            self._screen = None
-            self.state.hardware_connected = False
-            self.state.hardware_port = None
+            with self._hw_op_lock:
+                self._screen = None
+                self.state.hardware_connected = False
+                self.state.hardware_port = None
             return False
 
     def disconnect_hardware(self) -> None:
-        if self._screen is not None:
+        self._clear_pending_frame()
+        with self._hw_op_lock:
+            if self._screen is not None:
+                try:
+                    self._screen.close()
+                finally:
+                    self._screen = None
+                    self.state.hardware_connected = False
+
+    def _clear_pending_frame(self) -> None:
+        with self._present_lock:
+            self._pending_frame = None
+            self._pending_force_full = False
+            self._present_event.clear()
+            if not self._presenting:
+                self._present_idle_event.set()
+
+    def _enqueue_latest_frame(self, img: Image.Image, *, force_full: bool = False) -> bool:
+        presenter = self._present_thread
+        if presenter is None or not presenter.is_alive():
+            return False
+        with self._present_lock:
+            self._pending_frame = img
+            self._pending_force_full = self._pending_force_full or force_full
+            self._present_idle_event.clear()
+            self._present_event.set()
+        return True
+
+    def _present_frame_to_hardware(self, img: Image.Image, *, force_full: bool = False) -> None:
+        with self._hw_op_lock:
+            if self._screen is None or not self.state.screen_on:
+                return
             try:
-                self._screen.close()
-            finally:
-                self._screen = None
-                self.state.hardware_connected = False
+                stats = self._screen.present(img, force_full=force_full)
+                self.state.last_present_stats = stats
+            except Exception:
+                self.disconnect_hardware()
+
+    def _present_loop(self) -> None:
+        try:
+            while not self._stop_event.is_set():
+                self._present_event.wait(timeout=0.5)
+                if self._stop_event.is_set():
+                    break
+                while not self._stop_event.is_set():
+                    with self._present_lock:
+                        img = self._pending_frame
+                        force_full = self._pending_force_full
+                        self._pending_frame = None
+                        self._pending_force_full = False
+                        self._present_event.clear()
+                        if img is None:
+                            self._presenting = False
+                            self._present_idle_event.set()
+                            break
+                        self._presenting = True
+                    try:
+                        self._present_frame_to_hardware(img, force_full=force_full)
+                    finally:
+                        with self._present_lock:
+                            self._presenting = False
+                            if self._pending_frame is None:
+                                self._present_idle_event.set()
+        finally:
+            with self._present_lock:
+                self._presenting = False
+                self._pending_frame = None
+                self._pending_force_full = False
+                self._present_idle_event.set()
+
+    def wait_for_present(self, timeout: float = 5.0) -> bool:
+        """Wait until the asynchronous hardware presenter finishes pending frames."""
+        return self._present_idle_event.wait(timeout=timeout)
 
     def add_state_listener(self, callback: Callable[[], None]) -> None:
         self._state_listeners.append(callback)
@@ -615,6 +694,8 @@ class DisplayRuntime:
             return
         self._stop_event.clear()
         self._wake_event.clear()
+        self._present_event.clear()
+        self._clear_pending_frame()
         self._entity_labels_seeded = False
         self._host_sleeping = False
         self._power_before_host_sleep = None
@@ -625,6 +706,10 @@ class DisplayRuntime:
         self.poll_ha_events_once()
         self.poll_media_once()
         self.poll_ai_context_once()
+        self._present_thread = threading.Thread(
+            target=self._present_loop, name="turing-hw-presenter", daemon=True
+        )
+        self._present_thread.start()
         self.render_once(push_hardware=True, sample_system=False)
         self._thread = threading.Thread(target=self._run_loop, name="turing-render-loop", daemon=True)
         self._thread.start()
@@ -642,6 +727,7 @@ class DisplayRuntime:
         self._stop_event.set()
         self._wake_event.set()
         self._power_on_event.set()
+        self._present_event.set()
         if self._sleep_watcher is not None:
             try:
                 self._sleep_watcher.stop()
@@ -653,9 +739,12 @@ class DisplayRuntime:
             self._media_thread.join(timeout=2.0)
         if self._ai_thread is not None and self._ai_thread.is_alive():
             self._ai_thread.join(timeout=2.0)
+        if self._present_thread is not None and self._present_thread.is_alive():
+            self._present_thread.join(timeout=3.0)
         self._thread = None
         self._media_thread = None
         self._ai_thread = None
+        self._present_thread = None
         if self._media_collector is not None and hasattr(self._media_collector, "close"):
             try:
                 self._media_collector.close()
@@ -815,6 +904,7 @@ class DisplayRuntime:
         png_bytes = buf.getvalue()
         with self._png_lock:
             self._latest_png = png_bytes
+            self._frame_seq += 1
         self._last_frame_bytes = frame_bytes
 
     def _render_fallback_desk_home(
@@ -824,18 +914,18 @@ class DisplayRuntime:
         force_full: bool = False,
     ) -> Image.Image:
         """Render desk_home directly as an emergency fallback if primary rendering fails."""
+        sync_present = False
         with self._render_lock:
             width, height = self.config.display.orientation.dimensions
             page = self.renderer._pages_by_id.get("desk_home") or self.config.pages[0]
             img = self.renderer._render_desk_home_page(page, self.state, datetime.now(), width, height)
             self._update_png_cache(img)
             if push_hardware and self._screen is not None and self.state.screen_on:
-                try:
-                    stats = self._screen.present(img, force_full=force_full)
-                    self.state.last_present_stats = stats
-                except Exception:
-                    self.disconnect_hardware()
-            return img
+                if not self._enqueue_latest_frame(img, force_full=force_full):
+                    sync_present = True
+        if sync_present:
+            self._present_frame_to_hardware(img, force_full=force_full)
+        return img
 
     def render_once(
         self,
@@ -845,6 +935,7 @@ class DisplayRuntime:
         force_full: bool = False,
     ) -> Image.Image:
         """Render the current frame, update PNG preview buffer, and optionally push to hardware."""
+        sync_present = False
         with self._render_lock:
             if sample_system:
                 self.state.update_system(self.collector.collect())
@@ -854,16 +945,25 @@ class DisplayRuntime:
             self._update_png_cache(img)
 
             if push_hardware and self._screen is not None and self.state.screen_on:
-                try:
-                    stats = self._screen.present(img, force_full=force_full)
-                    self.state.last_present_stats = stats
-                except Exception:
-                    self.disconnect_hardware()
-            return img
+                if not self._enqueue_latest_frame(img, force_full=force_full):
+                    sync_present = True
+        if sync_present:
+            self._present_frame_to_hardware(img, force_full=force_full)
+        return img
 
     def get_latest_png(self) -> bytes:
         with self._png_lock:
             return self._latest_png
+
+    def get_latest_frame(self) -> tuple[bytes, int]:
+        """Return (png_bytes, frame_seq) atomically under the PNG cache lock."""
+        with self._png_lock:
+            return self._latest_png, self._frame_seq
+
+    def get_frame_seq(self) -> int:
+        """Return the monotonically increasing sequence number of the cached PNG frame."""
+        with self._png_lock:
+            return self._frame_seq
 
     def _sync_ai_suppression_for_page(self, page_id: str) -> None:
         page_cfg = self.renderer._pages_by_id.get(page_id)
@@ -927,11 +1027,12 @@ class DisplayRuntime:
     def set_brightness(self, percent: int) -> int:
         clamped = max(0, min(100, int(percent)))
         self.state.brightness = clamped
-        if self._screen is not None:
-            try:
-                self._screen.set_brightness(clamped)
-            except Exception:
-                self.disconnect_hardware()
+        with self._hw_op_lock:
+            if self._screen is not None:
+                try:
+                    self._screen.set_brightness(clamped)
+                except Exception:
+                    self.disconnect_hardware()
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
         return clamped
@@ -962,17 +1063,20 @@ class DisplayRuntime:
         if not _from_host_sleep and self._host_sleeping:
             self._power_before_host_sleep = bool(on)
         self.state.screen_on = bool(on)
-        if self._screen is not None:
-            try:
-                if self.state.screen_on:
-                    self._screen.screen_on()
-                    self._screen.set_brightness(self.state.brightness)
-                else:
-                    self._screen.set_brightness(0)
-                    self._screen.to_black()
-                    self._screen.screen_off()
-            except Exception:
-                self.disconnect_hardware()
+        if not self.state.screen_on:
+            self._clear_pending_frame()
+        with self._hw_op_lock:
+            if self._screen is not None:
+                try:
+                    if self.state.screen_on:
+                        self._screen.screen_on()
+                        self._screen.set_brightness(self.state.brightness)
+                    else:
+                        self._screen.set_brightness(0)
+                        self._screen.to_black()
+                        self._screen.screen_off()
+                except Exception:
+                    self.disconnect_hardware()
         if self.state.screen_on:
             self._power_on_event.set()
             self.render_once(push_hardware=self.state.hardware_connected, sample_system=False, force_full=True)

@@ -8,7 +8,7 @@ from PIL import Image
 
 from turing_screen.discovery import DetectedDevice
 from turing_screen.driver import TuringScreen
-from turing_screen.protocol import Command, Orientation
+from turing_screen.protocol import Command, Orientation, encode_bitmap_header, encode_command
 
 
 class _FakeSerial:
@@ -359,6 +359,7 @@ def test_to_black_blits_full_landscape_black_frame():
     with (
         patch("turing_screen.driver.find_device", return_value=fake_dev),
         patch("turing_screen.driver.serial.Serial", return_value=fake_serial),
+        patch("turing_screen.driver.time.sleep"),
     ):
         screen = TuringScreen(
             port="COM4",
@@ -370,12 +371,24 @@ def test_to_black_blits_full_landscape_black_frame():
         )
         screen.connect()
         screen.to_black()
-        assert len(fake_serial.writes[0]) == 6
-        assert fake_serial.writes[0][5] == Command.DISPLAY_BITMAP
-        assert b"".join(fake_serial.writes[1:]) == b"\x00" * (480 * 320 * 2)
+        assert fake_serial.writes[0] == encode_command(Command.TO_BLACK)
+        assert fake_serial.writes[1] == encode_bitmap_header(320, 0, 160, 320, fast=False)
+        assert b"".join(fake_serial.writes[2:]) == b"\x00" * (160 * 320 * 2)
 
         # Dirty-rect tracker must be reset so the next frame does a full blit.
         fake_serial.writes.clear()
         stats = screen.present(Image.new("RGB", (480, 320), (0, 0, 0)))
         assert stats.full_frame is True
         assert stats.bytes_sent == 6 + 480 * 320 * 2
+
+        # Portrait orientation clears the whole 320x480 panel with a single TO_BLACK command.
+        fake_serial.writes.clear()
+        screen.set_orientation(Orientation.PORTRAIT)
+        fake_serial.writes.clear()
+        screen.to_black()
+        assert fake_serial.writes == [encode_command(Command.TO_BLACK)]
+
+        fake_serial.writes.clear()
+        portrait_stats = screen.present(Image.new("RGB", (320, 480), (0, 0, 0)))
+        assert portrait_stats.full_frame is True
+        assert portrait_stats.bytes_sent == 6 + 320 * 480 * 2

@@ -6,8 +6,8 @@ import base64
 from contextlib import asynccontextmanager
 import io
 
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
@@ -172,7 +172,7 @@ _INDEX_HTML = """<!doctype html>
 <body>
   <div style="text-align:center">
     <h1>Turing 3.5&quot; Smart Screen · 虚拟屏预览与控制台</h1>
-    <div class="sub">480×320 实时画面同步（无真机也可完整预览排版与动画）</div>
+    <div class="sub">480×320 实时画面同步（无真机也可完整预览排版与动画） · <a href="/ipad" style="color:#38bdf8;text-decoration:none;">全屏 iPad 2 模式</a></div>
   </div>
 
   <div class="layout">
@@ -313,6 +313,362 @@ _INDEX_HTML = """<!doctype html>
 </html>
 """
 
+_KIOSK_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <meta name="apple-mobile-web-app-title" content="Turing HUD" />
+  <meta name="format-detection" content="telephone=no" />
+  <title>Turing HUD · Kiosk</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000000;
+      color: #e2e8f0;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: rgba(0, 0, 0, 0);
+      font-family: -apple-system, "Helvetica Neue", "PingFang SC", sans-serif;
+    }
+    #stage {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: #000000;
+      overflow: hidden;
+    }
+    #screen-img {
+      position: absolute;
+      display: block;
+      background: #000000;
+      border: 0;
+    }
+    #sleep-mask {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: #000000;
+      display: none;
+      z-index: 20;
+    }
+    #conn-banner {
+      position: fixed;
+      top: 12px;
+      left: 50%;
+      margin-left: -120px;
+      width: 240px;
+      text-align: center;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid #334155;
+      color: #fbbf24;
+      font-size: 13px;
+      display: none;
+      z-index: 30;
+    }
+    #hud-bar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 16px;
+      text-align: center;
+      display: none;
+      z-index: 25;
+    }
+    #hud-panel {
+      display: inline-block;
+      background: rgba(15, 23, 42, 0.90);
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 6px 8px;
+    }
+    .hud-btn {
+      display: inline-block;
+      margin: 4px 5px;
+      padding: 10px 16px;
+      font-size: 15px;
+      border-radius: 10px;
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      -webkit-appearance: none;
+    }
+    .hud-btn-warn {
+      background: #7c2d12;
+      border-color: #f59e0b;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <img id="screen-img" alt="Turing Screen" />
+  </div>
+  <div id="sleep-mask"></div>
+  <div id="conn-banner">连接中...</div>
+  <div id="hud-bar">
+    <div id="hud-panel">
+      <button type="button" class="hud-btn" data-url="/api/sd/page/next">切页</button>
+      <button type="button" class="hud-btn" data-url="/api/sd/ai/cycle">AI 轮切</button>
+      <button type="button" class="hud-btn" data-url="/api/sd/page/desk_home">主页</button>
+      <button type="button" class="hud-btn" data-url="/api/sd/overlay/clear">清插播</button>
+      <button type="button" class="hud-btn hud-btn-warn" data-url="/api/sd/power/toggle">亮/息屏</button>
+      <button type="button" class="hud-btn" data-action="refresh">刷新</button>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var imgEl = document.getElementById('screen-img');
+      var stageEl = document.getElementById('stage');
+      var sleepEl = document.getElementById('sleep-mask');
+      var connEl = document.getElementById('conn-banner');
+      var hudEl = document.getElementById('hud-bar');
+
+      function getParam(name) {
+        var search = window.location.search || '';
+        if (search.charAt(0) === '?') search = search.slice(1);
+        if (!search) return null;
+        var parts = search.split('&');
+        for (var i = 0; i < parts.length; i++) {
+          var pair = parts[i].split('=');
+          if (decodeURIComponent(pair[0] || '') === name) {
+            return decodeURIComponent((pair[1] || '').replace(/\\+/g, ' '));
+          }
+        }
+        return null;
+      }
+
+      var rawInterval = parseInt(getParam('interval') || '800', 10);
+      if (isNaN(rawInterval)) rawInterval = 800;
+      var pollMs = Math.max(300, Math.min(10000, rawInterval));
+
+      var rawReload = parseFloat(getParam('reload_hours') || '6');
+      if (isNaN(rawReload) || rawReload < 0) rawReload = 6;
+      var reloadMs = rawReload > 0 ? rawReload * 3600000 : 0;
+
+      var bootAt = Date.now();
+      var lastSeq = -1;
+      var hasFrame = false;
+      var screenOn = true;
+      var hudVisible = false;
+      var hudTimer = null;
+      var pollTimer = null;
+      var inFlight = false;
+      var failCount = 0;
+
+      function fitImage() {
+        var vw = window.innerWidth || document.documentElement.clientWidth || 1024;
+        var vh = window.innerHeight || document.documentElement.clientHeight || 768;
+        var nw = imgEl.naturalWidth || 480;
+        var nh = imgEl.naturalHeight || 320;
+        var ratio = nw / nh;
+        var w = vw;
+        var h = Math.round(w / ratio);
+        if (h > vh) {
+          h = vh;
+          w = Math.round(h * ratio);
+        }
+        imgEl.style.width = w + 'px';
+        imgEl.style.height = h + 'px';
+        imgEl.style.left = Math.round((vw - w) / 2) + 'px';
+        imgEl.style.top = Math.round((vh - h) / 2) + 'px';
+      }
+
+      function scheduleNext(delay) {
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = setTimeout(pollMeta, delay);
+      }
+
+      function showBanner(msg) {
+        connEl.textContent = msg;
+        connEl.style.display = 'block';
+      }
+
+      function hideBanner() {
+        connEl.style.display = 'none';
+      }
+
+      function resetHudTimer() {
+        if (hudTimer) clearTimeout(hudTimer);
+        hudTimer = setTimeout(function () {
+          hudVisible = false;
+          hudEl.style.display = 'none';
+        }, 6000);
+      }
+
+      function toggleHud() {
+        hudVisible = !hudVisible;
+        hudEl.style.display = hudVisible ? 'block' : 'none';
+        if (hudVisible) {
+          resetHudTimer();
+        } else if (hudTimer) {
+          clearTimeout(hudTimer);
+          hudTimer = null;
+        }
+      }
+
+      function handleFailure(msg) {
+        inFlight = false;
+        failCount += 1;
+        if (failCount >= 3) {
+          showBanner(msg || '连接已断开，重连中...');
+        }
+        scheduleNext(Math.min(5000, 1500 + failCount * 500));
+      }
+
+      function loadFrame(seq, forceNow) {
+        var loader = new Image();
+        loader.onload = function () {
+          loader.onload = null;
+          loader.onerror = null;
+          imgEl.src = loader.src;
+          lastSeq = seq;
+          hasFrame = true;
+          failCount = 0;
+          hideBanner();
+          fitImage();
+          inFlight = false;
+          scheduleNext(pollMs);
+        };
+        loader.onerror = function () {
+          loader.onload = null;
+          loader.onerror = null;
+          handleFailure('画面加载失败，重试中...');
+        };
+        var q = forceNow ? ('f=' + Date.now()) : ('seq=' + encodeURIComponent(String(seq)));
+        loader.src = '/preview/frame.png?' + q;
+      }
+
+      function pollMeta() {
+        if (inFlight) return;
+        inFlight = true;
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', '/api/frame/meta?t=' + Date.now(), true);
+        xhr.timeout = 4000;
+        xhr.onreadystatechange = function () {
+          if (xhr.readyState !== 4) return;
+          if (xhr.status === 200) {
+            var data;
+            try {
+              data = JSON.parse(xhr.responseText);
+            } catch (err) {
+              handleFailure('状态解析失败，重试中...');
+              return;
+            }
+            failCount = 0;
+            hideBanner();
+            screenOn = data.screen_on !== false;
+            sleepEl.style.display = screenOn ? 'none' : 'block';
+
+            if (reloadMs > 0 && (Date.now() - bootAt) >= reloadMs && screenOn && !hudVisible) {
+              window.location.reload();
+              return;
+            }
+
+            var seq = typeof data.frame_seq === 'number' ? data.frame_seq : 0;
+            if (screenOn && (!hasFrame || seq !== lastSeq)) {
+              loadFrame(seq, false);
+              return;
+            }
+            inFlight = false;
+            scheduleNext(screenOn ? pollMs : Math.max(pollMs, 2500));
+          } else {
+            handleFailure('连接异常 (' + xhr.status + ')，重连中...');
+          }
+        };
+        xhr.ontimeout = function () {
+          handleFailure('请求超时，重连中...');
+        };
+        xhr.onerror = function () {
+          handleFailure('连接已断开，重连中...');
+        };
+        xhr.send(null);
+      }
+
+      function sendAction(url) {
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', url + (url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now(), true);
+        xhr.timeout = 4000;
+        xhr.onreadystatechange = function () {
+          if (xhr.readyState !== 4) return;
+          if (!inFlight) {
+            scheduleNext(80);
+          }
+        };
+        xhr.send(null);
+      }
+
+      stageEl.onclick = function () {
+        toggleHud();
+      };
+      sleepEl.onclick = function () {
+        toggleHud();
+      };
+      hudEl.onclick = function (e) {
+        if (e && e.stopPropagation) e.stopPropagation();
+        var target = e ? (e.target || e.srcElement) : null;
+        if (!target) return;
+        var actionUrl = target.getAttribute ? target.getAttribute('data-url') : null;
+        var actionType = target.getAttribute ? target.getAttribute('data-action') : null;
+        if (actionType === 'refresh') {
+          resetHudTimer();
+          if (pollTimer) clearTimeout(pollTimer);
+          if (!inFlight) {
+            inFlight = true;
+            loadFrame(lastSeq, true);
+          }
+          return;
+        }
+        if (actionUrl) {
+          resetHudTimer();
+          sendAction(actionUrl);
+        }
+      };
+
+      window.onresize = fitImage;
+      window.addEventListener('orientationchange', fitImage, false);
+      imgEl.onload = fitImage;
+      fitImage();
+      pollMeta();
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
+def _build_frame_response(runtime: DisplayRuntime, request: Request) -> Response:
+    png, seq = runtime.get_latest_frame()
+    etag = f'"f-{seq}"'
+    headers = {
+        "Cache-Control": "no-cache",
+        "ETag": etag,
+        "X-Frame-Seq": str(seq),
+    }
+    inm = request.headers.get("if-none-match", "")
+    if inm:
+        candidates = [tag.strip() for tag in inm.split(",") if tag.strip()]
+        if etag in candidates or f"W/{etag}" in candidates or "*" in candidates:
+            return Response(status_code=304, headers=headers)
+    return Response(content=png, media_type="image/png", headers=headers)
+
+
+def _status_payload(runtime: DisplayRuntime) -> dict[str, object]:
+    payload = runtime.state.snapshot_status()
+    payload["frame_seq"] = runtime.get_frame_seq()
+    return payload
+
 
 def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAPI:
     """Create FastAPI preview application bound to DisplayRuntime."""
@@ -345,18 +701,29 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     def index() -> HTMLResponse:
         return HTMLResponse(_INDEX_HTML)
 
-    @app.get("/preview/frame.png")
-    def get_frame() -> Response:
-        png = runtime.get_latest_png()
-        return Response(
-            content=png,
-            media_type="image/png",
+    @app.get("/ipad", response_class=HTMLResponse)
+    def ipad() -> HTMLResponse:
+        return HTMLResponse(_KIOSK_HTML)
+
+    @app.get("/api/frame/meta")
+    def get_frame_meta() -> JSONResponse:
+        return JSONResponse(
+            {
+                "frame_seq": runtime.get_frame_seq(),
+                "screen_on": runtime.state.screen_on,
+                "active_page_id": runtime.state.active_page_id,
+                "overlay_active": runtime.state.get_active_overlay() is not None,
+            },
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/preview/frame.png")
+    def get_frame(request: Request) -> Response:
+        return _build_frame_response(runtime, request)
+
     @app.get("/preview/status")
     def get_status() -> dict[str, object]:
-        return runtime.state.snapshot_status()
+        return _status_payload(runtime)
 
     @app.post("/preview/page")
     def set_page(req: PageRequest) -> dict[str, str]:
@@ -395,15 +762,11 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
 
     @app.get("/api/status")
     def api_status() -> dict[str, object]:
-        return runtime.state.snapshot_status()
+        return _status_payload(runtime)
 
     @app.get("/api/frame.png")
-    def api_frame() -> Response:
-        return Response(
-            content=runtime.get_latest_png(),
-            media_type="image/png",
-            headers={"Cache-Control": "no-store"},
-        )
+    def api_frame(request: Request) -> Response:
+        return _build_frame_response(runtime, request)
 
     @app.post("/api/notify")
     def api_notify(req: NoticeRequest) -> dict[str, bool]:

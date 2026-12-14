@@ -2,6 +2,7 @@
 
 import base64
 import io
+import threading
 import time
 from unittest.mock import MagicMock
 
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from turing_screen.app import DisplayRuntime
+from turing_screen.driver import PresentStats
 from turing_screen.preview import create_app
 from turing_screen.renderer.config import DEFAULT_CONFIG_PATH, load_config
 from turing_screen.state import MediaPlaybackState
@@ -490,3 +492,200 @@ def test_runtime_skips_png_reencode_and_system_metrics_when_unneeded():
     rt.render_once(push_hardware=False, sample_system=False, now=datetime(2026, 12, 14, 15, 21, 0))
     png3 = rt.get_latest_png()
     assert png3 != png1
+
+
+def test_latest_slot_presenter_drops_stale_frames_and_preserves_force_full():
+    class _ControllableScreen:
+        def __init__(self) -> None:
+            self.presented: list[tuple[bytes, bool]] = []
+            self.calls: list[str] = []
+            self.first_entered = threading.Event()
+            self.release_first = threading.Event()
+            self.block_next_entered = threading.Event()
+            self.release_next = threading.Event()
+            self.block_first = True
+            self.block_second = False
+
+        def present(self, img: Image.Image, force_full: bool = False) -> PresentStats:
+            if self.block_first:
+                self.block_first = False
+                self.first_entered.set()
+                assert self.release_first.wait(timeout=3.0)
+            elif self.block_second:
+                self.block_second = False
+                self.block_next_entered.set()
+                assert self.release_next.wait(timeout=3.0)
+            self.presented.append((img.tobytes(), force_full))
+            return PresentStats(rects=1, bytes_sent=100, elapsed_ms=1.0, full_frame=force_full)
+
+        def set_brightness(self, percent: int) -> None:
+            self.calls.append("set_brightness")
+
+        def to_black(self) -> None:
+            self.calls.append("to_black")
+
+        def screen_off(self) -> None:
+            self.calls.append("screen_off")
+
+        def screen_on(self) -> None:
+            self.calls.append("screen_on")
+
+        def close(self) -> None:
+            self.calls.append("close")
+
+    rt = DisplayRuntime(
+        config=load_config(DEFAULT_CONFIG_PATH),
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_sleep_sync=False,
+    )
+    fake_screen = _ControllableScreen()
+    rt._screen = fake_screen
+    rt.state.hardware_connected = True
+
+    try:
+        rt.start()
+        assert fake_screen.first_entered.wait(timeout=2.0)
+
+        t0 = time.monotonic()
+        rt.state.set_page("event_feed")
+        rt.render_once(push_hardware=True, sample_system=False, force_full=True)
+        rt.state.set_page("night_clock")
+        frame3 = rt.render_once(push_hardware=True, sample_system=False, force_full=False)
+        assert (time.monotonic() - t0) < 0.5
+
+        fake_screen.release_first.set()
+        assert rt.wait_for_present(timeout=3.0) is True
+
+        assert len(fake_screen.presented) == 2
+        assert fake_screen.presented[1][1] is True
+        assert fake_screen.presented[1][0] == frame3.tobytes()
+
+        # Power off clears any queued frame while waiting on active present
+        presented_before = len(fake_screen.presented)
+        fake_screen.block_second = True
+        rt.render_once(push_hardware=True, sample_system=False)
+        assert fake_screen.block_next_entered.wait(timeout=2.0)
+
+        rt.state.set_page("desk_home")
+        rt.render_once(push_hardware=True, sample_system=False)
+
+        power_thread = threading.Thread(target=lambda: rt.set_power(False), daemon=True)
+        power_thread.start()
+        time.sleep(0.05)
+        fake_screen.release_next.set()
+        power_thread.join(timeout=3.0)
+        assert rt.wait_for_present(timeout=3.0) is True
+
+        assert len(fake_screen.presented) == presented_before + 1
+        assert fake_screen.calls[-3:] == ["set_brightness", "to_black", "screen_off"]
+    finally:
+        fake_screen.release_first.set()
+        fake_screen.release_next.set()
+        rt.stop()
+
+
+def test_kiosk_page_and_frame_seq_etag_caching():
+    import re
+    from datetime import datetime
+
+    rt = DisplayRuntime(
+        config=load_config(DEFAULT_CONFIG_PATH),
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_sleep_sync=False,
+    )
+    app = create_app(rt, manage_lifecycle=False)
+    client = TestClient(app)
+
+    # 1. /ipad renders pure ES5 & iOS 9.3.5 Safari compatible markup/styles
+    resp_ipad = client.get("/ipad")
+    assert resp_ipad.status_code == 200
+    assert client.get("/kiosk").status_code == 404
+    html = resp_ipad.text
+    assert "apple-mobile-web-app-capable" in html
+    assert "/api/frame/meta" in html
+    assert "/preview/frame.png" in html
+
+    script_match = re.search(r"<script>([\s\S]*?)</script>", html)
+    assert script_match is not None
+    script_body = script_match.group(1)
+    for banned in (
+        r"\bconst\b",
+        r"\blet\b",
+        r"=>",
+        r"`",
+        r"\basync\b",
+        r"\bawait\b",
+        r"\bfetch\s*\(",
+        r"\bURLSearchParams\b",
+        r"\bPromise\b",
+        r"\bclass\b",
+    ):
+        assert re.search(banned, script_body) is None, f"Disallowed ES6+ token in kiosk script: {banned}"
+
+    style_match = re.search(r"<style>([\s\S]*?)</style>", html)
+    assert style_match is not None
+    style_body = style_match.group(1)
+    assert re.search(r"display\s*:\s*grid", style_body) is None
+    assert re.search(r"\bgap\s*:", style_body) is None
+
+    # 2. frame_seq exposed in /api/status, /preview/status, /api/frame/meta
+    meta1 = client.get("/api/frame/meta")
+    assert meta1.status_code == 200
+    assert meta1.headers.get("cache-control") == "no-store"
+    meta_json = meta1.json()
+    seq1 = meta_json["frame_seq"]
+    assert isinstance(seq1, int) and seq1 >= 1
+    assert meta_json["screen_on"] is True
+    assert meta_json["active_page_id"] == "desk_home"
+    assert meta_json["overlay_active"] is False
+    assert client.get("/api/status").json()["frame_seq"] == seq1
+    assert client.get("/preview/status").json()["frame_seq"] == seq1
+
+    # 3. Same frame keeps frame_seq unchanged; changed frame increments by 1
+    fixed_dt = datetime(2026, 12, 14, 15, 20, 0)
+    rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+    seq_after_dt1 = rt.get_frame_seq()
+    rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+    assert rt.get_frame_seq() == seq_after_dt1
+
+    rt.render_once(push_hardware=False, sample_system=False, now=datetime(2026, 12, 14, 15, 21, 0))
+    seq2 = rt.get_frame_seq()
+    assert seq2 == seq_after_dt1 + 1
+
+    # 4. ETag / X-Frame-Seq / 304 Not Modified behavior on /preview/frame.png & /api/frame.png
+    expected_etag = f'"f-{seq2}"'
+    for endpoint in ("/preview/frame.png", "/api/frame.png"):
+        r_full = client.get(endpoint)
+        assert r_full.status_code == 200
+        assert r_full.headers["etag"] == expected_etag
+        assert r_full.headers["x-frame-seq"] == str(seq2)
+        assert r_full.headers["cache-control"] == "no-cache"
+        assert len(r_full.content) > 0
+
+        r_304 = client.get(endpoint, headers={"If-None-Match": expected_etag})
+        assert r_304.status_code == 304
+        assert r_304.content == b""
+        assert r_304.headers["etag"] == expected_etag
+        assert r_304.headers["x-frame-seq"] == str(seq2)
+
+        r_304_weak = client.get(endpoint, headers={"If-None-Match": f"W/{expected_etag}"})
+        assert r_304_weak.status_code == 304
+        assert r_304_weak.content == b""
+
+    # 5. Stale If-None-Match returns 200 after a page switch renders a new frame
+    assert client.post("/preview/page", json={"page_id": "event_feed"}).status_code == 200
+    seq3 = rt.get_frame_seq()
+    assert seq3 == seq2 + 1
+    r_updated = client.get("/preview/frame.png", headers={"If-None-Match": expected_etag})
+    assert r_updated.status_code == 200
+    assert r_updated.headers["etag"] == f'"f-{seq3}"'
+    assert r_updated.headers["x-frame-seq"] == str(seq3)
+    assert len(r_updated.content) > 0

@@ -17,6 +17,7 @@ from .discovery import TURING_PID, TURING_VID, DetectedDevice, find_device
 from .framebuffer import DirtyRect, DirtyRectTracker, merge_dirty_rects
 from .protocol import (
     DEFAULT_BAUDRATE,
+    NATIVE_WIDTH,
     Command,
     Orientation,
     encode_bitmap_header,
@@ -409,16 +410,20 @@ class TuringScreen:
             self._tracker.reset()
 
     def to_black(self) -> None:
-        """Clear the entire screen to black using a full-frame bitmap blit.
+        """Clear the entire screen to black via hardware TO_BLACK + landscape strip patch.
 
-        Hardware opcode `Command.TO_BLACK` (103) only clears a 320x320 square in
-        landscape mode on Turing 3.5" Rev A/V2 firmware, leaving the rightmost
-        160px uncleared. Blitting a full 480x320 solid black frame guarantees the
-        entire panel is cleared.
+        Hardware opcode `Command.TO_BLACK` (103) instantaneously clears the native
+        320x480 panel in portrait mode, or the leftmost 320x320 square in landscape
+        mode (`480x320`) on Turing 3.5" Rev A/V2 firmware. In landscape orientations
+        we follow `TO_BLACK` with a 160x320 black `DISPLAY_BITMAP` patch at x=320
+        (102,400 B, ~3x faster than blitting a full 480x320 black frame).
         """
         with self._lock:
-            img = Image.new("RGB", self.dimensions, (0, 0, 0))
-            self.present(img, force_full=True)
+            width, height = self.dimensions
+            self._send_command(Command.TO_BLACK, sleep_after=0.02)
+            if width > NATIVE_WIDTH:
+                strip = Image.new("RGB", (width - NATIVE_WIDTH, height), (0, 0, 0))
+                self.blit_region(strip, x=NATIVE_WIDTH, y=0)
             self._tracker.reset()
 
     def clear(self, color: tuple[int, int, int] = (0, 0, 0)) -> None:
