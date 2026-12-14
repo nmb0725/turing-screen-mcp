@@ -48,6 +48,16 @@ def _format_rate_kbps(kbps: float) -> str:
     return f"{kbps:.1f} KB/s"
 
 
+def _format_power_w(raw: str) -> str | None:
+    try:
+        watts = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if watts >= 1000.0:
+        return f"{watts / 1000.0:.1f}kw"
+    return f"{watts:.0f}w"
+
+
 def _metric_color(percent: float, theme) -> tuple[int, int, int]:
     if percent >= 85.0:
         return parse_color(theme.danger)
@@ -142,14 +152,14 @@ class PageRenderer:
             ):
                 return self._render_ai_hud_page(page, state, dt, width, height)
             if state.media_auto_active and not state.media_auto_suppressed and self.config.media.auto_switch:
-                return self._render_now_playing_page(page, state, dt, width, height, auto_mode=True)
+                return self._render_now_playing_page(page, state, dt, width, height)
             return self._render_desk_home_page(page, state, dt, width, height)
         if page.type == "ai_hud":
             return self._render_ai_hud_page(page, state, dt, width, height)
         if page.type == "event_feed":
             return self._render_event_feed_page(page, state, dt, width, height)
         if page.type == "now_playing":
-            return self._render_now_playing_page(page, state, dt, width, height, auto_mode=False)
+            return self._render_now_playing_page(page, state, dt, width, height)
         if page.type == "overview":
             return self._render_overview_page(page, state, dt, width, height)
         if page.type == "homelab":
@@ -396,7 +406,7 @@ class PageRenderer:
 
         cards = [
             ("树莓派 CPU", f"{state.get_sensor_str('pi_temp', '--')}°C", f"系统盘已用 {state.get_sensor_str('pi_disk', '--')}", parse_color(theme.ok)),
-            ("R3D 路由温度", f"{state.get_sensor_str('r3d_temp', '--')}°C", "XiaoQiang CPU", parse_color(theme.danger)),
+            ("R3D NAS 温度", f"{state.get_sensor_str('r3d_temp', '--')}°C", "NAS CPU", parse_color(theme.danger)),
             ("GCP 已用流量", f"{state.get_sensor_str('gcp_used', '--')} GB", f"剩余配额 {state.get_sensor_str('gcp_remain', '--')} GB", parse_color(theme.accent)),
             ("弱电箱温度", f"{state.get_sensor_str('rack_temp', '--')}°C", f"门外插座 {state.get_sensor_str('door_power', '--')} W", parse_color(theme.warn)),
         ]
@@ -1234,49 +1244,38 @@ class PageRenderer:
 
         washer = state.get_sensor_str("washer_left", "--").strip()
         if washer not in ("--", "", "待机", "0", "0:00", "unavailable", "unknown"):
-            washer_name = state.get_sensor_label("washer_left", "洗衣机")
-            alerts.append((f"{washer_name} · 剩 {washer}", "info", theme.accent))
+            alerts.append((f"洗衣{washer}", "info", theme.accent))
 
-        for key, fallback_name in (
-            ("rack_fan", "弱电风扇"),
-            ("soup_cooker", "煲汤插座"),
+        for key, short_name in (
+            ("rack_fan", "弱扇"),
+            ("soup_cooker", "煲"),
         ):
             if state.get_sensor_str(key, "").strip().lower() == "on":
-                dev_name = state.get_sensor_label(key, fallback_name)
-                alerts.append((f"{dev_name} · 开启中", "warn", theme.warn))
+                alerts.append((short_name, "warn", theme.warn))
 
-        active_blanket_names: list[str] = []
-        for b_key in ("blanket_main", "blanket_plug"):
+        for b_key, short_name in (("blanket_main", "主毯"), ("blanket_plug", "子毯")):
             if state.get_sensor_str(b_key, "").strip().lower() == "on":
-                b_name = state.get_sensor_label(b_key, "电热毯")
-                if b_name not in active_blanket_names:
-                    active_blanket_names.append(b_name)
-        for b_name in active_blanket_names:
-            alerts.append((f"{b_name} · 开启中", "warn", theme.warn))
+                alerts.append((short_name, "warn", theme.warn))
 
         if state.get_sensor_str("door_plug", "").strip().lower() == "on":
-            door_name = state.get_sensor_label("door_plug", "门外插座")
-            alerts.append((f"{door_name} · 开启中", "info", theme.accent))
+            power_txt = _format_power_w(state.get_sensor_str("door_power", ""))
+            alerts.append((f"门外{power_txt}" if power_txt else "门外", "info", theme.accent))
 
         dry_hum = self._parse_float_safe(state.get_sensor_str("drybox_hum", ""))
         if dry_hum is not None and dry_hum > 60.0:
-            dry_name = state.get_sensor_label("drybox_hum", "干燥箱")
-            alerts.append((f"{dry_name}偏湿 {dry_hum:.0f}%", "warn", theme.warn))
+            alerts.append(("干燥箱湿", "warn", theme.warn))
 
         rack_temp = self._parse_float_safe(state.get_sensor_str("rack_temp", ""))
         if rack_temp is not None and rack_temp > 35.0:
-            rack_name = state.get_sensor_label("rack_temp", "弱电箱")
-            alerts.append((f"{rack_name}高温 {rack_temp:.1f}°", "danger", theme.danger))
+            alerts.append(("弱电高温", "danger", theme.danger))
 
         r3d_temp = self._parse_float_safe(state.get_sensor_str("r3d_temp", ""))
         if r3d_temp is not None and r3d_temp > 65.0:
-            r3d_name = state.get_sensor_label("r3d_temp", "R3D")
-            alerts.append((f"{r3d_name} 高温 {r3d_temp:.0f}°", "danger", theme.danger))
+            alerts.append(("R3D高温", "danger", theme.danger))
 
         pi_temp = self._parse_float_safe(state.get_sensor_str("pi_temp", ""))
         if pi_temp is not None and pi_temp > 70.0:
-            pi_name = state.get_sensor_label("pi_temp", "树莓派")
-            alerts.append((f"{pi_name}高温 {pi_temp:.1f}°", "danger", theme.danger))
+            alerts.append(("树莓高温", "danger", theme.danger))
 
         return alerts
 
@@ -1728,7 +1727,6 @@ class PageRenderer:
         dt: datetime,
         width: int,
         height: int,
-        auto_mode: bool = False,
     ) -> Image.Image:
         theme = self.config.theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
@@ -1820,8 +1818,7 @@ class PageRenderer:
 
             dot_col = "#EF4444" if media.is_playing else theme.warn
             src = media.source or "网易云音乐"
-            prefix = "自动切入 · " if auto_mode else ""
-            tag_text = f"{prefix}{'正在播放' if media.is_playing else '已暂停'} · {src}"
+            tag_text = f"{'正在播放' if media.is_playing else '已暂停'} · {src}"
             tag_col = "#FCA5A5" if media.is_playing else "#FDE68A"
             max_right_w = float((width - 26) - 208)
             f_tag = get_font(15, bold=True)

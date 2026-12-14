@@ -1,0 +1,264 @@
+"""Tests for persisted runtime settings and their live application."""
+
+from __future__ import annotations
+
+import io
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from turing_screen.app import DisplayRuntime
+from turing_screen.preview import create_app
+from turing_screen.renderer.config import (
+    DEFAULT_CONFIG_PATH,
+    load_config,
+    update_yaml_config_file,
+    update_yaml_config_text,
+)
+
+
+_BASE_CONFIG = """display:
+  port: auto
+  transport: auto  # transport comment
+  orientation: reverse_landscape
+  brightness: 25  # keep brightness comment
+  mirror: false
+  invert: false
+  refresh_interval_sec: 30.0
+  auto_rotate: false
+  rotate_interval_sec: 15.0
+
+media:
+  enabled: true
+  auto_switch: true
+  poll_interval_sec: 4.0
+  return_delay_sec: 15.0
+
+ai_hud:
+  enabled: true
+  auto_switch: true
+  poll_interval_sec: 3.0
+  idle_return_sec: 90.0
+
+pages:
+  - id: desk_home
+    title: "桌面主屏"
+    type: desk_home
+"""
+
+
+def test_update_yaml_text_preserves_comments_and_adds_sections():
+    updated = update_yaml_config_text(
+        _BASE_CONFIG,
+        {
+            ("display", "brightness"): 42,
+            ("display", "to_black_patch"): True,
+            ("display", "streamdeck_auto_wake"): False,
+            ("display", "ipad_enabled"): True,
+            ("media", "auto_switch"): False,
+            ("media", "return_delay_sec"): 25.0,
+            ("ai_hud", "auto_switch"): True,
+            ("ai_hud", "idle_return_sec"): 120.0,
+            ("camera", "auto_overlay"): False,
+            ("camera", "duration_sec"): 35.0,
+            ("notice", "duration_sec"): 18.0,
+        },
+    )
+    assert "# keep brightness comment" in updated
+    assert "# transport comment" in updated
+    assert "brightness: 42" in updated
+    assert "to_black_patch: true" in updated
+    assert "streamdeck_auto_wake: false" in updated
+    assert "camera:" in updated
+    assert "auto_overlay: false" in updated
+    assert "notice:" in updated
+    assert "duration_sec: 18.0" in updated
+
+
+def test_settings_api_persists_and_applies_live(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(_BASE_CONFIG, encoding="utf-8")
+    cfg = load_config(cfg_path)
+    runtime = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=False,
+    )
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+
+    initial = client.get("/api/settings").json()["settings"]
+    assert initial == {
+        "stream_auto_wake": True,
+        "to_black_patch": True,
+        "brightness": 25,
+        "ipad_enabled": True,
+        "media_auto_switch": True,
+        "media_return_delay_sec": 15,
+        "camera_auto_overlay": True,
+        "camera_overlay_duration_sec": 20,
+        "ai_hud_auto_switch": True,
+        "ai_hud_idle_return_sec": 90,
+        "notice_duration_sec": 10,
+    }
+
+    resp = client.post(
+        "/api/settings",
+        json={
+            "stream_auto_wake": False,
+            "to_black_patch": False,
+            "brightness": 42,
+            "ipad_enabled": False,
+            "media_auto_switch": False,
+            "media_return_delay_sec": 25,
+            "camera_auto_overlay": False,
+            "camera_overlay_duration_sec": 35,
+            "ai_hud_auto_switch": False,
+            "ai_hud_idle_return_sec": 120,
+            "notice_duration_sec": 18,
+        },
+    )
+    assert resp.status_code == 200
+    saved = resp.json()["settings"]
+    assert saved["brightness"] == 42
+    assert saved["to_black_patch"] is False
+    assert saved["media_auto_switch"] is False
+    assert saved["camera_overlay_duration_sec"] == 35
+    assert saved["notice_duration_sec"] == 18
+
+    # Live runtime config + current brightness applied
+    assert runtime.config.display.brightness == 42
+    assert runtime.config.display.to_black_patch is False
+    assert runtime.config.display.streamdeck_auto_wake is False
+    assert runtime.config.display.ipad_enabled is False
+    assert runtime.config.media.return_delay_sec == 25.0
+    assert runtime.config.camera.duration_sec == 35.0
+    assert runtime.config.ai_hud.idle_return_sec == 120.0
+    assert runtime.config.notice.duration_sec == 18.0
+    assert runtime.state.brightness == 42
+
+    # Persisted to YAML and reloadable
+    assert "# keep brightness comment" in cfg_path.read_text(encoding="utf-8")
+    reloaded = load_config(cfg_path)
+    assert reloaded.display.brightness == 42
+    assert reloaded.display.to_black_patch is False
+    assert reloaded.display.streamdeck_auto_wake is False
+    assert reloaded.display.ipad_enabled is False
+    assert reloaded.media.auto_switch is False
+    assert reloaded.media.return_delay_sec == 25.0
+    assert reloaded.camera.auto_overlay is False
+    assert reloaded.camera.duration_sec == 35.0
+    assert reloaded.ai_hud.auto_switch is False
+    assert reloaded.ai_hud.idle_return_sec == 120.0
+    assert reloaded.notice.duration_sec == 18.0
+
+    # iPad page toggle takes effect immediately
+    assert client.get("/ipad").status_code == 404
+
+    # Notice default duration comes from config
+    runtime.show_notice("提醒", "测试内容")
+    overlay = runtime.state.get_active_overlay()
+    assert overlay is not None and overlay.duration_sec == 18.0
+    runtime.clear_overlay()
+
+    # Automatic camera overlay respects the toggle and configured duration
+    runtime.config.camera.auto_overlay = False
+    res_disabled = runtime.show_ha_camera_snapshot(
+        entity_id="camera.front_door_n1", async_fetch=False, automatic=True
+    )
+    assert res_disabled["action"] == "disabled"
+    assert runtime.state.get_active_overlay() is None
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36), (20, 80, 140)).save(buf, format="JPEG")
+    mock_collector = MagicMock()
+    mock_collector.fetch_camera_snapshot.return_value = buf.getvalue()
+    runtime._ha_collector = mock_collector
+
+    runtime.config.camera.auto_overlay = True
+    res_shown = runtime.show_ha_camera_snapshot(
+        entity_id="camera.front_door_n1",
+        duration_sec=99.0,
+        async_fetch=False,
+        automatic=True,
+    )
+    assert res_shown["action"] == "shown"
+    remaining = runtime.state.get_overlay_remaining_sec()
+    assert remaining is not None and 30.0 < remaining <= 36.0
+
+
+def test_update_yaml_edge_cases_and_seed_from(tmp_path):
+    edge_yaml = """display:
+  brightness: 25  # keep "outer" # comment
+  nested:
+    brightness: 99
+    keep_me: "value # inside quotes"
+
+camera: {}  # empty map
+"""
+    updated = update_yaml_config_text(
+        edge_yaml,
+        {
+            ("display", "brightness"): 60,
+            ("display", "keep_me"): "abc # still quoted",
+            ("camera", "auto_overlay"): False,
+        },
+    )
+    assert "  brightness: 60  # keep \"outer\" # comment" in updated
+    # Nested subkey with the same name must stay untouched
+    assert "    brightness: 99" in updated
+    assert "camera:" in updated and "camera: {}" not in updated
+    assert "  auto_overlay: false" in updated
+    assert "# empty map" in updated
+
+    # First-time bootstrap from default_pages.yaml keeps orientation, pages, theme, refresh_interval_sec
+    new_cfg = tmp_path / "config.yaml"
+    update_yaml_config_file(
+        new_cfg,
+        {("display", "brightness"): 33},
+        seed_from=DEFAULT_CONFIG_PATH,
+    )
+    loaded = load_config(new_cfg)
+    assert loaded.display.brightness == 33
+    assert loaded.display.orientation.name == "REVERSE_LANDSCAPE"
+    assert loaded.display.refresh_interval_sec >= 1.0
+    assert any(p.id == "desk_home" for p in loaded.pages)
+
+
+def test_settings_live_wake_and_screen_off_brightness_guard(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(_BASE_CONFIG, encoding="utf-8")
+    cfg = load_config(cfg_path)
+    runtime = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=False,
+    )
+    mock_screen = MagicMock()
+    runtime._screen = mock_screen
+    runtime.state.hardware_connected = True
+    runtime.set_power(False)
+    mock_screen.reset_mock()
+
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+    runtime._wake_event.clear()
+
+    resp = client.post(
+        "/api/settings",
+        json={"brightness": 55, "media_auto_switch": False, "ai_hud_auto_switch": False},
+    )
+    assert resp.status_code == 200
+    assert runtime.state.brightness == 55
+    assert runtime.state.screen_on is False
+    # Screen is OFF: hardware brightness / present must NOT be triggered
+    mock_screen.set_brightness.assert_not_called()
+    mock_screen.present.assert_not_called()
+    assert runtime._wake_event.is_set() is True

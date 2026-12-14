@@ -29,6 +29,16 @@ def test_virtual_preview_and_public_api_endpoints():
     assert resp_home.status_code == 200
     assert "虚拟屏预览" in resp_home.text
 
+    resp_settings = client.get("/settings")
+    assert resp_settings.status_code == 200
+    assert "功能设置" in resp_settings.text
+    assert "音乐播放自动插屏" in resp_settings.text
+    assert "摄像头自动插屏" in resp_settings.text
+    assert "AI HUD 自动插屏" in resp_settings.text
+    assert "iPad 页面功能" in resp_settings.text
+    assert "息屏硬件快清" in resp_settings.text
+    assert "系统通知默认时长" in resp_settings.text
+
     resp_png = client.get("/preview/frame.png")
     assert resp_png.status_code == 200
     assert resp_png.headers["content-type"] == "image/png"
@@ -612,6 +622,7 @@ def test_kiosk_page_and_frame_seq_etag_caching():
     assert "apple-mobile-web-app-capable" in html
     assert "/api/frame/meta" in html
     assert "/preview/frame.png" in html
+    assert "frame_epoch" in html
 
     script_match = re.search(r"<script>([\s\S]*?)</script>", html)
     assert script_match is not None
@@ -643,11 +654,15 @@ def test_kiosk_page_and_frame_seq_etag_caching():
     meta_json = meta1.json()
     seq1 = meta_json["frame_seq"]
     assert isinstance(seq1, int) and seq1 >= 1
+    epoch1 = meta_json["frame_epoch"]
+    assert isinstance(epoch1, str) and len(epoch1) > 0
     assert meta_json["screen_on"] is True
     assert meta_json["active_page_id"] == "desk_home"
     assert meta_json["overlay_active"] is False
     assert client.get("/api/status").json()["frame_seq"] == seq1
+    assert client.get("/api/status").json()["frame_epoch"] == epoch1
     assert client.get("/preview/status").json()["frame_seq"] == seq1
+    assert client.get("/preview/status").json()["frame_epoch"] == epoch1
 
     # 3. Same frame keeps frame_seq unchanged; changed frame increments by 1
     fixed_dt = datetime(2026, 12, 14, 15, 20, 0)
@@ -661,12 +676,13 @@ def test_kiosk_page_and_frame_seq_etag_caching():
     assert seq2 == seq_after_dt1 + 1
 
     # 4. ETag / X-Frame-Seq / 304 Not Modified behavior on /preview/frame.png & /api/frame.png
-    expected_etag = f'"f-{seq2}"'
+    expected_etag = f'"f-{epoch1}-{seq2}"'
     for endpoint in ("/preview/frame.png", "/api/frame.png"):
         r_full = client.get(endpoint)
         assert r_full.status_code == 200
         assert r_full.headers["etag"] == expected_etag
         assert r_full.headers["x-frame-seq"] == str(seq2)
+        assert r_full.headers["x-frame-epoch"] == epoch1
         assert r_full.headers["cache-control"] == "no-cache"
         assert len(r_full.content) > 0
 
@@ -674,6 +690,7 @@ def test_kiosk_page_and_frame_seq_etag_caching():
         assert r_304.status_code == 304
         assert r_304.content == b""
         assert r_304.headers["etag"] == expected_etag
+        assert r_304.headers["x-frame-epoch"] == epoch1
         assert r_304.headers["x-frame-seq"] == str(seq2)
 
         r_304_weak = client.get(endpoint, headers={"If-None-Match": f"W/{expected_etag}"})
@@ -686,6 +703,26 @@ def test_kiosk_page_and_frame_seq_etag_caching():
     assert seq3 == seq2 + 1
     r_updated = client.get("/preview/frame.png", headers={"If-None-Match": expected_etag})
     assert r_updated.status_code == 200
-    assert r_updated.headers["etag"] == f'"f-{seq3}"'
+    assert r_updated.headers["etag"] == f'"f-{epoch1}-{seq3}"'
     assert r_updated.headers["x-frame-seq"] == str(seq3)
     assert len(r_updated.content) > 0
+
+    # 6. A new runtime (service restart) reuses seq starting from 1, but must use a
+    #    different cache epoch so stale iPad-cached frames/ETags can never validate.
+    rt2 = DisplayRuntime(
+        config=load_config(DEFAULT_CONFIG_PATH),
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_sleep_sync=False,
+    )
+    app2 = create_app(rt2, manage_lifecycle=False)
+    client2 = TestClient(app2)
+    meta2 = client2.get("/api/frame/meta").json()
+    epoch2 = meta2["frame_epoch"]
+    assert epoch2 != epoch1
+    r_restarted = client2.get("/preview/frame.png", headers={"If-None-Match": expected_etag})
+    assert r_restarted.status_code == 200
+    assert epoch2 in r_restarted.headers["etag"]

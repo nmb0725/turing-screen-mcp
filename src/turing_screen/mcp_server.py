@@ -26,7 +26,9 @@ if TYPE_CHECKING:
 class ScreenBackend(Protocol):
     """Abstraction shared by in-process runtime and HTTP API proxy backends."""
 
-    def show_notice(self, title: str, body: str, level: str = "info", duration_sec: float = 10.0) -> dict[str, Any]: ...
+    def show_notice(
+        self, title: str, body: str, level: str = "info", duration_sec: float | None = None
+    ) -> dict[str, Any]: ...
 
     def render_card(
         self,
@@ -88,7 +90,9 @@ class LocalRuntimeBackend:
     def __init__(self, runtime: DisplayRuntime) -> None:
         self.runtime = runtime
 
-    def show_notice(self, title: str, body: str, level: str = "info", duration_sec: float = 10.0) -> dict[str, Any]:
+    def show_notice(
+        self, title: str, body: str, level: str = "info", duration_sec: float | None = None
+    ) -> dict[str, Any]:
         self.runtime.show_notice(title=title, body=body, level=level, duration_sec=duration_sec)
         return {"ok": True}
 
@@ -220,7 +224,9 @@ class HttpApiBackend:
             resp.raise_for_status()
             return resp.json()
 
-    def show_notice(self, title: str, body: str, level: str = "info", duration_sec: float = 10.0) -> dict[str, Any]:
+    def show_notice(
+        self, title: str, body: str, level: str = "info", duration_sec: float | None = None
+    ) -> dict[str, Any]:
         return self._post(
             "/api/notify",
             {"title": title, "body": body, "level": level, "duration_sec": duration_sec},
@@ -359,7 +365,7 @@ def create_mcp_server(backend: ScreenBackend, name: str = "turing-screen") -> MC
         title: str,
         body: str,
         level: str = "info",
-        duration_sec: float = 10.0,
+        duration_sec: float | None = None,
     ) -> dict[str, Any]:
         """Display a temporary notification card on the 3.5-inch desk screen (levels: info, warn, alert)."""
         return backend.show_notice(title=title, body=body, level=level, duration_sec=duration_sec)

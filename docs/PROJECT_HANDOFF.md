@@ -50,20 +50,30 @@
   - 已落地主配置按键与 HA 双向联动：`弱电箱` 保留实时温度显示并支持短按 `24h` / 长按 `72h` 温湿度曲线；`儿童房` 通过 HA 原生模板实体 `sensor.kids_room_env` 实现单键双行温度+湿度并支持 `24h`/`72h` 曲线；路由（CPU 温度 + 弱电箱温度）与树莓派（CPU 温度 + 空闲内存）均支持 `24h`/`72h` 双曲线。
 - [x] **门前摄像头抓拍上屏与来人自动弹窗**：
   - HA 接入家用摄像头（支持局域网 CS2 直连抓拍，约 `1.4s` 返回 `640×360` JPEG，10s 缓存），并在 HA 实体注册表改名为英文 **`camera.front_door_n1`**；
-  - 小屏端新增 `fetch_camera_snapshot`、`show_ha_camera_snapshot`、MQTT `{prefix}/camera` 及 HTTP `POST /api/camera/ha`、`GET /api/sd/camera/ha`；
+  - 小屏端新增 `fetch_camera_snapshot`、`fetch_camera_image_url`（安全 URL 校验 + 5MB/5s 限额）、`show_camera_url`（异步 + `latest-wins` 去重）、`show_ha_camera_snapshot`、MQTT `{prefix}/camera`（支持通用 `image_url` 与兼容旧 `entity_id`，自动忽略 `retain` 消息且失败静默不弹窗）及 HTTP `POST /api/camera/ha`、`GET /api/sd/camera/ha`；
   - Stream Deck 主配置新增「门前画面」键（展示实体绑定对应 `switch.<camera_power>` 保持纯图标无背景图；短按推 `20s` 再按关闭，长按强制刷新 `60s`）；
-  - HA `automations.yaml` 新增自动化 **`automation.front_door_motion_snapshot`**（监听 `event.<camera_motion>`，仅在 `light.turing_35_desk_backlight == on` 且 `07:30–23:00` 触发，推送 `门前有人` 20s 弹窗 + 30s 冷却）；
+  - HA `automations.yaml` 新增自动化 **`automation.front_door_motion_snapshot`**（监听 `event.<camera_motion>`，仅在 `light.turing_35_desk_backlight == on` 且 `07:30–23:00` 触发，推送通用 `image_url` 到 `{prefix}/camera` + 30s 冷却）；
   - **命名规范**：所有 HA 实体 ID、自动化 ID、MQTT 主题及代码标识符一律使用英文，禁止拼音。
   - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）、图表配色切换（`screen_set_chart_theme`）与 AI 会话趋势（`screen_show_ai_trends`），共 14 个 `screen_*` 工具。
 
 - [x] **Mac 息屏/睡眠联动熄屏**：通过 `collectors/sleep_macos.py`（纯 Python `ctypes` 轮询 `CoreGraphics` `CGDisplayIsAsleep`，`display.sleep_with_host: true`）在 Mac 息屏/休眠时先推整屏纯黑帧（`to_black()` + `_tracker.reset()`）再执行 `screen_off()` 关闭背光并暂停高频背景轮询，唤醒时仅恢复此前自动关闭的背光并强制整屏重绘
 - [x] **注册 MCP 到 Antigravity**：已将 `http://127.0.0.1:8765/mcp` 挂载至 `~/.gemini/config/mcp_config.json`（`turing-screen`）
-- [x] **macOS 应用程序手动启动器**：新增 `deploy/macos/TuringScreenApp.swift` 与 `scripts/install_macos_app.sh`，生成 `/Applications/Turing Screen.app` 菜单栏应用（手动点击启动、单实例防冲突、状态/预览/启停/重启/查看及清空日志），默认抑制 `uvicorn`/`httpx` 常规访问轮询刷屏（可通过 `--verbose` 恢复），并将 `~/Library/Logs/turing-screen.log` 实时截断限制在 `<= 500,000` 字节（500 KB）以内
+- [x] **macOS 应用程序手动启动器**：新增 `deploy/macos/TuringScreenApp.swift` 与 `scripts/install_macos_app.sh`，生成 `/Applications/Turing Screen.app` 菜单栏应用（状态/预览/设置快捷入口/启停/重启/查看及清空日志/一键勾选「开机自动启动」写入 `~/Library/LaunchAgents/com.turing.screen.launcher.plist`），默认抑制 `uvicorn`/`httpx` 常规访问轮询刷屏（可通过 `--verbose` 恢复）、对断线重连失败做日志去重与时间戳格式化，并将 `~/Library/Logs/turing-screen.log` 实时截断限制在 `<= 500,000` 字节（500 KB）以内
 - [x] **零 Token AI 会话 HUD（`ai_hud`）与审阅加固**：新增 `collectors/ai_context.py`（两级 mtime 门控 + `agy-powertools` 本地解析）、A1/A2/A3 视图与 `AiTrendsOverlay`、`screen_show_ai_trends` MCP 工具及 `/api/sd/ai/cycle`、`/api/sd/ai/trends`；支持竖屏 `320×480` 响应式排布、渲染异常日志兜底、Windows UTF-8 子进程解码、`maxTokens` 缺失语义、首轮防缓存误报、连续失败降级及静默告警独立配置
 - [x] **全局轻量化与日常常驻加固**：消除两份常驻 `swift-frontend` 编译器进程——息屏监听改用纯 Python `ctypes` CoreGraphics（省 `71 MB`），媒体监听切换为轻量 Apple 签名 `/usr/bin/python3` MediaRemote 助手（`9 MB` vs `52 MB`，支持任意 macOS 媒体播放）；字体 `lru_cache` 收敛至 32、HA REST 复用持久连接池、息屏时暂停高频采集；本机实测整套物理内存从 `235 MB` 降至 `116 MB`（降幅 `50.6%`），常驻单核 CPU 约 `1.3%`
+- [x] **iPad Kiosk 旧帧缓存修复与刷新行为修正**：
+  - 现象：iPad 打开 `/ipad` 时，历史上（如 16 点）的插屏画面反复出现，点「刷新」也只能清掉几秒；
+  - 根因：帧缓存标识只使用进程内 `frame_seq`，服务每次重启都会从 `0` 重新计数，与 iPad Safari 中缓存的旧帧 URL `?seq=N` / ETag `"f-N"` 碰撞；服务重启后 ETag 再次匹配，浏览器拿 304 直接显示旧缓存帧。服务端本身只有一个 `overlay` 槽位并按 `expires_at` 过期，没有插屏队列；
+  - 修复：`DisplayRuntime` 启动时生成随机 `frame_epoch`；ETag 改为 `"f-<epoch>-<seq>"`，帧 URL 改为 `?seq=<seq>&e=<epoch>`，`/api/frame/meta` 与状态接口暴露 `frame_epoch`；iPad 页面检测到 epoch 变化即重新拉帧，旧缓存永不匹配；
+  - `/ipad` 顶栏「刷新」按钮由「强制拉单帧」改为真正的 `window.location.reload()` 页面刷新；`reload_hours`（默认 6 小时）仍为定时页面刷新；
+  - 测试已补充重启后 epoch 不同、旧 ETag 不命中 304 的断言，全量 **97 passed**。
+- [x] **功能设置页与配置持久化**：新增 `/settings` 页面及 `GET/POST /api/settings`，支持 `display.streamdeck_auto_wake`、`display.to_black_patch`、`display.brightness`、`display.ipad_enabled`、`media.auto_switch`、`media.return_delay_sec`、`camera.auto_overlay`、`camera.duration_sec`、`ai_hud.auto_switch`、`ai_hud.idle_return_sec`、`notice.duration_sec`；保存时保留 YAML 注释与顺序写回 `config.yaml`，并实时更新运行态。
+- [x] **显示器唤醒恢复与 Stream Deck 自动恢复**：`handle_host_wake()` 释放旧 libusb 句柄并重连/冷启动小屏；受 `display.streamdeck_auto_wake` 控制，唤醒后按延迟检查 Elgato 日志，异常时 USB reset，仍异常或 HID 监听器崩溃则重启 Elgato Stream Deck 应用；菜单栏 App 新增「重置 Stream Deck USB」。
+- [x] **显示输出保守时序与息屏硬件快清开关**：USB Bulk 分块恢复 `4096`，头部/位图后等待恢复 `10ms`；新增 `display.to_black_patch`（设置页名称「息屏硬件快清」，默认开启使用 `TO_BLACK + 160×320` 快速清屏，关闭则退回保守的整帧黑图刷新）。
+- [x] **AI HUD 冷启动与主页文案精简**：冷启动读到已结束会话不再自动接管桌面；主页提醒文案压缩为短标签，`now_playing` 去掉「自动切入 ·」前缀。
 
-### 待完成（仅剩可选暂缓项）
-- [ ] **（暂缓）启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）
+### 已落地开机自启选项
+- [x] **菜单栏一键「开机自动启动」**：在 `Turing Screen.app` 菜单栏直接勾选写入/移除 `~/Library/LaunchAgents/com.turing.screen.launcher.plist`（另保留 [deploy/com.turing.screen.plist.example](deploy/com.turing.screen.plist.example) 供纯无界面 `launchd` 部署参考）
 
 ---
 
@@ -127,10 +137,12 @@ flowchart TD
 | [src/turing_screen/collectors/ai_context.py](../src/turing_screen/collectors/ai_context.py) | 零 Token Antigravity 会话健康采集器（两级 mtime 门控、UTF-8 编码、分类分桶与失败健康状态） |
 | [src/turing_screen/collectors/media_macos.py](../src/turing_screen/collectors/media_macos.py) | macOS `MediaRemote` 播放状态 + 网易云音乐只读 `sqlite_storage.sqlite3` 专辑封面采集器 |
 | [src/turing_screen/collectors/sleep_macos.py](../src/turing_screen/collectors/sleep_macos.py) | macOS `NSWorkspace` + `CGDisplayIsAsleep` 息屏/睡眠/唤醒监听模块 |
+| [src/turing_screen/collectors/streamdeck_recovery.py](../src/turing_screen/collectors/streamdeck_recovery.py) | 读取 Elgato Stream Deck 日志判断失联/固件预热失败/HID 监听崩溃，执行 USB reset 或重启应用 |
+| [scripts/reset_streamdeck_usb.py](../scripts/reset_streamdeck_usb.py) | 手动重置 Stream Deck XL（`0fd9:006c`）USB 连接的脚本 |
 | [src/turing_screen/integrations/mqtt_ha.py](../src/turing_screen/integrations/mqtt_ha.py) | HA MQTT Discovery 自动注册（`light`/`select`/`button`）与通知/卡片/曲线/摄像头/图片主题订阅 |
 | [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（`desk_home`/`event_feed`/`now_playing`/`night_clock` 及兼容页面、动态卡片、图片与双 Y 轴曲线插播） |
 | [src/turing_screen/app.py](../src/turing_screen/app.py) | `DisplayRuntime` 主运行时（采集、HA/MQTT 联动、历史曲线与摄像头抓拍插播、PNG 预览缓存与 USB 自动重连） |
-| [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/api/*` 与 `/api/sd/*` 控制/曲线/摄像头接口、内嵌 `/mcp` 端点 |
+| [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/settings` 设置页、`/ipad` Kiosk 页面、`/api/*` 与 `/api/sd/*` 接口、内嵌 `/mcp` 端点 |
 | [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 14 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
 | [scripts/selftest.py](../scripts/selftest.py) | 硬件自检脚本（彩条、边框、亮度、息屏、脏矩形基准测试） |
 | [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`，默认抑制访问刷屏、`--verbose` 恢复） |
@@ -139,7 +151,7 @@ flowchart TD
 | [deploy/macos/TuringScreenApp.swift](../deploy/macos/TuringScreenApp.swift) | macOS 手动点击启动菜单栏 App 源码（含 500 KB 日志自动截断） |
 | [scripts/install_macos_app.sh](../scripts/install_macos_app.sh) | 编译生成图标并安装 `/Applications/Turing Screen.app` 的脚本 |
 | [Dockerfile](../Dockerfile) | 轻量 Python 3.12 容器构建模板（可选树莓派/Linux 部署） |
-| [tests/](../tests/) | 12 个测试模块（79 条用例）：`test_ai_context.py`、`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py`、`test_system.py` |
+| [tests/](../tests/) | 14 个测试模块（97 条用例）：`test_ai_context.py`、`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py`、`test_system.py`、`test_settings.py`、`test_streamdeck_recovery.py` |
 
 ---
 
@@ -294,6 +306,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
   - 通知/图片主题：`{prefix}/notify`（JSON `{"title","body","level","duration_sec"}` 或纯文本）、`{prefix}/image`（原始 JPEG/PNG 二进制或 Base64/URL 拉取），收到即触发插播层；同时将 `state.ha_connected = True`（页面角标从 `DEMO` 变为 `HA`）。
 
 ### 6.4 第 4 步：远程小显示器 HTTP API、动态卡片与刷新优化
+- **iPad Kiosk 帧缓存与刷新（2026-12-14 修复）**：`/ipad` 页面轮询 `/api/frame/meta`，仅在 `frame_seq` 或 `frame_epoch` 变化时拉取 `/preview/frame.png?seq=<seq>&e=<epoch>`；ETag 为 `"f-<epoch>-<seq>"`，避免服务重启后 `frame_seq` 重置导致 iPad Safari 命中旧缓存帧（曾表现为历史插屏反复出现）。顶栏「刷新」按钮执行 `window.location.reload()` 页面刷新，`reload_hours` 默认 6 小时自动页面刷新（`?reload_hours=0` 可关闭）。
 - **动态卡片渲染（`CardOverlay` / `render_card`）**：在 `state.py` 与 `renderer/engine.py` 中新增结构化动态卡片模型，同时服务 HTTP `/api/card` 与 MCP `screen_render_card`。
 - **扩展 `preview.py`（统一服务端口）**：
   - `POST /api/notify`：推送文本通知卡片（带 `title`, `body`, `level`, `duration_sec`）。

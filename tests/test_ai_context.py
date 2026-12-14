@@ -363,6 +363,48 @@ def test_runtime_ai_hud_strategy1_and_page_suppression():
     assert rt_page.render_once(push_hardware=False, sample_system=False).size == (480, 320)
 
 
+def test_runtime_ai_hud_ignores_stale_complete_on_cold_start():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.idle_return_sec = 90.0
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=True,
+    )
+    mock_ai = MagicMock()
+    rt._ai_collector = mock_ai
+
+    # Cold start with an old completed session: do not take over desk_home
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=100.0)
+    rt.poll_ai_context_once(now_mono=100.0)
+    assert rt.state.ai_auto_active is False
+
+    # A running session activates the HUD
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="running"), updated_at=110.0)
+    rt.poll_ai_context_once(now_mono=110.0)
+    assert rt.state.ai_auto_active is True
+
+    # Completion keeps the HUD for the existing 90s idle tail
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=120.0)
+    rt.poll_ai_context_once(now_mono=120.0)
+    assert rt.state.ai_auto_active is True
+    mock_ai.poll.return_value = None
+    assert rt.poll_ai_context_once(now_mono=209.0) is False
+    assert rt.state.ai_auto_active is True
+    assert rt.poll_ai_context_once(now_mono=211.0) is True
+    assert rt.state.ai_auto_active is False
+
+    # A later completed session change while inactive still must not re-activate
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=300.0)
+    rt.poll_ai_context_once(now_mono=300.0)
+    assert rt.state.ai_auto_active is False
+
+
 def test_a3_alerts_dedup_and_lifecycle():
     cfg = load_config(DEFAULT_CONFIG_PATH)
     cfg.ai_hud.enabled = True

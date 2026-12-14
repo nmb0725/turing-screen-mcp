@@ -105,6 +105,52 @@ def test_sleep_clears_to_black_before_screen_off():
     assert mock_screen.present.call_args.kwargs.get("force_full") is True
 
 
+def test_host_wake_refreshes_stale_hardware_connection():
+    from unittest.mock import MagicMock, patch
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    fake_screen = MagicMock()
+    fake_screen.initialize.return_value = MagicMock(port="usb:1A86:5722")
+    with patch("turing_screen.app.TuringScreen", return_value=fake_screen) as screen_cls:
+        rt = DisplayRuntime(
+            config=cfg,
+            enable_hardware=True,
+            enable_mqtt=False,
+            enable_ha_api=False,
+            enable_media=False,
+            enable_sleep_sync=False,
+        )
+        rt._screen = fake_screen
+        rt.state.hardware_connected = True
+        rt.handle_host_sleep()
+        rt.handle_host_wake()
+    # Wake dropped the old handle and re-initialized the display
+    fake_screen.close.assert_called()
+    assert screen_cls.call_count == 1
+    assert rt.state.hardware_connected is True
+    assert rt.state.screen_on is True
+
+
+def test_connect_hardware_closes_partial_handle_on_failure():
+    from unittest.mock import MagicMock, patch
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    bad_screen = MagicMock()
+    bad_screen.initialize.side_effect = RuntimeError("usb gone")
+    with patch("turing_screen.app.TuringScreen", return_value=bad_screen):
+        rt = DisplayRuntime(
+            config=cfg,
+            enable_hardware=True,
+            enable_mqtt=False,
+            enable_ha_api=False,
+            enable_media=False,
+            enable_sleep_sync=False,
+        )
+        assert rt.connect_hardware() is False
+    bad_screen.close.assert_called_once()
+    assert rt.state.hardware_connected is False
+
+
 def test_ctypes_sleep_watcher_transitions_without_subprocess():
     import threading
     from turing_screen.collectors.sleep_macos import MacOsSleepWatcher
@@ -157,3 +203,68 @@ def test_set_power_gates_background_polling_event():
     assert rt._power_on_event.is_set() is False
     rt.set_power(True)
     assert rt._power_on_event.is_set() is True
+
+
+def test_manual_off_before_sleep_keeps_hardware_off_after_wake():
+    from unittest.mock import MagicMock, patch
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    fake_screen = MagicMock()
+    with patch("turing_screen.app.TuringScreen", return_value=fake_screen) as screen_cls:
+        rt = DisplayRuntime(
+            config=cfg,
+            enable_hardware=True,
+            enable_mqtt=False,
+            enable_ha_api=False,
+            enable_media=False,
+            enable_sleep_sync=False,
+        )
+        rt._screen = fake_screen
+        rt.state.hardware_connected = True
+        rt.set_power(False)
+        assert rt.state.screen_on is False
+
+        rt.handle_host_sleep()
+        rt.handle_host_wake()
+        # Handle disconnected on wake; must stay OFF and NOT re-initialize hardware until user powers ON
+        assert rt.state.screen_on is False
+        assert rt.state.hardware_connected is False
+        assert screen_cls.call_count == 0
+
+        fake_screen.initialize.return_value = MagicMock(port="usb:1A86:5722")
+        rt.set_power(True)
+        assert rt.state.screen_on is True
+        assert screen_cls.call_count == 1
+
+
+def test_connect_hardware_deduplicates_repeated_failure_warnings(caplog):
+    import logging
+    from unittest.mock import MagicMock, patch
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    bad_screen = MagicMock()
+    bad_screen.initialize.side_effect = RuntimeError("No Turing 3.5-inch display found")
+    good_screen = MagicMock()
+    good_screen.initialize.return_value = MagicMock(port="usb:1A86:5722")
+
+    with caplog.at_level(logging.INFO, logger="turing_screen.app"):
+        with patch("turing_screen.app.TuringScreen", return_value=bad_screen):
+            rt = DisplayRuntime(
+                config=cfg,
+                enable_hardware=True,
+                enable_mqtt=False,
+                enable_ha_api=False,
+                enable_media=False,
+                enable_sleep_sync=False,
+            )
+            assert rt.connect_hardware() is False
+            assert rt.connect_hardware() is False
+            assert rt.connect_hardware() is False
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+
+        caplog.clear()
+        with patch("turing_screen.app.TuringScreen", return_value=good_screen):
+            assert rt.connect_hardware() is True
+        infos = [r.message for r in caplog.records if r.levelno == logging.INFO]
+        assert any("after 3 failed attempts" in msg for msg in infos)

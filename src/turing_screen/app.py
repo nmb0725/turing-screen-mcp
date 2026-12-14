@@ -8,6 +8,7 @@ import logging
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from typing import Callable
 
@@ -18,10 +19,16 @@ from .collectors.ha_rest import (
     HaRestCollector,
     _parse_iso_timestamp,
     extract_ha_friendly_name,
+    fetch_camera_image_url,
     format_ha_state_event,
 )
 from .collectors.media_macos import MacOsMediaCollector
 from .collectors.sleep_macos import MacOsSleepWatcher
+from .collectors.streamdeck_recovery import (
+    get_log_size,
+    maybe_reset_streamdeck_usb,
+    streamdeck_log_needs_reset,
+)
 from .collectors.system import SystemCollector
 from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
@@ -97,6 +104,7 @@ class DisplayRuntime:
         self._present_thread: threading.Thread | None = None
         self._png_lock = threading.Lock()
         self._latest_png: bytes = b""
+        self._frame_epoch: str = uuid.uuid4().hex[:12]
         self._frame_seq: int = 0
         self._last_frame_bytes: bytes = b""
         self._stop_event = threading.Event()
@@ -135,6 +143,13 @@ class DisplayRuntime:
         )
         self._host_sleeping: bool = False
         self._power_before_host_sleep: bool | None = None
+        self._sd_recovery_lock = threading.Lock()
+        self._sd_recovery_thread: threading.Thread | None = None
+        self._sd_log_offset_before_sleep: int | None = None
+        self._camera_fetch_lock = threading.Lock()
+        self._camera_fetch_seq: int = 0
+        self._last_hw_connect_error: str | None = None
+        self._hw_connect_fail_count: int = 0
         self._sleep_watcher: MacOsSleepWatcher | None = (
             MacOsSleepWatcher(on_sleep=self.handle_host_sleep, on_wake=self.handle_host_wake)
             if (self.enable_sleep_sync and self.config.display.sleep_with_host and sys.platform == "darwin")
@@ -157,24 +172,49 @@ class DisplayRuntime:
             return False
 
         target_transport = self.transport_override or self.config.display.transport
+        screen: TuringScreen | None = None
         try:
             screen = TuringScreen(
                 port=target_port,
                 orientation=self.config.display.orientation,
                 transport=target_transport,
+                to_black_patch=bool(self.config.display.to_black_patch),
             )
             dev = screen.initialize(
                 orientation=self.config.display.orientation,
-                brightness=self.state.brightness,
+                brightness=(self.state.brightness if self.state.screen_on else 0),
                 mirror=self.config.display.mirror,
                 invert=self.config.display.invert,
             )
+            if not self.state.screen_on:
+                screen.to_black()
+                screen.screen_off()
             with self._hw_op_lock:
                 self._screen = screen
                 self.state.hardware_connected = True
                 self.state.hardware_port = dev.port
+            if self._hw_connect_fail_count > 1:
+                _LOGGER.info(
+                    "Hardware connected on %s (after %d failed attempts)",
+                    dev.port,
+                    self._hw_connect_fail_count,
+                )
+            else:
+                _LOGGER.info("Hardware connected on %s", dev.port)
+            self._last_hw_connect_error = None
+            self._hw_connect_fail_count = 0
             return True
-        except Exception:
+        except Exception as exc:
+            err_msg = str(exc)
+            self._hw_connect_fail_count += 1
+            if err_msg != self._last_hw_connect_error:
+                _LOGGER.warning("Hardware connect failed: %s", err_msg)
+                self._last_hw_connect_error = err_msg
+            if screen is not None:
+                try:
+                    screen.close()
+                except Exception:
+                    pass
             with self._hw_op_lock:
                 self._screen = None
                 self.state.hardware_connected = False
@@ -217,7 +257,8 @@ class DisplayRuntime:
             try:
                 stats = self._screen.present(img, force_full=force_full)
                 self.state.last_present_stats = stats
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning("Hardware present failed, reconnecting: %s", exc)
                 self.disconnect_hardware()
 
     def _present_loop(self) -> None:
@@ -668,9 +709,13 @@ class DisplayRuntime:
             return degraded
 
         self.state.set_ai_context(ctx, updated_at=now_m)
-        next_auto = bool(self.config.ai_hud.auto_switch)
+        auto_enabled = bool(self.config.ai_hud.auto_switch)
+        # Cold-start / unchanged complete sessions must not pop the HUD: only a
+        # running session can activate takeover, while an already-active HUD
+        # keeps its normal 90s idle tail after finishing.
+        next_auto = auto_enabled and (ctx.status == "running" or prev_auto)
         self.state.ai_auto_active = next_auto
-        if not next_auto:
+        if not auto_enabled:
             self.state.ai_auto_suppressed = False
         self._handle_ai_alerts(ctx)
 
@@ -788,7 +833,12 @@ class DisplayRuntime:
         while not self._stop_event.is_set():
             t0 = time.monotonic()
             reconnected = False
-            if self.enable_hardware and not self.state.hardware_connected:
+            if (
+                self.enable_hardware
+                and not self.state.hardware_connected
+                and not self._host_sleeping
+                and self.state.screen_on
+            ):
                 if t0 - self._last_reconnect_attempt >= self.reconnect_interval_sec:
                     self._last_reconnect_attempt = t0
                     reconnected = self.connect_hardware()
@@ -965,6 +1015,10 @@ class DisplayRuntime:
         with self._png_lock:
             return self._frame_seq
 
+    def get_frame_epoch(self) -> str:
+        """Return this runtime's cache epoch so restarts never collide with old cached frames."""
+        return self._frame_epoch
+
     def _sync_ai_suppression_for_page(self, page_id: str) -> None:
         page_cfg = self.renderer._pages_by_id.get(page_id)
         if page_cfg is not None and page_cfg.type in ("desk_home", "ai_hud"):
@@ -1028,12 +1082,16 @@ class DisplayRuntime:
         clamped = max(0, min(100, int(percent)))
         self.state.brightness = clamped
         with self._hw_op_lock:
-            if self._screen is not None:
+            if self._screen is not None and self.state.screen_on:
                 try:
                     self._screen.set_brightness(clamped)
-                except Exception:
+                except Exception as exc:
+                    _LOGGER.warning("Hardware brightness write failed, reconnecting: %s", exc)
                     self.disconnect_hardware()
-        self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.render_once(
+            push_hardware=(self.state.hardware_connected and self.state.screen_on),
+            sample_system=False,
+        )
         self._notify_state_listeners()
         return clamped
 
@@ -1043,6 +1101,11 @@ class DisplayRuntime:
             return
         self._host_sleeping = True
         self._power_before_host_sleep = self.state.screen_on
+        if self.enable_sleep_sync and sys.platform == "darwin":
+            try:
+                self._sd_log_offset_before_sleep = get_log_size()
+            except Exception:
+                self._sd_log_offset_before_sleep = None
         if self.state.screen_on:
             self.set_power(False, _from_host_sleep=True)
 
@@ -1053,11 +1116,50 @@ class DisplayRuntime:
         self._host_sleeping = False
         should_restore = bool(self._power_before_host_sleep)
         self._power_before_host_sleep = None
+        log_offset = self._sd_log_offset_before_sleep
+        self._sd_log_offset_before_sleep = None
+        if self.enable_hardware and self._screen is not None:
+            # Display sleep can cut or re-enumerate the screen's USB device
+            # (e.g. when it is plugged into a monitor USB hub), leaving a stale handle.
+            self.disconnect_hardware()
         if should_restore and not self.state.screen_on:
-            if self.enable_hardware and not self.state.hardware_connected:
-                self.connect_hardware()
             self.set_power(True, _from_host_sleep=True)
-            self.wake_loop()
+        elif should_restore and self.state.screen_on and self.enable_hardware and self._screen is None:
+            if self.connect_hardware():
+                self.render_once(push_hardware=True, sample_system=False, force_full=True)
+                self.wake_loop()
+        if (
+            self.enable_sleep_sync
+            and sys.platform == "darwin"
+            and self.config.display.streamdeck_auto_wake
+        ):
+            # Give the monitor USB hub / Elgato app a moment to re-enumerate,
+            # then recover both USB devices if their connection did not come back.
+            with self._sd_recovery_lock:
+                if self._sd_recovery_thread is None or not self._sd_recovery_thread.is_alive():
+                    def _recover_after_wake() -> None:
+                        if self._stop_event.wait(8.0) or self._host_sleeping:
+                            return
+                        for idx in range(4):
+                            if self._stop_event.is_set() or self._host_sleeping:
+                                return
+                            try:
+                                if not streamdeck_log_needs_reset(min_offset=log_offset):
+                                    return
+                                maybe_reset_streamdeck_usb(min_offset=log_offset)
+                            except Exception:
+                                pass
+                            if idx < 3:
+                                if self._stop_event.wait(16.0) or self._host_sleeping:
+                                    return
+
+                    thread = threading.Thread(
+                        target=_recover_after_wake,
+                        name="turing-streamdeck-recovery",
+                        daemon=True,
+                    )
+                    self._sd_recovery_thread = thread
+                    thread.start()
 
     def set_power(self, on: bool, *, _from_host_sleep: bool = False) -> bool:
         if not _from_host_sleep and self._host_sleeping:
@@ -1065,6 +1167,8 @@ class DisplayRuntime:
         self.state.screen_on = bool(on)
         if not self.state.screen_on:
             self._clear_pending_frame()
+        elif self.enable_hardware and self._screen is None and not self._host_sleeping:
+            self.connect_hardware()
         with self._hw_op_lock:
             if self._screen is not None:
                 try:
@@ -1075,7 +1179,8 @@ class DisplayRuntime:
                         self._screen.set_brightness(0)
                         self._screen.to_black()
                         self._screen.screen_off()
-                except Exception:
+                except Exception as exc:
+                    _LOGGER.warning("Hardware power write failed, reconnecting: %s", exc)
                     self.disconnect_hardware()
         if self.state.screen_on:
             self._power_on_event.set()
@@ -1122,11 +1227,31 @@ class DisplayRuntime:
         title: str,
         body: str,
         level: str = "info",
-        duration_sec: float = 10.0,
+        duration_sec: float | None = None,
     ) -> None:
-        self.state.show_notice(title=title, body=body, level=level, duration_sec=duration_sec)
+        resolved_duration = (
+            float(self.config.notice.duration_sec)
+            if duration_sec is None
+            else float(duration_sec)
+        )
+        self.state.show_notice(
+            title=title,
+            body=body,
+            level=level,
+            duration_sec=max(0.0, resolved_duration),
+        )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
+
+    def apply_to_black_patch(self, enabled: bool) -> None:
+        self.config.display.to_black_patch = bool(enabled)
+        with self._hw_op_lock:
+            if self._screen is not None:
+                try:
+                    self._screen.set_to_black_patch(bool(enabled))
+                except Exception as exc:
+                    _LOGGER.warning("Failed to apply to_black_patch setting: %s", exc)
+                    self.disconnect_hardware()
 
     def show_card(
         self,
@@ -1325,6 +1450,82 @@ class DisplayRuntime:
         _load_and_show()
         return {"ok": True, "action": "shown", "chart_key": effective_key}
 
+    def show_camera_url(
+        self,
+        image_url: str,
+        caption: str = "门前画面",
+        duration_sec: float | None = None,
+        toggle: bool = False,
+        overlay_key: str | None = None,
+        async_fetch: bool = True,
+        automatic: bool = True,
+    ) -> dict[str, object]:
+        """Fetch an image from an allowed HA/LAN URL (async) and display an ImageOverlay."""
+        url = image_url.strip()
+        if not url:
+            raise ValueError("image_url is required")
+
+        if automatic:
+            camera_cfg = getattr(self.config, "camera", None)
+            if camera_cfg is not None:
+                if not camera_cfg.auto_overlay:
+                    return {"ok": True, "action": "disabled"}
+                resolved_duration = float(camera_cfg.duration_sec)
+            else:
+                resolved_duration = float(duration_sec if duration_sec is not None else 20.0)
+        else:
+            camera_cfg = getattr(self.config, "camera", None)
+            fallback = float(camera_cfg.duration_sec) if camera_cfg is not None else 20.0
+            resolved_duration = float(duration_sec if duration_sec is not None else fallback)
+
+        clamped_duration = max(3.0, min(300.0, resolved_duration))
+        effective_key = overlay_key or "camera:auto"
+
+        if toggle:
+            active = self.state.get_active_overlay()
+            if isinstance(active, ImageOverlay) and active.overlay_key == effective_key:
+                self.clear_overlay()
+                return {"ok": True, "action": "cleared", "overlay_key": effective_key}
+
+        with self._camera_fetch_lock:
+            self._camera_fetch_seq += 1
+            my_seq = self._camera_fetch_seq
+
+        def _load_and_show() -> None:
+            try:
+                raw = fetch_camera_image_url(url, ha_cfg=self.config.ha_api, timeout=5.0)
+                img = Image.open(io.BytesIO(raw)).convert("RGB")
+                with self._camera_fetch_lock:
+                    if my_seq != self._camera_fetch_seq:
+                        return
+                ts_str = datetime.now().strftime("%H:%M:%S")
+                parts = [caption.strip() or "摄像头画面", ts_str]
+                if toggle:
+                    parts.append("再按关闭")
+                self.show_image(
+                    img,
+                    caption=" · ".join(parts),
+                    duration_sec=clamped_duration,
+                    overlay_key=effective_key,
+                )
+            except Exception as exc:
+                if automatic:
+                    _LOGGER.warning("Automatic camera image_url fetch failed: %s", exc)
+                    return
+                self.show_notice(
+                    title="摄像头抓拍失败",
+                    body=str(exc)[:120],
+                    level="warn",
+                    duration_sec=5.0,
+                )
+
+        if async_fetch:
+            threading.Thread(target=_load_and_show, name="turing-camera-url", daemon=True).start()
+            return {"ok": True, "action": "loading", "overlay_key": effective_key}
+
+        _load_and_show()
+        return {"ok": True, "action": "shown", "overlay_key": effective_key}
+
     def show_ha_camera_snapshot(
         self,
         entity_id: str,
@@ -1333,12 +1534,19 @@ class DisplayRuntime:
         toggle: bool = True,
         overlay_key: str | None = None,
         async_fetch: bool = True,
+        automatic: bool = False,
     ) -> dict[str, object]:
         """Fetch an HA camera snapshot (optionally async) and display an ImageOverlay; repeat press toggles off."""
         eid = entity_id.strip()
         if not eid:
             raise ValueError("entity_id is required")
 
+        if automatic:
+            camera_cfg = getattr(self.config, "camera", None)
+            if camera_cfg is not None:
+                if not camera_cfg.auto_overlay:
+                    return {"ok": True, "action": "disabled"}
+                duration_sec = float(camera_cfg.duration_sec)
         clamped_duration = max(3.0, min(300.0, float(duration_sec)))
         effective_key = overlay_key or f"camera:{eid}"
 
@@ -1348,8 +1556,15 @@ class DisplayRuntime:
                 self.clear_overlay()
                 return {"ok": True, "action": "cleared", "overlay_key": effective_key}
 
+        with self._camera_fetch_lock:
+            self._camera_fetch_seq += 1
+            my_seq = self._camera_fetch_seq
+
         def _load_and_show() -> None:
             if self._ha_collector is None:
+                if automatic:
+                    _LOGGER.warning("Automatic HA camera fetch skipped: HA REST API disabled")
+                    return
                 self.show_notice(
                     title="无法获取抓拍",
                     body="Home Assistant REST API 未启用",
@@ -1360,6 +1575,9 @@ class DisplayRuntime:
             try:
                 raw = self._ha_collector.fetch_camera_snapshot(eid)
                 img = Image.open(io.BytesIO(raw)).convert("RGB")
+                with self._camera_fetch_lock:
+                    if my_seq != self._camera_fetch_seq:
+                        return
                 ts_str = datetime.now().strftime("%H:%M:%S")
                 parts = [caption.strip() or eid, ts_str]
                 if toggle:
@@ -1371,6 +1589,9 @@ class DisplayRuntime:
                     overlay_key=effective_key,
                 )
             except Exception as exc:
+                if automatic:
+                    _LOGGER.warning("Automatic HA camera snapshot failed (%s): %s", eid, exc)
+                    return
                 self.show_notice(
                     title="摄像头抓拍失败",
                     body=str(exc)[:120],

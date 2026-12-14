@@ -117,10 +117,10 @@ def test_ha_rest_collector_fetch_camera_snapshot():
 
 
 def test_ha_rest_collector_forecast_and_events():
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     cfg = HaApiConfig(enabled=True, url="http://192.168.1.10:8123", token="dummy-token")
-    today_iso = datetime.now(timezone.utc).replace(hour=4, minute=0, second=0, microsecond=0).isoformat()
+    today_iso = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0).isoformat()
     forecast_resp = MagicMock()
     forecast_resp.json.return_value = {
         "service_response": {

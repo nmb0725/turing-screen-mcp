@@ -31,9 +31,9 @@ from .protocol import (
 
 USB_CDC_DATA_INTERFACE = 1
 USB_BULK_OUT_ENDPOINT = 0x03
-USB_BULK_CHUNK_SIZE = 65536  # exact multiple of 64-byte USB Full-Speed bulk packet
-USB_DEFAULT_HEADER_DELAY = 0.002
-USB_DEFAULT_POST_BITMAP_DELAY = 0.001
+USB_BULK_CHUNK_SIZE = 4096  # exact multiple of 64-byte USB Full-Speed bulk packet
+USB_DEFAULT_HEADER_DELAY = 0.01
+USB_DEFAULT_POST_BITMAP_DELAY = 0.01
 SERIAL_DEFAULT_HEADER_DELAY = 0.01
 SERIAL_DEFAULT_POST_BITMAP_DELAY = 0.01
 
@@ -89,6 +89,7 @@ class TuringScreen:
         flush_each_chunk: bool | None = None,
         chunk_delay: float = 0.0,
         transport: str = "auto",
+        to_black_patch: bool = True,
     ) -> None:
         transport_mode = str(transport or "auto").strip().lower()
         if transport_mode not in ("auto", "usb", "serial"):
@@ -107,6 +108,7 @@ class TuringScreen:
         self._full_frame_rect_threshold = full_frame_rect_threshold
         self._max_dirty_rects = max_dirty_rects
         self._transport_mode = transport_mode
+        self._to_black_patch = bool(to_black_patch)
 
         is_darwin = sys.platform == "darwin"
         default_chunk = 512 if is_darwin else 65536
@@ -265,7 +267,7 @@ class TuringScreen:
                 try:
                     return self._connect_usb_bulk()
                 except Exception as exc:
-                    logger.warning(
+                    logger.debug(
                         "USB bulk transport unavailable on macOS (%s); falling back to serial",
                         exc,
                     )
@@ -410,21 +412,23 @@ class TuringScreen:
             self._tracker.reset()
 
     def to_black(self) -> None:
-        """Clear the entire screen to black via hardware TO_BLACK + landscape strip patch.
-
-        Hardware opcode `Command.TO_BLACK` (103) instantaneously clears the native
-        320x480 panel in portrait mode, or the leftmost 320x320 square in landscape
-        mode (`480x320`) on Turing 3.5" Rev A/V2 firmware. In landscape orientations
-        we follow `TO_BLACK` with a 160x320 black `DISPLAY_BITMAP` patch at x=320
-        (102,400 B, ~3x faster than blitting a full 480x320 black frame).
-        """
+        """Clear the screen to black (hardware TO_BLACK + strip fast clear by default; conservative full-frame fallback when disabled)."""
         with self._lock:
-            width, height = self.dimensions
-            self._send_command(Command.TO_BLACK, sleep_after=0.02)
-            if width > NATIVE_WIDTH:
-                strip = Image.new("RGB", (width - NATIVE_WIDTH, height), (0, 0, 0))
-                self.blit_region(strip, x=NATIVE_WIDTH, y=0)
+            if self._to_black_patch:
+                width, height = self.dimensions
+                self._send_command(Command.TO_BLACK, sleep_after=0.02)
+                if width > NATIVE_WIDTH:
+                    strip = Image.new("RGB", (width - NATIVE_WIDTH, height), (0, 0, 0))
+                    self.blit_region(strip, x=NATIVE_WIDTH, y=0)
+                self._tracker.reset()
+                return
+            img = Image.new("RGB", self.dimensions, (0, 0, 0))
+            self.present(img, force_full=True)
             self._tracker.reset()
+
+    def set_to_black_patch(self, enabled: bool) -> None:
+        with self._lock:
+            self._to_black_patch = bool(enabled)
 
     def clear(self, color: tuple[int, int, int] = (0, 0, 0)) -> None:
         """Fill the entire screen with a solid RGB color."""

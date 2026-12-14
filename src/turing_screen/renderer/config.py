@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
+import re
+import tempfile
+import threading
 from typing import Any
 
 import yaml
@@ -26,6 +30,9 @@ class DisplayConfig:
     auto_rotate: bool = False
     rotate_interval_sec: float = 15.0
     sleep_with_host: bool = True
+    to_black_patch: bool = True
+    streamdeck_auto_wake: bool = True
+    ipad_enabled: bool = True
 
 
 @dataclass(slots=True)
@@ -148,6 +155,17 @@ class AiHudConfig:
 
 
 @dataclass(slots=True)
+class CameraConfig:
+    auto_overlay: bool = True
+    duration_sec: float = 20.0
+
+
+@dataclass(slots=True)
+class NoticeConfig:
+    duration_sec: float = 10.0
+
+
+@dataclass(slots=True)
 class AppConfig:
     display: DisplayConfig = field(default_factory=DisplayConfig)
     theme: ThemeConfig = field(default_factory=ThemeConfig)
@@ -157,6 +175,9 @@ class AppConfig:
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
     ai_hud: AiHudConfig = field(default_factory=AiHudConfig)
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    notice: NoticeConfig = field(default_factory=NoticeConfig)
+    source_path: Path | None = None
 
 
 def _parse_transport(raw: Any) -> str:
@@ -209,6 +230,9 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         auto_rotate=bool(disp_raw.get("auto_rotate", False)),
         rotate_interval_sec=max(2.0, float(disp_raw.get("rotate_interval_sec", 15.0))),
         sleep_with_host=bool(disp_raw.get("sleep_with_host", True)),
+        to_black_patch=bool(disp_raw.get("to_black_patch", True)),
+        streamdeck_auto_wake=bool(disp_raw.get("streamdeck_auto_wake", True)),
+        ipad_enabled=bool(disp_raw.get("ipad_enabled", True)),
     )
 
     th_raw = raw_data.get("theme", {}) or {}
@@ -387,6 +411,17 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         ),
     )
 
+    camera_raw = raw_data.get("camera", {}) or {}
+    camera = CameraConfig(
+        auto_overlay=bool(camera_raw.get("auto_overlay", True)),
+        duration_sec=max(3.0, min(300.0, float(camera_raw.get("duration_sec", 20.0)))),
+    )
+
+    notice_raw = raw_data.get("notice", {}) or {}
+    notice = NoticeConfig(
+        duration_sec=max(1.0, min(300.0, float(notice_raw.get("duration_sec", 10.0)))),
+    )
+
     return AppConfig(
         display=display,
         theme=theme,
@@ -396,4 +431,149 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         ha_api=ha_api,
         media=media,
         ai_hud=ai_hud,
+        camera=camera,
+        notice=notice,
+        source_path=target,
     )
+
+
+_YAML_WRITE_LOCK = threading.Lock()
+
+
+def _extract_yaml_inline_comment(rest: str) -> str:
+    """Return trailing ` # comment` outside single/double YAML quotes, if any."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(rest):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0:
+                return rest[idx:]
+            if rest[idx - 1].isspace():
+                start = idx - 1
+                while start > 0 and rest[start - 1].isspace():
+                    start -= 1
+                return rest[start:]
+    return ""
+
+
+def _format_yaml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
+def _set_yaml_scalar(text: str, section: str, key: str, raw_value: str) -> str:
+    lines = text.splitlines()
+    sec_idx: int | None = None
+    section_re = re.compile(rf"^{re.escape(section)}\s*:\s*(\{{\s*\}})?\s*(#.*)?$")
+    section_empty_braces = False
+    section_comment = ""
+    for idx, line in enumerate(lines):
+        m = section_re.match(line)
+        if m:
+            sec_idx = idx
+            section_empty_braces = bool(m.group(1))
+            section_comment = m.group(2) or ""
+            break
+    if sec_idx is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(f"{section}:")
+        lines.append(f"  {key}: {raw_value}")
+        return "\n".join(lines) + "\n"
+
+    if section_empty_braces:
+        lines[sec_idx] = f"{section}:" + (f" {section_comment}" if section_comment else "")
+
+    sec_end = len(lines)
+    for idx in range(sec_idx + 1, len(lines)):
+        stripped = lines[idx]
+        if stripped and not stripped[0].isspace() and not stripped.startswith("#"):
+            sec_end = idx
+            break
+
+    indent_default = "  "
+    for idx in range(sec_idx + 1, sec_end):
+        line = lines[idx]
+        if line.strip() and not line.lstrip().startswith("#"):
+            leading = re.match(r"^(\s+)", line)
+            if leading:
+                indent_default = leading.group(1)
+            break
+
+    key_re = re.compile(rf"^{re.escape(indent_default)}{re.escape(key)}\s*:\s*(.*)$")
+    for idx in range(sec_idx + 1, sec_end):
+        line = lines[idx]
+        match = key_re.match(line)
+        if match:
+            rest = match.group(1)
+            comment = _extract_yaml_inline_comment(rest)
+            lines[idx] = f"{indent_default}{key}: {raw_value}{comment}"
+            return "\n".join(lines) + "\n"
+
+    insert_at = sec_end
+    while insert_at > sec_idx + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    lines.insert(insert_at, f"{indent_default}{key}: {raw_value}")
+    return "\n".join(lines) + "\n"
+
+
+def update_yaml_config_text(text: str, updates: dict[tuple[str, str], Any]) -> str:
+    """Update top-level section scalar values while preserving comments and ordering."""
+    result = text
+    for (section, key), value in updates.items():
+        result = _set_yaml_scalar(result, section, key, _format_yaml_scalar(value))
+    return result
+
+
+def update_yaml_config_file(
+    path: str | Path,
+    updates: dict[tuple[str, str], Any],
+    *,
+    seed_from: str | Path | None = None,
+) -> Path:
+    target = Path(path)
+    with _YAML_WRITE_LOCK:
+        if target.exists():
+            text = target.read_text(encoding="utf-8")
+        elif seed_from is not None and Path(seed_from).exists():
+            text = Path(seed_from).read_text(encoding="utf-8")
+        else:
+            text = ""
+        updated = update_yaml_config_text(text, updates)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                fh.write(updated)
+                tmp_path = fh.name
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    return target

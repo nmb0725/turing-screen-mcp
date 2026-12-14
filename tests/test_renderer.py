@@ -531,17 +531,53 @@ def test_dynamic_ha_labels_and_periodic_sync():
     state.set_sensor("washer_left", "10", label="滚筒洗衣机")
     assert state.get_sensor_label("washer_left") == "滚筒洗衣机"
 
-    # 2. _collect_active_alerts uses dynamic labels & deduplicates identical blanket names
+    # 2. _collect_active_alerts uses concise fixed pill labels
     state.set_sensor("blanket_main", "on", label="主卧电热毯")
     state.set_sensor("blanket_plug", "on", label="主卧电热毯")
     alerts_same = renderer._collect_active_alerts(state)
-    assert [a[0] for a in alerts_same].count("主卧电热毯 · 开启中") == 1
-    assert any(a[0] == "滚筒洗衣机 · 剩 10" for a in alerts_same)
+    assert [a[0] for a in alerts_same].count("主毯") == 1
+    assert [a[0] for a in alerts_same].count("子毯") == 1
+    assert any(a[0] == "洗衣10" for a in alerts_same)
 
     state.set_sensor("blanket_plug", "on", label="次卧电热毯插座")
     alerts_diff = renderer._collect_active_alerts(state)
-    assert any(a[0] == "主卧电热毯 · 开启中" for a in alerts_diff)
-    assert any(a[0] == "次卧电热毯插座 · 开启中" for a in alerts_diff)
+    assert [a[0] for a in alerts_diff].count("主毯") == 1
+    assert [a[0] for a in alerts_diff].count("子毯") == 1
+
+    # 2b. Appliance pills use short names; door plug shows live power when available
+    state_plug = _make_state()[1]
+    state_plug.set_sensor("rack_fan", "on", label="弱电箱风扇")
+    state_plug.set_sensor("soup_cooker", "on", label="煲汤")
+    state_plug.set_sensor("door_plug", "on", label="门外插座")
+    state_plug.set_sensor("door_power", "161.0")
+    alerts_plug = renderer._collect_active_alerts(state_plug)
+    assert [a[0] for a in alerts_plug] == ["弱扇", "煲", "门外161w"]
+
+    state_plug.set_sensor("door_power", "--")
+    alerts_no_power = renderer._collect_active_alerts(state_plug)
+    assert alerts_no_power[-1][0] == "门外"
+
+    state_plug.set_sensor("door_power", "1250.0")
+    alerts_kw = renderer._collect_active_alerts(state_plug)
+    assert alerts_kw[-1][0] == "门外1.2kw"
+
+    # 2c. Both blankets show as 主毯/子毯; temp alerts use concise copy
+    state_both = _make_state()[1]
+    state_both.set_sensor("blanket_main", "on")
+    state_both.set_sensor("blanket_plug", "on")
+    blanket_alerts = [a[0] for a in renderer._collect_active_alerts(state_both)]
+    assert blanket_alerts == ["主毯", "子毯"]
+
+    state_temp = _make_state()[1]
+    state_temp.set_sensor("r3d_temp", "80", label="R3D")
+    state_temp.set_sensor("pi_temp", "80.0", label="树莓派")
+    state_temp.set_sensor("rack_temp", "40.0")
+    state_temp.set_sensor("drybox_hum", "65.0")
+    temp_alerts = [a[0] for a in renderer._collect_active_alerts(state_temp)]
+    assert "干燥箱湿" in temp_alerts
+    assert "弱电高温" in temp_alerts
+    assert "R3D高温" in temp_alerts
+    assert "树莓高温" in temp_alerts
 
     # 3. Idle 4-col bar & active alert pills respond to label changes and handle long names
     state_idle_a = _make_state()[1]

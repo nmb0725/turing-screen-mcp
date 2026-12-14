@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 from contextlib import asynccontextmanager
 import io
+import json
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -13,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .app import DisplayRuntime
 from .mcp_server import LocalRuntimeBackend, create_mcp_server
+from .renderer.config import DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH, update_yaml_config_file
 from .state import CardItem
 
 try:
@@ -37,7 +40,7 @@ class NoticeRequest(BaseModel):
     title: str = "测试通知"
     body: str = "来自浏览器虚拟屏预览的测试插播消息。"
     level: str = "info"
-    duration_sec: float = Field(default=8.0, ge=0.0, le=3600.0)
+    duration_sec: float | None = Field(default=None, ge=0.0, le=3600.0)
 
 
 class CardItemRequest(BaseModel):
@@ -77,6 +80,121 @@ class ControlRequest(BaseModel):
     chart_theme: str | None = None
 
 
+class SettingsRequest(BaseModel):
+    stream_auto_wake: bool | None = None
+    to_black_patch: bool | None = None
+    brightness: int | None = Field(default=None, ge=0, le=100)
+    ipad_enabled: bool | None = None
+    media_auto_switch: bool | None = None
+    media_return_delay_sec: int | None = Field(default=None, ge=0, le=300)
+    camera_auto_overlay: bool | None = None
+    camera_overlay_duration_sec: int | None = Field(default=None, ge=3, le=300)
+    ai_hud_auto_switch: bool | None = None
+    ai_hud_idle_return_sec: int | None = Field(default=None, ge=0, le=3600)
+    notice_duration_sec: int | None = Field(default=None, ge=1, le=300)
+
+
+def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
+    cfg = runtime.config
+    return {
+        "stream_auto_wake": bool(cfg.display.streamdeck_auto_wake),
+        "to_black_patch": bool(cfg.display.to_black_patch),
+        "brightness": int(cfg.display.brightness),
+        "ipad_enabled": bool(cfg.display.ipad_enabled),
+        "media_auto_switch": bool(cfg.media.auto_switch),
+        "media_return_delay_sec": int(round(float(cfg.media.return_delay_sec))),
+        "camera_auto_overlay": bool(cfg.camera.auto_overlay),
+        "camera_overlay_duration_sec": int(round(float(cfg.camera.duration_sec))),
+        "ai_hud_auto_switch": bool(cfg.ai_hud.auto_switch),
+        "ai_hud_idle_return_sec": int(round(float(cfg.ai_hud.idle_return_sec))),
+        "notice_duration_sec": int(round(float(cfg.notice.duration_sec))),
+    }
+
+
+def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[str, object]:
+    cfg = runtime.config
+    updates: dict[tuple[str, str], object] = {}
+    needs_render = False
+    needs_wake = False
+
+    if "stream_auto_wake" in values:
+        val = bool(values["stream_auto_wake"])
+        cfg.display.streamdeck_auto_wake = val
+        updates[("display", "streamdeck_auto_wake")] = val
+    if "to_black_patch" in values:
+        val = bool(values["to_black_patch"])
+        updates[("display", "to_black_patch")] = val
+    if "brightness" in values:
+        val = max(0, min(100, int(values["brightness"])))
+        cfg.display.brightness = val
+        updates[("display", "brightness")] = val
+    if "ipad_enabled" in values:
+        val = bool(values["ipad_enabled"])
+        cfg.display.ipad_enabled = val
+        updates[("display", "ipad_enabled")] = val
+    if "media_auto_switch" in values:
+        val = bool(values["media_auto_switch"])
+        cfg.media.auto_switch = val
+        if not val:
+            runtime.state.media_auto_suppressed = False
+        updates[("media", "auto_switch")] = val
+        needs_render = True
+        needs_wake = True
+    if "media_return_delay_sec" in values:
+        val = max(0, min(300, int(values["media_return_delay_sec"])))
+        cfg.media.return_delay_sec = float(val)
+        updates[("media", "return_delay_sec")] = float(val)
+        needs_wake = True
+    if "camera_auto_overlay" in values:
+        val = bool(values["camera_auto_overlay"])
+        cfg.camera.auto_overlay = val
+        updates[("camera", "auto_overlay")] = val
+    if "camera_overlay_duration_sec" in values:
+        val = max(3, min(300, int(values["camera_overlay_duration_sec"])))
+        cfg.camera.duration_sec = float(val)
+        updates[("camera", "duration_sec")] = float(val)
+    if "ai_hud_auto_switch" in values:
+        val = bool(values["ai_hud_auto_switch"])
+        cfg.ai_hud.auto_switch = val
+        if not val:
+            runtime.state.ai_auto_suppressed = False
+        updates[("ai_hud", "auto_switch")] = val
+        needs_render = True
+        needs_wake = True
+    if "ai_hud_idle_return_sec" in values:
+        val = max(0, min(3600, int(values["ai_hud_idle_return_sec"])))
+        cfg.ai_hud.idle_return_sec = float(val)
+        updates[("ai_hud", "idle_return_sec")] = float(val)
+        needs_wake = True
+    if "notice_duration_sec" in values:
+        val = max(1, min(300, int(values["notice_duration_sec"])))
+        cfg.notice.duration_sec = float(val)
+        updates[("notice", "duration_sec")] = float(val)
+
+    if updates:
+        target = cfg.source_path
+        seed_from: Path | None = None
+        if target is None or Path(target).resolve() == DEFAULT_CONFIG_PATH.resolve():
+            target = LOCAL_CONFIG_PATH
+            seed_from = DEFAULT_CONFIG_PATH
+        update_yaml_config_file(target, updates, seed_from=seed_from)
+        cfg.source_path = Path(target)
+
+    if "to_black_patch" in values:
+        runtime.apply_to_black_patch(bool(values["to_black_patch"]))
+    if "brightness" in values:
+        runtime.set_brightness(int(cfg.display.brightness))
+    elif needs_render:
+        runtime.render_once(
+            push_hardware=(runtime.state.hardware_connected and runtime.state.screen_on),
+            sample_system=False,
+        )
+    if needs_wake:
+        runtime.wake_loop()
+
+    return _settings_payload(runtime)
+
+
 class HaChartSeriesRequest(BaseModel):
     entity_id: str
     label: str = ""
@@ -105,11 +223,13 @@ class HaChartRequest(BaseModel):
 
 
 class HaCameraRequest(BaseModel):
-    entity_id: str
+    entity_id: str | None = None
+    image_url: str | None = None
     caption: str = "门前画面"
-    duration_sec: float = Field(default=20.0, ge=3.0, le=300.0)
-    toggle: bool = True
+    duration_sec: float | None = Field(default=None, ge=3.0, le=300.0)
+    toggle: bool | None = None
     overlay_key: str | None = None
+    automatic: bool = False
 
 
 _INDEX_HTML = """<!doctype html>
@@ -117,197 +237,931 @@ _INDEX_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Turing 3.5" 虚拟屏预览</title>
+  <title>Turing 3.5" · 虚拟屏预览</title>
   <style>
     :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
     body {
-      margin: 0; padding: 24px;
+      margin: 0;
+      padding: 24px 16px 36px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      background: #070b14; color: #e2e8f0;
-      display: flex; flex-direction: column; align-items: center; gap: 20px;
+      background: #0D111C;
+      color: #F8FAFC;
+      display: flex;
+      justify-content: center;
     }
-    h1 { margin: 0; font-size: 20px; font-weight: 600; color: #f8fafc; }
-    .sub { color: #94a3b8; font-size: 13px; margin-top: 4px; }
-    .layout { display: flex; flex-wrap: wrap; gap: 24px; justify-content: center; max-width: 980px; width: 100%; }
+    .wrap { width: 100%; max-width: 920px; }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .title-row { display: flex; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 700; color: #F8FAFC; letter-spacing: -0.01em; }
+    .pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      color: #94A3B8;
+      background: #151B2B;
+      border: 1px solid #26324E;
+    }
+    .pill.ok {
+      color: #34D399;
+      background: rgba(52, 211, 153, 0.12);
+      border-color: rgba(52, 211, 153, 0.32);
+    }
+    .pill.warn {
+      color: #FBBF24;
+      background: rgba(251, 191, 36, 0.12);
+      border-color: rgba(251, 191, 36, 0.36);
+    }
+    .pill.err {
+      color: #F87171;
+      background: rgba(248, 113, 113, 0.12);
+      border-color: rgba(248, 113, 113, 0.36);
+    }
+    .nav-links { display: flex; align-items: center; gap: 8px; }
+    .nav-pill {
+      color: #CBD5E1;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      background: #151B2B;
+      border: 1px solid #26324E;
+      border-radius: 999px;
+      padding: 6px 12px;
+      white-space: nowrap;
+      transition: background .15s, border-color .15s;
+    }
+    .nav-pill:hover { background: #1E293B; border-color: #38BDF8; color: #F8FAFC; }
+    .layout {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: flex-start;
+    }
     .bezel {
-      background: #111827; border: 2px solid #26324d; border-radius: 18px;
-      padding: 16px; box-shadow: 0 20px 50px rgba(0,0,0,0.55);
-      display: flex; flex-direction: column; align-items: center; gap: 10px;
+      background: #151B2B;
+      border: 1px solid #26324E;
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 0 1 510px;
     }
     #screen-img {
-      width: 480px; height: 320px; max-width: 100%; height: auto;
-      border-radius: 6px; border: 1px solid #334155; background: #000;
-      image-rendering: auto;
+      width: 480px;
+      max-width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 6px;
+      border: 1px solid #1D273E;
+      background: #000000;
+    }
+    .bezel-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: #94A3B8;
+      font-variant-numeric: tabular-nums;
+    }
+    .seq-tag {
+      font-size: 11px;
+      font-weight: 600;
+      color: #CBD5E1;
+      background: #101626;
+      border: 1px solid #26324E;
+      border-radius: 6px;
+      padding: 2px 7px;
+      white-space: nowrap;
     }
     .panel {
-      flex: 1; min-width: 300px; max-width: 400px;
-      background: #0f172a; border: 1px solid #1e293b; border-radius: 14px;
-      padding: 16px; display: flex; flex-direction: column; gap: 14px;
+      flex: 1;
+      min-width: 290px;
+      background: #151B2B;
+      border: 1px solid #26324E;
+      border-left: 3px solid #38BDF8;
+      border-radius: 10px;
+      overflow: hidden;
     }
-    .section-title { font-size: 13px; font-weight: 600; color: #94a3b8; margin-bottom: 6px; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    button {
-      background: #1e293b; color: #f8fafc; border: 1px solid #334155;
-      border-radius: 8px; padding: 7px 12px; cursor: pointer; font-size: 13px;
-    }
-    button:hover { background: #334155; }
-    button.active { background: #0284c7; border-color: #38bdf8; }
-    button.warn { background: #92400e; border-color: #f59e0b; }
-    input[type="text"], textarea, select {
-      width: 100%; box-sizing: border-box;
-      background: #020617; color: #f8fafc; border: 1px solid #334155;
-      border-radius: 8px; padding: 7px 10px; font-size: 13px; font-family: inherit;
+    .panel-sec { padding: 12px 15px; }
+    .panel-sec + .panel-sec { border-top: 1px solid #1D273E; }
+    .section-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #CBD5E1;
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
     }
     .status-grid {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 8px;
-      font-size: 12px; color: #cbd5e1;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
     }
     .stat-box {
-      background: #090f1d; border: 1px solid #1e293b; border-radius: 8px; padding: 8px 10px;
+      background: #101626;
+      border: 1px solid #1D273E;
+      border-radius: 8px;
+      padding: 7px 10px;
     }
-    .stat-k { color: #64748b; font-size: 11px; }
-    .stat-v { font-weight: 600; margin-top: 2px; }
+    .stat-k { color: #94A3B8; font-size: 11px; }
+    .stat-v { color: #F8FAFC; font-size: 12.5px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .row { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+    button {
+      background: #101626;
+      color: #CBD5E1;
+      border: 1px solid #26324E;
+      border-radius: 8px;
+      padding: 6px 11px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      transition: background .15s, border-color .15s;
+    }
+    button:hover { background: #1E293B; color: #F8FAFC; }
+    button.active { background: #0284C7; border-color: #38BDF8; color: #F8FAFC; }
+    .range-wrap { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 140px; }
+    .range-wrap input[type="range"] { flex: 1; accent-color: #38BDF8; cursor: pointer; }
+    .range-val { font-size: 12.5px; font-weight: 700; color: #F8FAFC; min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+    details.debug-box summary {
+      font-size: 12px;
+      font-weight: 600;
+      color: #94A3B8;
+      cursor: pointer;
+      user-select: none;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    details.debug-box summary::after { content: "展开"; font-size: 11px; color: #64748B; }
+    details.debug-box[open] summary::after { content: "收起"; }
+    .debug-body { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    input[type="text"], textarea, select {
+      width: 100%;
+      background: #0D111C;
+      color: #F8FAFC;
+      border: 1px solid #26324E;
+      border-radius: 8px;
+      padding: 6px 9px;
+      font-size: 12.5px;
+      font-family: inherit;
+      outline: none;
+    }
+    input[type="text"]:focus, textarea:focus, select:focus { border-color: #38BDF8; }
   </style>
 </head>
 <body>
-  <div style="text-align:center">
-    <h1>Turing 3.5&quot; Smart Screen · 虚拟屏预览与控制台</h1>
-    <div class="sub">480×320 实时画面同步（无真机也可完整预览排版与动画） · <a href="/ipad" style="color:#38bdf8;text-decoration:none;">全屏 iPad 2 模式</a></div>
-  </div>
-
-  <div class="layout">
-    <div class="bezel">
-      <img id="screen-img" src="/preview/frame.png" width="480" height="320" alt="Virtual Screen" />
-      <div class="sub" id="frame-meta">正在连接...</div>
+  <div class="wrap">
+    <div class="header">
+      <div class="title-row">
+        <h1>Turing 3.5" 虚拟屏预览</h1>
+        <span class="pill" id="conn-pill">连接中</span>
+      </div>
+      <div class="nav-links">
+        <a class="nav-pill" href="/ipad">iPad 副屏</a>
+        <a class="nav-pill" href="/settings">功能设置</a>
+      </div>
     </div>
 
-    <div class="panel">
-      <div>
-        <div class="section-title">运行状态</div>
-        <div class="status-grid">
-          <div class="stat-box"><div class="stat-k">串口硬件</div><div class="stat-v" id="st-hw">-</div></div>
-          <div class="stat-box"><div class="stat-k">当前页面</div><div class="stat-v" id="st-page">-</div></div>
-          <div class="stat-box"><div class="stat-k">背光状态</div><div class="stat-v" id="st-power">-</div></div>
-          <div class="stat-box"><div class="stat-k">脏矩形传输</div><div class="stat-v" id="st-perf">-</div></div>
+    <div class="layout">
+      <div class="bezel">
+        <img id="screen-img" src="/preview/frame.png" width="480" height="320" alt="Virtual Screen" />
+        <div class="bezel-meta">
+          <span id="frame-meta">正在连接...</span>
+          <span class="seq-tag" id="frame-seq-badge">#--</span>
         </div>
       </div>
 
-      <div>
-        <div class="section-title">页面切换</div>
-        <div class="row" id="page-buttons"></div>
-      </div>
-
-      <div>
-        <div class="section-title">背光与电源 (<span id="br-label">80</span>%)</div>
-        <div class="row">
-          <input id="br-slider" type="range" min="0" max="100" value="80" style="flex:1" />
-          <button id="btn-power-on">亮屏</button>
-          <button id="btn-power-off">息屏</button>
-        </div>
-      </div>
-
-      <div>
-        <div class="section-title">模拟远程通知插播</div>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          <input id="nt-title" type="text" value="门口有人按门铃" />
-          <textarea id="nt-body" rows="2">快递员正在门口等待，请查看手机门禁或前门画面。</textarea>
-          <div class="row">
-            <select id="nt-level" style="flex:1">
-              <option value="info">普通通知 (info)</option>
-              <option value="warn">提醒 (warn)</option>
-              <option value="alert">告警 (alert)</option>
-            </select>
-            <button id="btn-notice" class="active">发送插播 (8s)</button>
-            <button id="btn-card">测试动态卡片</button>
-            <button id="btn-clear">恢复</button>
+      <div class="panel">
+        <div class="panel-sec">
+          <div class="section-title">运行状态</div>
+          <div class="status-grid">
+            <div class="stat-box"><div class="stat-k">硬件连接</div><div class="stat-v" id="st-hw">-</div></div>
+            <div class="stat-box"><div class="stat-k">当前页面</div><div class="stat-v" id="st-page">-</div></div>
+            <div class="stat-box"><div class="stat-k">背光状态</div><div class="stat-v" id="st-power">-</div></div>
+            <div class="stat-box"><div class="stat-k">刷屏传输</div><div class="stat-v" id="st-perf">-</div></div>
           </div>
+        </div>
+
+        <div class="panel-sec">
+          <div class="section-title">页面切换</div>
+          <div class="row" id="page-buttons"></div>
+        </div>
+
+        <div class="panel-sec">
+          <div class="section-title">背光与电源</div>
+          <div class="row">
+            <div class="range-wrap">
+              <input id="br-slider" type="range" min="0" max="100" value="50" />
+              <span class="range-val" id="br-label">50%</span>
+            </div>
+            <button id="btn-power-on">亮屏</button>
+            <button id="btn-power-off">息屏</button>
+            <button id="btn-clear">清插播</button>
+          </div>
+        </div>
+
+        <div class="panel-sec">
+          <details class="debug-box">
+            <summary>调试 · 模拟插播通知 / 卡片</summary>
+            <div class="debug-body">
+              <input id="nt-title" type="text" value="门口有人按门铃" />
+              <textarea id="nt-body" rows="2">快递员正在门口等待，请查看手机门禁或前门画面。</textarea>
+              <div class="row">
+                <select id="nt-level" style="flex:1">
+                  <option value="info">普通通知 (info)</option>
+                  <option value="warn">提醒 (warn)</option>
+                  <option value="alert">告警 (alert)</option>
+                </select>
+                <button id="btn-notice" class="active">发送插播</button>
+                <button id="btn-card">测试卡片</button>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
     </div>
   </div>
 
   <script>
-    const imgEl = document.getElementById('screen-img');
-    const brSlider = document.getElementById('br-slider');
-    const brLabel = document.getElementById('br-label');
-    let currentPages = [];
+    (function () {
+      var imgEl = document.getElementById('screen-img');
+      var brSlider = document.getElementById('br-slider');
+      var brLabel = document.getElementById('br-label');
+      var pillEl = document.getElementById('conn-pill');
+      var seqEl = document.getElementById('frame-seq-badge');
+      var currentPages = [];
+      var lastSeq = -1;
+      var lastEpoch = '';
+      var pollTimer = null;
+      var draggingSlider = false;
 
-    async function postJson(url, payload) {
-      await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload ? JSON.stringify(payload) : '{}'
+      function scheduleNext(ms) {
+        if (pollTimer) clearTimeout(pollTimer);
+        pollTimer = setTimeout(pollStatus, ms);
+      }
+
+      function loadFrameIfChanged(seq, epoch) {
+        if (seq === lastSeq && epoch === lastEpoch) return;
+        var loader = new Image();
+        loader.onload = function () {
+          loader.onload = null;
+          loader.onerror = null;
+          imgEl.src = loader.src;
+          lastSeq = seq;
+          lastEpoch = epoch;
+        };
+        loader.onerror = function () {
+          loader.onload = null;
+          loader.onerror = null;
+        };
+        loader.src = '/preview/frame.png?seq=' + encodeURIComponent(String(seq)) + '&e=' + encodeURIComponent(epoch || '');
+      }
+
+      async function postJson(url, payload) {
+        await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload ? JSON.stringify(payload) : '{}'
+        });
+        scheduleNext(30);
+      }
+
+      async function pollStatus() {
+        var nextDelay = 1000;
+        try {
+          var res = await fetch('/preview/status', { cache: 'no-store' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          var st = await res.json();
+
+          pillEl.textContent = st.hardware_connected ? '硬件在线' : '虚拟预览';
+          pillEl.className = 'pill ' + (st.hardware_connected ? 'ok' : 'warn');
+
+          document.getElementById('st-hw').textContent = st.hardware_connected ? st.hardware_port : '未接真机';
+          document.getElementById('st-page').textContent = st.overlay_active ? (st.active_page_id + ' [插播]') : st.active_page_id;
+          document.getElementById('st-power').textContent = st.screen_on ? ('开启 (' + st.brightness + '%)') : '已息屏';
+          if (st.last_present) {
+            document.getElementById('st-perf').textContent =
+              (st.last_present.bytes_sent / 1024).toFixed(1) + ' KB / ' + st.last_present.elapsed_ms + ' ms';
+          } else {
+            document.getElementById('st-perf').textContent = '虚拟渲染';
+          }
+          document.getElementById('frame-meta').textContent =
+            st.system.hostname + ' · CPU ' + st.system.cpu_percent + '% · 内存 ' + st.system.mem_percent + '%';
+
+          var seq = typeof st.frame_seq === 'number' ? st.frame_seq : 0;
+          var epoch = typeof st.frame_epoch === 'string' ? st.frame_epoch : '';
+          seqEl.textContent = '#' + seq;
+          loadFrameIfChanged(seq, epoch);
+
+          if (!draggingSlider) {
+            brSlider.value = st.brightness;
+            brLabel.textContent = st.brightness + '%';
+          }
+
+          var container = document.getElementById('page-buttons');
+          if (JSON.stringify(currentPages) !== JSON.stringify(st.page_ids) || container.dataset.active !== st.active_page_id) {
+            currentPages = st.page_ids;
+            container.dataset.active = st.active_page_id;
+            container.innerHTML = '';
+            st.page_ids.forEach(function (pid) {
+              var btn = document.createElement('button');
+              btn.textContent = pid;
+              if (pid === st.active_page_id) btn.className = 'active';
+              btn.onclick = function () { postJson('/preview/page', { page_id: pid }); };
+              container.appendChild(btn);
+            });
+          }
+        } catch (e) {
+          pillEl.textContent = '连接断开';
+          pillEl.className = 'pill err';
+          nextDelay = 2500;
+        }
+        scheduleNext(nextDelay);
+      }
+
+      brSlider.addEventListener('input', function () {
+        draggingSlider = true;
+        brLabel.textContent = brSlider.value + '%';
       });
-      refreshFrame();
-      refreshStatus();
-    }
+      brSlider.addEventListener('change', function () {
+        draggingSlider = false;
+        postJson('/preview/brightness', { brightness: Number(brSlider.value) });
+      });
+      document.getElementById('btn-power-on').onclick = function () { postJson('/preview/power', { on: true }); };
+      document.getElementById('btn-power-off').onclick = function () { postJson('/preview/power', { on: false }); };
+      document.getElementById('btn-clear').onclick = function () { postJson('/preview/clear-overlay'); };
+      document.getElementById('btn-notice').onclick = function () {
+        postJson('/preview/demo-notice', {
+          title: document.getElementById('nt-title').value,
+          body: document.getElementById('nt-body').value,
+          level: document.getElementById('nt-level').value,
+          duration_sec: 8
+        });
+      };
+      document.getElementById('btn-card').onclick = function () {
+        postJson('/api/card', {
+          title: 'AI 动态卡片示例',
+          items: [
+            { label: '构建状态', value: 'PASS', color: '#34D399' },
+            { label: '耗时', value: '12.4', unit: 's', color: '#38BDF8' },
+            { label: '任务队列', value: '3/3', color: '#A78BFA' },
+            { label: '当前功耗', value: '312', unit: 'W', color: '#FBBF24' }
+          ],
+          chart_values: [18, 25, 42, 37, 55, 48, 30, 22],
+          footer: '由 HTTP /api/card 或 MCP screen_render_card 生成',
+          duration_sec: 8
+        });
+      };
 
-    function refreshFrame() {
-      imgEl.src = '/preview/frame.png?t=' + Date.now();
-    }
+      pollStatus();
+    })();
+  </script>
+</body>
+</html>
+"""
 
-    async function refreshStatus() {
-      try {
-        const res = await fetch('/preview/status');
-        const st = await res.json();
-        document.getElementById('st-hw').textContent = st.hardware_connected ? `已连接 (${st.hardware_port})` : '仅虚拟预览';
-        document.getElementById('st-page').textContent = st.overlay_active ? `${st.active_page_id} [插播中]` : st.active_page_id;
-        document.getElementById('st-power').textContent = st.screen_on ? `开启 (${st.brightness}%)` : '已息屏';
-        if (st.last_present) {
-          document.getElementById('st-perf').textContent =
-            `${(st.last_present.bytes_sent/1024).toFixed(1)} KB / ${st.last_present.elapsed_ms} ms`;
-        } else {
-          document.getElementById('st-perf').textContent = '虚拟渲染中';
+_SETTINGS_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Turing 3.5" · 功能设置</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 36px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #0D111C;
+      color: #F8FAFC;
+      display: flex;
+      justify-content: center;
+    }
+    .wrap { width: 100%; max-width: 680px; }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .title-row { display: flex; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 700; color: #F8FAFC; letter-spacing: -0.01em; }
+    .status-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      color: #34D399;
+      background: rgba(52, 211, 153, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.32);
+    }
+    .status-pill.dirty {
+      color: #FBBF24;
+      background: rgba(251, 191, 36, 0.12);
+      border-color: rgba(251, 191, 36, 0.36);
+    }
+    .nav-links { display: flex; align-items: center; gap: 8px; }
+    .nav-pill {
+      color: #CBD5E1;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+      background: #151B2B;
+      border: 1px solid #26324E;
+      border-radius: 999px;
+      padding: 6px 12px;
+      white-space: nowrap;
+      transition: background .15s, border-color .15s, opacity .15s;
+    }
+    .nav-pill:hover { background: #1E293B; border-color: #38BDF8; color: #F8FAFC; }
+    .nav-pill.dimmed { opacity: 0.4; pointer-events: none; }
+    .card {
+      background: #151B2B;
+      border: 1px solid #26324E;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .card.accent-cyan { border-left: 3px solid #38BDF8; }
+    .card.accent-emerald { border-left: 3px solid #34D399; }
+    .card + .card { margin-top: 12px; }
+    .card-title {
+      padding: 9px 16px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #CBD5E1;
+      letter-spacing: 0.04em;
+      background: #101626;
+      border-bottom: 1px solid #1D273E;
+    }
+    .item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 16px;
+    }
+    .item + .item { border-top: 1px solid #1D273E; }
+    .info { min-width: 0; flex: 1; }
+    .name {
+      font-size: 14px;
+      font-weight: 600;
+      color: #F8FAFC;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex: 0 0 auto;
+    }
+    .desc {
+      margin-top: 3px;
+      font-size: 12px;
+      color: #94A3B8;
+      line-height: 1.4;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .controls { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+    .num-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: #0D111C;
+      border: 1px solid #26324E;
+      border-radius: 8px;
+      padding: 4px 8px;
+      font-size: 12px;
+      color: #94A3B8;
+      transition: border-color .15s, opacity .15s;
+    }
+    .num-field:focus-within { border-color: #38BDF8; }
+    .num-field.invalid { border-color: #F87171; }
+    .num-field input {
+      width: 48px;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: #F8FAFC;
+      font-size: 13px;
+      font-weight: 600;
+      text-align: right;
+      font-family: inherit;
+      font-variant-numeric: tabular-nums;
+      padding: 0;
+    }
+    .num-field input::-webkit-outer-spin-button,
+    .num-field input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    .num-field input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+    .num-field.disabled { opacity: 0.4; }
+    .num-field.disabled input { pointer-events: none; }
+    .range-wrap { display: flex; align-items: center; gap: 10px; }
+    .range-wrap input[type="range"] {
+      width: 136px;
+      accent-color: #38BDF8;
+      cursor: pointer;
+    }
+    .range-val {
+      min-width: 38px;
+      text-align: right;
+      font-size: 13px;
+      font-weight: 700;
+      color: #F8FAFC;
+      font-variant-numeric: tabular-nums;
+    }
+    .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex: 0 0 auto; cursor: pointer; }
+    .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+    .track {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: #24304A;
+      border: 1px solid #26324E;
+      transition: background .15s, border-color .15s;
+    }
+    .thumb {
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #94A3B8;
+      transition: transform .15s, background .15s;
+    }
+    .switch input:checked + .track { background: #0284C7; border-color: #38BDF8; }
+    .switch input:checked + .track .thumb { transform: translateX(18px); background: #F8FAFC; }
+    .action-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 14px;
+      padding: 0 2px;
+    }
+    .change-hint { font-size: 12px; color: #94A3B8; }
+    .actions { display: flex; gap: 8px; }
+    button {
+      background: #151B2B;
+      color: #CBD5E1;
+      border: 1px solid #26324E;
+      border-radius: 8px;
+      padding: 7px 14px;
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: inherit;
+      transition: background .15s, border-color .15s, opacity .15s;
+    }
+    button:hover:not(:disabled) { background: #1E293B; color: #F8FAFC; }
+    button:disabled { opacity: 0.45; cursor: default; }
+    button.primary { background: #0284C7; border-color: #38BDF8; color: #F8FAFC; }
+    button.primary:hover:not(:disabled) { background: #0369A1; }
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 24px;
+      transform: translateX(-50%);
+      background: #151B2B;
+      border: 1px solid #38BDF8;
+      color: #F8FAFC;
+      padding: 9px 15px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity .18s;
+    }
+    .toast.show { opacity: 1; }
+    @media (max-width: 560px) {
+      .item { flex-direction: column; align-items: stretch; gap: 10px; }
+      .controls { justify-content: flex-end; }
+      .desc { white-space: normal; }
+      .action-bar { flex-direction: column; align-items: stretch; }
+      .actions { justify-content: flex-end; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="title-row">
+        <h1>功能设置</h1>
+        <span class="status-pill" id="status-pill">已同步</span>
+      </div>
+      <div class="nav-links">
+        <a class="nav-pill" href="/">← 预览</a>
+        <a class="nav-pill" id="ipad-link" href="/ipad">iPad 副屏</a>
+      </div>
+    </div>
+
+    <div class="card accent-cyan">
+      <div class="card-title">自动联动</div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#EF4444"></span>音乐播放自动插屏</div>
+          <div class="desc">播歌自动切入，停播后按设定秒数退回主页</div>
+        </div>
+        <div class="controls">
+          <label class="num-field" id="field-media_return_delay_sec">
+            <input type="number" id="opt-media_return_delay_sec" min="0" max="300" step="1" data-enable-by="media_auto_switch" />
+            <span>秒</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="opt-media_auto_switch" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#FBBF24"></span>摄像头自动插屏</div>
+          <div class="desc">收到 HA 推送时自动弹出抓拍画面</div>
+        </div>
+        <div class="controls">
+          <label class="num-field" id="field-camera_overlay_duration_sec">
+            <input type="number" id="opt-camera_overlay_duration_sec" min="3" max="300" step="1" data-enable-by="camera_auto_overlay" />
+            <span>秒</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="opt-camera_auto_overlay" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#A78BFA"></span>AI HUD 自动插屏</div>
+          <div class="desc">会话运行时自动接管，空闲超时退回主页</div>
+        </div>
+        <div class="controls">
+          <label class="num-field" id="field-ai_hud_idle_return_sec">
+            <input type="number" id="opt-ai_hud_idle_return_sec" min="0" max="3600" step="5" data-enable-by="ai_hud_auto_switch" />
+            <span>秒</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="opt-ai_hud_auto_switch" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#38BDF8"></span>Stream Deck 自动唤醒</div>
+          <div class="desc">Mac 唤醒后自动检测并恢复异常连接</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-stream_auto_wake" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#34D399"></span>iPad 页面功能</div>
+          <div class="desc">开放 /ipad 全屏副屏（兼容 iPad 2 Safari）</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-ipad_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card accent-emerald">
+      <div class="card-title">显示与通知</div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name">默认亮度</div>
+          <div class="desc">启动、唤醒及当前屏幕背光亮度</div>
+        </div>
+        <div class="controls">
+          <div class="range-wrap">
+            <input type="range" id="opt-brightness" min="0" max="100" step="1" />
+            <span class="range-val" id="val-brightness">50%</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name">系统通知默认时长</div>
+          <div class="desc">通知未指定时长时的默认停留秒数</div>
+        </div>
+        <div class="controls">
+          <label class="num-field" id="field-notice_duration_sec">
+            <input type="number" id="opt-notice_duration_sec" min="1" max="300" step="1" />
+            <span>秒</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name">息屏硬件快清</div>
+          <div class="desc">开启使用硬件快清 + 160×320 黑条；关闭改用保守整帧黑图</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-to_black_patch" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="action-bar">
+      <span class="change-hint" id="change-hint">写入 config.yaml 并实时生效</span>
+      <div class="actions">
+        <button type="button" id="btn-reset" disabled>重置</button>
+        <button type="button" id="btn-save" class="primary" disabled>保存设置</button>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (function () {
+      var INITIAL = __INITIAL_SETTINGS__;
+      var keys = Object.keys(INITIAL);
+      var hintEl = document.getElementById('change-hint');
+      var pillEl = document.getElementById('status-pill');
+      var ipadLinkEl = document.getElementById('ipad-link');
+      var brValEl = document.getElementById('val-brightness');
+      var resetBtn = document.getElementById('btn-reset');
+      var saveBtn = document.getElementById('btn-save');
+      var toastEl = document.getElementById('toast');
+      var toastTimer = null;
+      var saving = false;
+      var dirtyCount = 0;
+
+      function showToast(text) {
+        toastEl.textContent = text;
+        toastEl.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2200);
+      }
+
+      function refreshFieldStates() {
+        keys.forEach(function (key) {
+          var input = document.getElementById('opt-' + key);
+          if (!input) return;
+          if (key === 'brightness' && brValEl) {
+            brValEl.textContent = input.value + '%';
+          }
+          if (key === 'ipad_enabled' && ipadLinkEl) {
+            ipadLinkEl.classList.toggle('dimmed', !input.checked);
+          }
+          if (input.dataset.enableBy) {
+            var master = document.getElementById('opt-' + input.dataset.enableBy);
+            var field = document.getElementById('field-' + key);
+            var disabled = Boolean(master && !master.checked);
+            input.disabled = disabled;
+            if (field) field.classList.toggle('disabled', disabled);
+          }
+          var fieldBox = document.getElementById('field-' + key);
+          if (fieldBox) fieldBox.classList.remove('invalid');
+        });
+      }
+
+      function refreshChanges() {
+        var changed = 0;
+        keys.forEach(function (key) {
+          var input = document.getElementById('opt-' + key);
+          if (!input) return;
+          if (typeof INITIAL[key] === 'boolean') {
+            if (input.checked !== Boolean(INITIAL[key])) changed += 1;
+          } else {
+            var raw = String(input.value || '').trim();
+            if (raw === '' || Number(raw) !== Number(INITIAL[key])) changed += 1;
+          }
+        });
+        dirtyCount = changed;
+        if (!saving) {
+          resetBtn.disabled = changed === 0;
+          saveBtn.disabled = changed === 0;
+          pillEl.textContent = changed ? ('未保存 · ' + changed + ' 项') : '已同步';
+          pillEl.className = 'status-pill' + (changed ? ' dirty' : '');
+          hintEl.textContent = changed ? ('已修改 ' + changed + ' 项（Ctrl/Cmd+S 保存）') : '写入 config.yaml 并实时生效';
         }
-        document.getElementById('frame-meta').textContent =
-          `${st.system.hostname} (${st.system.platform}) · CPU ${st.system.cpu_percent}% · MEM ${st.system.mem_percent}%`;
+      }
 
-        brSlider.value = st.brightness;
-        brLabel.textContent = st.brightness;
+      function applyInitial() {
+        keys.forEach(function (key) {
+          var input = document.getElementById('opt-' + key);
+          if (!input) return;
+          if (typeof INITIAL[key] === 'boolean') {
+            input.checked = Boolean(INITIAL[key]);
+          } else {
+            input.value = INITIAL[key];
+          }
+        });
+        refreshFieldStates();
+        refreshChanges();
+      }
 
-        const container = document.getElementById('page-buttons');
-        if (JSON.stringify(currentPages) !== JSON.stringify(st.page_ids) || container.dataset.active !== st.active_page_id) {
-          currentPages = st.page_ids;
-          container.dataset.active = st.active_page_id;
-          container.innerHTML = '';
-          st.page_ids.forEach(pid => {
-            const btn = document.createElement('button');
-            btn.textContent = pid;
-            if (pid === st.active_page_id) btn.className = 'active';
-            btn.onclick = () => postJson('/preview/page', { page_id: pid });
-            container.appendChild(btn);
-          });
+      function saveSettings() {
+        if (saving || dirtyCount === 0) return;
+        var payload = {};
+        for (var i = 0; i < keys.length; i++) {
+          var key = keys[i];
+          var input = document.getElementById('opt-' + key);
+          if (!input) continue;
+          if (typeof INITIAL[key] === 'boolean') {
+            payload[key] = input.checked;
+            continue;
+          }
+          var raw = String(input.value || '').trim();
+          var num = Number(raw);
+          var min = input.min !== '' ? Number(input.min) : -Infinity;
+          var max = input.max !== '' ? Number(input.max) : Infinity;
+          if (raw === '' || isNaN(num) || num < min || num > max) {
+            var fieldBox = document.getElementById('field-' + key);
+            if (fieldBox) fieldBox.classList.add('invalid');
+            if (!input.disabled) input.focus();
+            showToast('请检查数值范围（' + min + ' ~ ' + max + '）');
+            return;
+          }
+          payload[key] = Math.round(num);
         }
-      } catch (e) {}
-    }
 
-    brSlider.addEventListener('input', () => { brLabel.textContent = brSlider.value; });
-    brSlider.addEventListener('change', () => postJson('/preview/brightness', { brightness: Number(brSlider.value) }));
-    document.getElementById('btn-power-on').onclick = () => postJson('/preview/power', { on: true });
-    document.getElementById('btn-power-off').onclick = () => postJson('/preview/power', { on: false });
-    document.getElementById('btn-clear').onclick = () => postJson('/preview/clear-overlay');
-    document.getElementById('btn-notice').onclick = () => postJson('/preview/demo-notice', {
-      title: document.getElementById('nt-title').value,
-      body: document.getElementById('nt-body').value,
-      level: document.getElementById('nt-level').value,
-      duration_sec: 8
-    });
-    document.getElementById('btn-card').onclick = () => postJson('/api/card', {
-      title: 'AI 动态卡片示例',
-      items: [
-        { label: '构建状态', value: 'PASS', color: '#34D399' },
-        { label: '耗时', value: '12.4', unit: 's', color: '#38BDF8' },
-        { label: '任务队列', value: '3/3', color: '#A78BFA' },
-        { label: '当前功耗', value: '312', unit: 'W', color: '#FBBF24' }
-      ],
-      chart_values: [18, 25, 42, 37, 55, 48, 30, 22],
-      footer: '由 HTTP /api/card 或 MCP screen_render_card 生成',
-      duration_sec: 8
-    });
+        saving = true;
+        saveBtn.disabled = true;
+        resetBtn.disabled = true;
+        hintEl.textContent = '保存中...';
+        fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }).then(function (resp) {
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          return resp.json();
+        }).then(function (data) {
+          if (data.settings) INITIAL = data.settings;
+          saving = false;
+          applyInitial();
+          showToast('设置已保存并生效');
+        }).catch(function (err) {
+          saving = false;
+          refreshChanges();
+          showToast('保存失败：' + err.message);
+        });
+      }
 
-    setInterval(refreshFrame, 800);
-    setInterval(refreshStatus, 1000);
-    refreshStatus();
+      keys.forEach(function (key) {
+        var input = document.getElementById('opt-' + key);
+        if (!input) return;
+        var evt = typeof INITIAL[key] === 'boolean' ? 'change' : 'input';
+        input.addEventListener(evt, function () {
+          refreshFieldStates();
+          refreshChanges();
+        });
+      });
+
+      resetBtn.addEventListener('click', function () {
+        applyInitial();
+        showToast('已恢复初始状态');
+      });
+
+      saveBtn.addEventListener('click', saveSettings);
+
+      document.addEventListener('keydown', function (e) {
+        if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
+          e.preventDefault();
+          saveSettings();
+        }
+      });
+
+      applyInitial();
+    })();
   </script>
 </body>
 </html>
@@ -459,6 +1313,7 @@ _KIOSK_HTML = """<!doctype html>
 
       var bootAt = Date.now();
       var lastSeq = -1;
+      var lastEpoch = '';
       var hasFrame = false;
       var screenOn = true;
       var hudVisible = false;
@@ -527,13 +1382,14 @@ _KIOSK_HTML = """<!doctype html>
         scheduleNext(Math.min(5000, 1500 + failCount * 500));
       }
 
-      function loadFrame(seq, forceNow) {
+      function loadFrame(seq, epoch, forceNow) {
         var loader = new Image();
         loader.onload = function () {
           loader.onload = null;
           loader.onerror = null;
           imgEl.src = loader.src;
           lastSeq = seq;
+          lastEpoch = epoch;
           hasFrame = true;
           failCount = 0;
           hideBanner();
@@ -546,7 +1402,8 @@ _KIOSK_HTML = """<!doctype html>
           loader.onerror = null;
           handleFailure('画面加载失败，重试中...');
         };
-        var q = forceNow ? ('f=' + Date.now()) : ('seq=' + encodeURIComponent(String(seq)));
+        var q = 'seq=' + encodeURIComponent(String(seq)) + '&e=' + encodeURIComponent(epoch);
+        if (forceNow) q += '&f=' + Date.now();
         loader.src = '/preview/frame.png?' + q;
       }
 
@@ -577,8 +1434,9 @@ _KIOSK_HTML = """<!doctype html>
             }
 
             var seq = typeof data.frame_seq === 'number' ? data.frame_seq : 0;
-            if (screenOn && (!hasFrame || seq !== lastSeq)) {
-              loadFrame(seq, false);
+            var epoch = typeof data.frame_epoch === 'string' ? data.frame_epoch : '';
+            if (screenOn && (!hasFrame || seq !== lastSeq || epoch !== lastEpoch)) {
+              loadFrame(seq, epoch, false);
               return;
             }
             inFlight = false;
@@ -624,10 +1482,7 @@ _KIOSK_HTML = """<!doctype html>
         if (actionType === 'refresh') {
           resetHudTimer();
           if (pollTimer) clearTimeout(pollTimer);
-          if (!inFlight) {
-            inFlight = true;
-            loadFrame(lastSeq, true);
-          }
+          window.location.reload();
           return;
         }
         if (actionUrl) {
@@ -650,10 +1505,12 @@ _KIOSK_HTML = """<!doctype html>
 
 def _build_frame_response(runtime: DisplayRuntime, request: Request) -> Response:
     png, seq = runtime.get_latest_frame()
-    etag = f'"f-{seq}"'
+    epoch = runtime.get_frame_epoch()
+    etag = f'"f-{epoch}-{seq}"'
     headers = {
         "Cache-Control": "no-cache",
         "ETag": etag,
+        "X-Frame-Epoch": epoch,
         "X-Frame-Seq": str(seq),
     }
     inm = request.headers.get("if-none-match", "")
@@ -667,6 +1524,7 @@ def _build_frame_response(runtime: DisplayRuntime, request: Request) -> Response
 def _status_payload(runtime: DisplayRuntime) -> dict[str, object]:
     payload = runtime.state.snapshot_status()
     payload["frame_seq"] = runtime.get_frame_seq()
+    payload["frame_epoch"] = runtime.get_frame_epoch()
     return payload
 
 
@@ -703,13 +1561,37 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
 
     @app.get("/ipad", response_class=HTMLResponse)
     def ipad() -> HTMLResponse:
+        if not runtime.config.display.ipad_enabled:
+            raise HTTPException(status_code=404, detail="iPad page disabled in settings")
         return HTMLResponse(_KIOSK_HTML)
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def settings_page() -> HTMLResponse:
+        html = _SETTINGS_HTML.replace(
+            "__INITIAL_SETTINGS__",
+            json.dumps(_settings_payload(runtime), ensure_ascii=False),
+        )
+        return HTMLResponse(html)
+
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, object]:
+        return {"settings": _settings_payload(runtime)}
+
+    @app.post("/api/settings")
+    def save_settings(req: SettingsRequest) -> dict[str, object]:
+        values = req.model_dump(exclude_none=True)
+        try:
+            settings = _apply_settings(runtime, values)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to save settings: {exc}") from exc
+        return {"ok": True, "settings": settings}
 
     @app.get("/api/frame/meta")
     def get_frame_meta() -> JSONResponse:
         return JSONResponse(
             {
                 "frame_seq": runtime.get_frame_seq(),
+                "frame_epoch": runtime.get_frame_epoch(),
                 "screen_on": runtime.state.screen_on,
                 "active_page_id": runtime.state.active_page_id,
                 "overlay_active": runtime.state.get_active_overlay() is not None,
@@ -921,13 +1803,17 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         title: str = "Stream Deck",
         body: str = "",
         level: str = "info",
-        duration_sec: float = 10.0,
+        duration_sec: float | None = None,
     ) -> dict[str, bool]:
         runtime.show_notice(
             title=title,
             body=body,
             level=level,
-            duration_sec=max(1.0, min(300.0, float(duration_sec))),
+            duration_sec=(
+                None
+                if duration_sec is None
+                else max(1.0, min(300.0, float(duration_sec)))
+            ),
         )
         return {"ok": True}
 
@@ -1058,14 +1944,27 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     @app.post("/api/camera/ha")
     def api_camera_ha(req: HaCameraRequest) -> dict[str, object]:
         try:
-            return runtime.show_ha_camera_snapshot(
-                entity_id=req.entity_id,
-                caption=req.caption,
-                duration_sec=req.duration_sec,
-                toggle=req.toggle,
-                overlay_key=req.overlay_key,
-                async_fetch=False,
-            )
+            if req.image_url:
+                return runtime.show_camera_url(
+                    image_url=req.image_url,
+                    caption=req.caption,
+                    duration_sec=req.duration_sec,
+                    toggle=(False if req.toggle is None else req.toggle),
+                    overlay_key=req.overlay_key,
+                    async_fetch=False,
+                    automatic=req.automatic,
+                )
+            if req.entity_id:
+                return runtime.show_ha_camera_snapshot(
+                    entity_id=req.entity_id,
+                    caption=req.caption,
+                    duration_sec=(20.0 if req.duration_sec is None else req.duration_sec),
+                    toggle=(True if req.toggle is None else req.toggle),
+                    overlay_key=req.overlay_key,
+                    async_fetch=False,
+                    automatic=req.automatic,
+                )
+            raise ValueError("entity_id or image_url is required")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

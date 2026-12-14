@@ -191,7 +191,7 @@ class _FakeUsbDevice:
         return len(raw)
 
 
-def test_usb_bulk_transport_isolated_header_and_65536_chunks():
+def test_usb_bulk_transport_isolated_header_and_4096_chunks():
     fake_usb = _FakeUsbDevice()
 
     with (
@@ -221,7 +221,7 @@ def test_usb_bulk_transport_isolated_header_and_65536_chunks():
         screen.close()
 
     assert written == 6 + 131072
-    assert [len(call[1]) for call in fake_usb.writes] == [6, 65536, 65536]
+    assert [len(call[1]) for call in fake_usb.writes] == [6] + [4096] * 32
     assert all(call[0] == 0x03 for call in fake_usb.writes)
     assert fake_usb.writes[0][1][5] == Command.DISPLAY_BITMAP
     assert all(len(call[1]) % 64 == 0 for call in fake_usb.writes[1:])
@@ -244,10 +244,10 @@ def test_usb_vs_serial_default_bitmap_delays():
     ):
         usb_screen = TuringScreen(port="auto", orientation=Orientation.REVERSE_LANDSCAPE, transport="usb")
         usb_screen.connect()
-        assert usb_screen._resolve_bitmap_delays() == (0.002, 0.001)
+        assert usb_screen._resolve_bitmap_delays() == (0.01, 0.01)
         usb_screen.blit_region(Image.new("RGB", (16, 16), (1, 2, 3)), 0, 0)
         usb_screen.close()
-    assert usb_sleeps == [0.002, 0.001]
+    assert usb_sleeps == [0.01, 0.01]
 
     fake_dev = DetectedDevice(
         port="COM4",
@@ -368,12 +368,13 @@ def test_to_black_blits_full_landscape_black_frame():
             post_bitmap_delay=0.0,
             write_chunk_size=65536,
             flush_each_chunk=False,
+            to_black_patch=False,
         )
         screen.connect()
         screen.to_black()
-        assert fake_serial.writes[0] == encode_command(Command.TO_BLACK)
-        assert fake_serial.writes[1] == encode_bitmap_header(320, 0, 160, 320, fast=False)
-        assert b"".join(fake_serial.writes[2:]) == b"\x00" * (160 * 320 * 2)
+        assert len(fake_serial.writes[0]) == 6
+        assert fake_serial.writes[0][5] == Command.DISPLAY_BITMAP
+        assert b"".join(fake_serial.writes[1:]) == b"\x00" * (480 * 320 * 2)
 
         # Dirty-rect tracker must be reset so the next frame does a full blit.
         fake_serial.writes.clear()
@@ -381,14 +382,39 @@ def test_to_black_blits_full_landscape_black_frame():
         assert stats.full_frame is True
         assert stats.bytes_sent == 6 + 480 * 320 * 2
 
-        # Portrait orientation clears the whole 320x480 panel with a single TO_BLACK command.
-        fake_serial.writes.clear()
-        screen.set_orientation(Orientation.PORTRAIT)
-        fake_serial.writes.clear()
+
+def test_to_black_patch_mode_uses_hardware_command_and_strip():
+    fake_dev = DetectedDevice(
+        port="COM4",
+        vid=0x1A86,
+        pid=0x5722,
+        serial_number="USB35INCHIPSV2",
+        description="USB Serial Device",
+        hwid="USB\\VID_1A86&PID_5722\\USB35INCHIPSV2",
+        is_v2=True,
+    )
+    fake_serial = _FakeSerial()
+    with (
+        patch("turing_screen.driver.find_device", return_value=fake_dev),
+        patch("turing_screen.driver.serial.Serial", return_value=fake_serial),
+    ):
+        screen = TuringScreen(
+            port="COM4",
+            orientation=Orientation.REVERSE_LANDSCAPE,
+            header_delay=0.0,
+            post_bitmap_delay=0.0,
+            write_chunk_size=65536,
+            flush_each_chunk=False,
+        )
+        screen.connect()
         screen.to_black()
-        assert fake_serial.writes == [encode_command(Command.TO_BLACK)]
+        assert fake_serial.writes[0] == encode_command(Command.TO_BLACK)
+        assert fake_serial.writes[1] == encode_bitmap_header(320, 0, 160, 320, fast=False)
+        assert b"".join(fake_serial.writes[2:]) == b"\x00" * (160 * 320 * 2)
 
         fake_serial.writes.clear()
-        portrait_stats = screen.present(Image.new("RGB", (320, 480), (0, 0, 0)))
-        assert portrait_stats.full_frame is True
-        assert portrait_stats.bytes_sent == 6 + 320 * 480 * 2
+        screen.set_to_black_patch(False)
+        screen.to_black()
+        assert len(fake_serial.writes[0]) == 6
+        assert fake_serial.writes[0][5] == Command.DISPLAY_BITMAP
+        assert b"".join(fake_serial.writes[1:]) == b"\x00" * (480 * 320 * 2)

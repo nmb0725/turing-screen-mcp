@@ -84,7 +84,13 @@ def _run_smoke_test(runtime: DisplayRuntime) -> int:
 
 
 def _configure_logging(verbose: bool) -> None:
-    """Suppress routine HTTP polling/access INFO spam unless --verbose is passed."""
+    """Configure consistent timestamped logs and suppress routine third-party INFO spam."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        force=True,
+    )
     target_level = logging.INFO if verbose else logging.WARNING
     for logger_name in (
         "httpx",
@@ -130,7 +136,9 @@ def main() -> int:
         return _run_smoke_test(runtime)
 
     app = create_app(runtime, manage_lifecycle=True)
-    print(f"Starting Turing 3.5\" daemon & preview at http://{args.host}:{args.web_port}")
+    logging.getLogger("turing_screen").info(
+        "Preview server listening on http://%s:%s", args.host, args.web_port
+    )
     uvicorn.run(
         app,
         host=args.host,

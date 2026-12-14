@@ -225,9 +225,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toggleMenuItem: NSMenuItem!
     private var restartMenuItem: NSMenuItem!
     private var openPreviewMenuItem: NSMenuItem!
+    private var openSettingsMenuItem: NSMenuItem!
+    private var launchAtLoginMenuItem: NSMenuItem!
+
+    private let launchAgentLabel = "com.turing.screen.launcher"
+    private lazy var launchAgentURL: URL = {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
+    }()
 
     private var childProcess: Process?
     private var childPipe: Pipe?
+    private var resetStreamDeckProcess: Process?
     private var expectedStop = false
     private var isStopping = false
     private var powerObserver: NSObjectProtocol?
@@ -315,6 +324,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openPreviewMenuItem.target = self
         menu.addItem(openPreviewMenuItem)
 
+        openSettingsMenuItem = NSMenuItem(
+            title: "功能设置",
+            action: #selector(openSettings),
+            keyEquivalent: ","
+        )
+        openSettingsMenuItem.target = self
+        menu.addItem(openSettingsMenuItem)
+
         toggleMenuItem = NSMenuItem(
             title: "停止主程序",
             action: #selector(toggleDaemon),
@@ -330,6 +347,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         restartMenuItem.target = self
         menu.addItem(restartMenuItem)
+
+        let resetStreamDeckItem = NSMenuItem(
+            title: "重置 Stream Deck USB",
+            action: #selector(resetStreamDeckUSB),
+            keyEquivalent: ""
+        )
+        resetStreamDeckItem.target = self
+        menu.addItem(resetStreamDeckItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        launchAtLoginMenuItem = NSMenuItem(
+            title: "开机自动启动",
+            action: #selector(toggleLaunchAtLogin),
+            keyEquivalent: ""
+        )
+        launchAtLoginMenuItem.target = self
+        menu.addItem(launchAtLoginMenuItem)
+        updateLaunchAtLoginState()
 
         menu.addItem(NSMenuItem.separator())
 
@@ -366,6 +402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleMenuItem.title = running ? "停止主程序" : "启动主程序"
         restartMenuItem.isEnabled = true
         openPreviewMenuItem.isEnabled = running
+        openSettingsMenuItem.isEnabled = running
         statusItem.button?.appearsDisabled = !running
     }
 
@@ -553,9 +590,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startDaemon()
     }
 
+    @objc private func resetStreamDeckUSB() {
+        if resetStreamDeckProcess != nil {
+            logWriter.appendLine("Stream Deck USB reset already in progress; skipping duplicate request.")
+            return
+        }
+        logWriter.appendLine("Stream Deck USB reset requested from menu bar.")
+        let repoURL = URL(fileURLWithPath: config.repoPath)
+        let proc = Process()
+        proc.executableURL = repoURL.appendingPathComponent(".venv/bin/python")
+        proc.arguments = [
+            repoURL.appendingPathComponent("scripts/reset_streamdeck_usb.py").path,
+            "--force",
+        ]
+        proc.currentDirectoryURL = repoURL
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let text = String(data: data, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    self?.logWriter.appendLine("[reset-streamdeck] \(trimmed)")
+                }
+            }
+        }
+        proc.terminationHandler = { [weak self] finished in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
+            DispatchQueue.main.async {
+                self?.resetStreamDeckProcess = nil
+            }
+            self?.logWriter.appendLine(
+                "Stream Deck USB reset finished (exit \(finished.terminationStatus))."
+            )
+        }
+        resetStreamDeckProcess = proc
+        do {
+            try proc.run()
+        } catch {
+            resetStreamDeckProcess = nil
+            logWriter.appendLine("ERROR: Failed to run Stream Deck reset: \(error.localizedDescription)")
+        }
+    }
+
     @objc private func openPreview() {
         if let url = URL(string: "http://127.0.0.1:\(config.webPort)") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openSettings() {
+        if let url = URL(string: "http://127.0.0.1:\(config.webPort)/settings") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func isLaunchAtLoginEnabled() -> Bool {
+        FileManager.default.fileExists(atPath: launchAgentURL.path)
+    }
+
+    private func updateLaunchAtLoginState() {
+        launchAtLoginMenuItem?.state = isLaunchAtLoginEnabled() ? .on : .off
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        if isLaunchAtLoginEnabled() {
+            disableLaunchAtLogin()
+        } else {
+            enableLaunchAtLogin()
+        }
+        updateLaunchAtLoginState()
+    }
+
+    private func enableLaunchAtLogin() {
+        let appPath = Bundle.main.bundleURL.path.hasSuffix(".app")
+            ? Bundle.main.bundleURL.path
+            : "/Applications/Turing Screen.app"
+        let plist: [String: Any] = [
+            "Label": launchAgentLabel,
+            "ProgramArguments": ["/usr/bin/open", "-a", appPath],
+            "RunAtLoad": true,
+            "LimitLoadToSessionType": "Aqua",
+        ]
+        do {
+            try FileManager.default.createDirectory(
+                at: launchAgentURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: plist,
+                format: .xml,
+                options: 0
+            )
+            try data.write(to: launchAgentURL, options: .atomic)
+            logWriter.appendLine("Enabled launch at login (\(launchAgentURL.path)).")
+        } catch {
+            logWriter.appendLine("ERROR: Failed to enable launch at login: \(error.localizedDescription)")
+        }
+    }
+
+    private func disableLaunchAtLogin() {
+        guard isLaunchAtLoginEnabled() else { return }
+        do {
+            try FileManager.default.removeItem(at: launchAgentURL)
+            logWriter.appendLine("Disabled launch at login.")
+        } catch {
+            logWriter.appendLine("ERROR: Failed to disable launch at login: \(error.localizedDescription)")
         }
     }
 

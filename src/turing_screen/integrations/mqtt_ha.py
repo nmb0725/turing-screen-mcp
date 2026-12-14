@@ -197,10 +197,23 @@ class MqttHaBridge:
         )
 
     def _on_message(self, client, userdata, msg) -> None:
-        self.handle_message(msg.topic, msg.payload)
+        self.handle_message(
+            msg.topic,
+            msg.payload,
+            retain=bool(getattr(msg, "retain", False)),
+        )
 
-    def handle_message(self, topic: str, payload: bytes) -> None:
+    def handle_message(self, topic: str, payload: bytes, *, retain: bool = False) -> None:
         """Process an incoming MQTT message (also directly testable without a live broker)."""
+        if retain and topic in (
+            f"{self._prefix}/camera",
+            f"{self._prefix}/image",
+            f"{self._prefix}/notify",
+            f"{self._prefix}/card",
+            f"{self._prefix}/chart",
+        ):
+            return
+
         if topic == f"{self._prefix}/image":
             self._handle_image_payload(payload)
             return
@@ -247,12 +260,16 @@ class MqttHaBridge:
                         title=str(data.get("title", "Home Assistant 通知")),
                         body=str(data.get("body", "")),
                         level=str(data.get("level", "info")),
-                        duration_sec=float(data.get("duration_sec", 10.0)),
+                        duration_sec=(
+                            float(data["duration_sec"])
+                            if data.get("duration_sec") is not None
+                            else None
+                        ),
                     )
                     return
             except Exception:
                 pass
-            self.runtime.show_notice(title="Home Assistant 通知", body=text, level="info", duration_sec=10.0)
+            self.runtime.show_notice(title="Home Assistant 通知", body=text, level="info")
             return
 
         if topic == f"{self._prefix}/card":
@@ -307,14 +324,31 @@ class MqttHaBridge:
         if topic == f"{self._prefix}/camera":
             try:
                 data = json.loads(text)
-                if isinstance(data, dict) and data.get("entity_id"):
+                if not isinstance(data, dict):
+                    return
+                if data.get("image_url"):
+                    self.runtime.show_camera_url(
+                        image_url=str(data["image_url"]),
+                        caption=str(data.get("caption", "门前画面")),
+                        duration_sec=(
+                            float(data["duration_sec"])
+                            if data.get("duration_sec") is not None
+                            else None
+                        ),
+                        toggle=bool(data.get("toggle", False)),
+                        overlay_key=str(data.get("overlay_key") or "") or None,
+                        async_fetch=True,
+                        automatic=True,
+                    )
+                elif data.get("entity_id"):
                     self.runtime.show_ha_camera_snapshot(
                         entity_id=str(data["entity_id"]),
                         caption=str(data.get("caption", "门前画面")),
                         duration_sec=float(data.get("duration_sec", 20.0)),
-                        toggle=bool(data.get("toggle", True)),
+                        toggle=bool(data.get("toggle", False)),
                         overlay_key=str(data.get("overlay_key") or "") or None,
                         async_fetch=True,
+                        automatic=True,
                     )
             except Exception:
                 pass

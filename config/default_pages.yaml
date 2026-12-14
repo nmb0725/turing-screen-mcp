@@ -9,6 +9,9 @@ display:
   auto_rotate: false
   rotate_interval_sec: 15.0
   sleep_with_host: true
+  to_black_patch: true
+  streamdeck_auto_wake: true
+  ipad_enabled: true
 
 theme:
   bg: "#0D111C"
@@ -72,6 +75,13 @@ ai_hud:
   node_path: "node"
   powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
   conversations_dir: "~/.gemini/antigravity/conversations"
+
+camera:
+  auto_overlay: true
+  duration_sec: 20.0
+
+notice:
+  duration_sec: 10.0
 
 # Demo / fallback sensor values
 demo_sensors:

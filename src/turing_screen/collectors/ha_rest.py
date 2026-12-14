@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import ipaddress
 import math
 import re
 import threading
 from typing import Any
+import urllib.parse
 
 import httpx
 
@@ -519,3 +521,86 @@ class HaRestCollector:
         if not raw or not is_image:
             raise ValueError("Invalid camera snapshot response")
         return raw
+
+
+def _default_port_for_scheme(scheme: str, port: int | None) -> int:
+    if port is not None:
+        return port
+    return 443 if scheme == "https" else 80
+
+
+def _resolve_and_validate_camera_url(
+    image_url: str,
+    ha_cfg: HaApiConfig | None,
+) -> tuple[str, bool]:
+    """Validate and resolve a camera image_url, returning (resolved_url, is_ha_origin)."""
+    raw_url = str(image_url or "").strip()
+    if not raw_url:
+        raise ValueError("image_url is required")
+
+    ha_base = ha_cfg.url.rstrip("/") if ha_cfg is not None and ha_cfg.url else ""
+    ha_parsed = urllib.parse.urlparse(ha_base) if ha_base else None
+    ha_host = (ha_parsed.hostname or "").lower() if ha_parsed else ""
+    ha_scheme = ha_parsed.scheme.lower() if ha_parsed else ""
+    ha_port = _default_port_for_scheme(ha_scheme, ha_parsed.port) if ha_parsed and ha_scheme else None
+
+    if raw_url.startswith("/") and not raw_url.startswith("//"):
+        if ha_cfg is None or not ha_cfg.enabled or not ha_base:
+            raise RuntimeError("Home Assistant REST API 未启用")
+        return f"{ha_base}{raw_url}", True
+
+    parsed = urllib.parse.urlparse(raw_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        raise ValueError("Camera image_url must be a relative path or http(s) URL")
+
+    same_origin = bool(
+        ha_host
+        and scheme == ha_scheme
+        and host == ha_host
+        and _default_port_for_scheme(scheme, parsed.port) == ha_port
+    )
+    if not same_origin:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(f"Camera image_url host not allowed: {host}") from exc
+        if not (ip.is_private and not ip.is_loopback and not ip.is_link_local and not ip.is_multicast):
+            raise ValueError(f"Camera image_url host not allowed: {host}")
+    return raw_url, same_origin
+
+
+def fetch_camera_image_url(
+    image_url: str,
+    *,
+    ha_cfg: HaApiConfig | None = None,
+    timeout: float = 5.0,
+    max_bytes: int = 5 * 1024 * 1024,
+) -> bytes:
+    """Safely download camera image bytes from a relative HA path or allowed LAN URL."""
+    resolved_url, is_ha_origin = _resolve_and_validate_camera_url(image_url, ha_cfg)
+    headers: dict[str, str] = {}
+    if is_ha_origin and ha_cfg is not None and ha_cfg.token:
+        headers["Authorization"] = f"Bearer {ha_cfg.token}"
+
+    with httpx.Client(timeout=float(timeout), follow_redirects=False) as client:
+        with client.stream("GET", resolved_url, headers=headers) as resp:
+            if 300 <= resp.status_code < 400:
+                raise ValueError("Redirects are not allowed for camera image_url")
+            resp.raise_for_status()
+            buf = bytearray()
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError("Camera image exceeds max size")
+            raw = bytes(buf)
+            ctype = resp.headers.get("content-type", "").lower()
+
+    is_webp = len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    is_image = ctype.startswith("image/") or raw.startswith((b"\xff\xd8", b"\x89PNG")) or is_webp
+    if not raw or not is_image:
+        raise ValueError("Invalid camera image response")
+    return raw

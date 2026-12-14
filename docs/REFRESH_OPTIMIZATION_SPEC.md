@@ -3,6 +3,7 @@
 > **目标 PR 分支建议**：`feat/refresh-optimization`（基于 `main` 切出）  
 > **适用硬件**：Turing Smart Screen 3.5 寸（`VID=0x1A86`, `PID=0x5722`, `Serial=USB35INCHIPSV2`, `480×320 RGB565 LE`）  
 > **制定依据**：2026-12-14 Mac mini 真机 USB Bulk 基准压测实测数据与肉眼花屏排查结论（无错位花屏）
+> **当前运行时注记**：为保障监控器 USB Hub 热插拔稳定性，[src/turing_screen/driver.py](../src/turing_screen/driver.py) 目前已将 USB Bulk 默认分块与等待回退为保守值（`4096 B`、`10ms`），并通过 `display.to_black_patch`（设置页「息屏硬件快清」，默认 `true` 使用 `TO_BLACK + 160×320` 快速清屏，关闭时退回保守整帧黑图）提供一键切换。
 
 ---
 
