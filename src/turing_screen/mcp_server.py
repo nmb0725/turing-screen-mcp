@@ -75,6 +75,8 @@ class ScreenBackend(Protocol):
 
     def set_chart_theme(self, theme: str) -> dict[str, Any]: ...
 
+    def show_ai_trends(self, duration_sec: float = 30.0, toggle: bool = True) -> dict[str, Any]: ...
+
     def get_status(self) -> dict[str, Any]: ...
 
     def get_preview_png(self) -> bytes: ...
@@ -199,6 +201,9 @@ class LocalRuntimeBackend:
         else:
             resolved = self.runtime.set_chart_theme(theme)
         return {"chart_theme": resolved}
+
+    def show_ai_trends(self, duration_sec: float = 30.0, toggle: bool = True) -> dict[str, Any]:
+        return self.runtime.show_ai_trends(duration_sec=duration_sec, toggle=toggle)
 
 
 class HttpApiBackend:
@@ -328,6 +333,15 @@ class HttpApiBackend:
                 return {"chart_theme": resp.json()["chart_theme"]}
         data = self._post("/api/control", {"chart_theme": theme})
         return {"chart_theme": data["chart_theme"]}
+
+    def show_ai_trends(self, duration_sec: float = 30.0, toggle: bool = True) -> dict[str, Any]:
+        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+            resp = client.get(
+                "/api/sd/ai/trends",
+                params={"duration_sec": duration_sec, "toggle": str(toggle).lower()},
+            )
+            resp.raise_for_status()
+            return resp.json()
 
     def get_preview_png(self) -> bytes:
         with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
@@ -471,6 +485,11 @@ def create_mcp_server(backend: ScreenBackend, name: str = "turing-screen") -> MC
     def screen_set_chart_theme(theme: str) -> dict[str, Any]:
         """Set global chart theme (`phosphor`, `inverted`, `dark`, or `toggle` to flip between `phosphor` and `inverted`)."""
         return backend.set_chart_theme(theme=theme)
+
+    @mcp.tool()
+    def screen_show_ai_trends(duration_sec: float = 30.0, toggle: bool = True) -> dict[str, Any]:
+        """Display the Antigravity session health KPIs and context growth curve overlay (repeat call toggles off)."""
+        return backend.show_ai_trends(duration_sec=duration_sec, toggle=toggle)
 
     @mcp.tool()
     def screen_get_preview() -> McpImage:

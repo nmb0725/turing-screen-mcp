@@ -129,6 +129,23 @@ class MediaConfig:
 
 
 @dataclass(slots=True)
+class AiHudConfig:
+    enabled: bool = False
+    auto_switch: bool = True
+    poll_interval_sec: float = 3.0
+    idle_return_sec: float = 90.0
+    long_task_notify_sec: float = 30.0
+    cache_warn_threshold: float = 40.0
+    context_warn_threshold: float = 80.0
+    alert_on_waiting: bool = True
+    alert_on_retrying: bool = True
+    alert_on_task_done: bool = True
+    node_path: str = "node"
+    powertools_parser_path: str = "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
+    conversations_dir: str = "~/.gemini/antigravity/conversations"
+
+
+@dataclass(slots=True)
 class AppConfig:
     display: DisplayConfig = field(default_factory=DisplayConfig)
     theme: ThemeConfig = field(default_factory=ThemeConfig)
@@ -137,6 +154,7 @@ class AppConfig:
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
+    ai_hud: AiHudConfig = field(default_factory=AiHudConfig)
 
 
 def _parse_transport(raw: Any) -> str:
@@ -339,6 +357,32 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         source_label=str(media_raw.get("source_label", "网易云音乐") or "网易云音乐"),
     )
 
+    ai_raw = raw_data.get("ai_hud", {}) or {}
+    ai_hud = AiHudConfig(
+        enabled=bool(ai_raw.get("enabled", False)),
+        auto_switch=bool(ai_raw.get("auto_switch", True)),
+        poll_interval_sec=max(0.5, float(ai_raw.get("poll_interval_sec", 3.0))),
+        idle_return_sec=max(0.0, float(ai_raw.get("idle_return_sec", 90.0))),
+        long_task_notify_sec=max(0.0, float(ai_raw.get("long_task_notify_sec", 30.0))),
+        cache_warn_threshold=max(0.0, min(100.0, float(ai_raw.get("cache_warn_threshold", 40.0)))),
+        context_warn_threshold=max(0.0, min(100.0, float(ai_raw.get("context_warn_threshold", 80.0)))),
+        alert_on_waiting=bool(ai_raw.get("alert_on_waiting", True)),
+        alert_on_retrying=bool(ai_raw.get("alert_on_retrying", True)),
+        alert_on_task_done=bool(ai_raw.get("alert_on_task_done", True)),
+        node_path=str(ai_raw.get("node_path", "node") or "node"),
+        powertools_parser_path=str(
+            ai_raw.get(
+                "powertools_parser_path",
+                "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs",
+            )
+            or "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
+        ),
+        conversations_dir=str(
+            ai_raw.get("conversations_dir", "~/.gemini/antigravity/conversations")
+            or "~/.gemini/antigravity/conversations"
+        ),
+    )
+
     return AppConfig(
         display=display,
         theme=theme,
@@ -347,4 +391,5 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         mqtt=mqtt,
         ha_api=ha_api,
         media=media,
+        ai_hud=ai_hud,
     )

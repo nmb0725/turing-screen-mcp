@@ -726,6 +726,17 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/sd/ai/trends")
+    def sd_ai_trends(
+        duration_sec: float = 30.0,
+        toggle: bool = True,
+    ) -> dict[str, object]:
+        return runtime.show_ai_trends(duration_sec=duration_sec, toggle=toggle)
+
+    @app.get("/api/sd/ai/cycle")
+    def sd_ai_cycle(duration_sec: float = 30.0) -> dict[str, object]:
+        return runtime.cycle_ai_view(duration_sec=duration_sec)
+
     # Mount Streamable HTTP MCP server at /mcp (aligned with Stream Deck MCP http://127.0.0.1:29001/mcp)
     app.mount("/", mcp_subapp)
     return app

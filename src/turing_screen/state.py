@@ -46,9 +46,16 @@ class NoticeOverlay:
 
     title: str
     body: str
-    level: str = "info"  # info | warn | alert
+    level: str = "info"  # info | warn | alert | ok
     expires_at: float | None = None
     duration_sec: float | None = None
+    source_badge: str = ""
+    sub_tag: str = ""
+    meta_text: str = ""
+    right_value: str = ""
+    right_label: str = ""
+    bar_ratio: float | None = None
+    notice_key: str = ""
 
 
 @dataclass(slots=True)
@@ -161,6 +168,90 @@ class MediaPlaybackState:
         return max(0.0, base)
 
 
+@dataclass(slots=True)
+class AiContextCategory:
+    """Single aggregated context window bucket for A1 HUD view."""
+
+    label: str
+    tokens: int
+    percent: float
+    color: str
+
+
+@dataclass(slots=True)
+class AiTaskItem:
+    """Single step item for A2 task checklist view."""
+
+    title: str
+    status: str = "pending"  # complete | running | pending | skipped | failed
+
+
+@dataclass(slots=True)
+class AiActivityItem:
+    """Recent tool activity entry for A2 fallback activity view."""
+
+    label: str
+    detail: str = ""
+    status: str = "complete"  # complete | running | recorded
+    duration_ms: float | None = None
+
+
+@dataclass(slots=True)
+class AiContextState:
+    """Snapshot of the active Antigravity conversation parsed with zero LLM tokens."""
+
+    conversation_id: str = ""
+    repo_label: str = ""
+    model_badge: str = ""
+    used_tokens: int = 0
+    max_tokens: int = 0
+    used_percent: float = 0.0
+    categories: list[AiContextCategory] = field(default_factory=list)
+    cache_hit_percent: float | None = None
+    latest_cache_hit_percent: float | None = None
+    latest_tps: float | None = None
+    avg_ttft_ms: float | None = None
+    thinking_ratio_percent: float | None = None
+    request_count: int = 0
+    tool_count: int = 0
+    turn_count: int = 0
+    context_history: list[int] = field(default_factory=list)
+    status: str = "idle"
+    phase: str = ""
+    phase_detail: str = ""
+    elapsed_ms: float | None = None
+    phase_elapsed_ms: float | None = None
+    tasks: list[AiTaskItem] = field(default_factory=list)
+    completed: int = 0
+    total: int = 0
+    percent: float | None = None
+    tasks_stale: bool = False
+    recent_activity: list[AiActivityItem] = field(default_factory=list)
+    retry_count: int = 0
+    retry_reason_zh: str = ""
+    silent_ms: float | None = None
+    active_subagents: int = 0
+    task_title: str = ""
+    updated_at: float = 0.0
+
+
+@dataclass(slots=True)
+class AiTrendsOverlay:
+    """Temporary on-demand session health & context growth curve overlay (Demo 8)."""
+
+    title: str
+    model_badge: str = ""
+    request_count: int = 0
+    elapsed_text: str = "00:00"
+    latest_tps: float | None = None
+    avg_ttft_sec: float | None = None
+    cache_hit_percent: float | None = None
+    thinking_percent: float | None = None
+    context_history: list[int] = field(default_factory=list)
+    max_tokens: int = 0
+    expires_at: float | None = None
+
+
 class AppState:
     """Thread-safe state container shared between background loops and HTTP/MQTT handlers."""
 
@@ -194,13 +285,17 @@ class AppState:
         self.brightness = max(0, min(100, int(brightness)))
         self.screen_on = bool(screen_on)
         self.chart_theme = str(chart_theme or "phosphor")
-        self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | None = None
+        self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | None = None
         self.weather_forecast: list[WeatherForecastDay] = []
         self.recent_events: list[HomeEvent] = []
         self.entity_labels: dict[str, str] = {}
         self.media: MediaPlaybackState = MediaPlaybackState()
         self.media_auto_active: bool = False
         self.media_auto_suppressed: bool = False
+        self.ai_context: AiContextState = AiContextState()
+        self.ai_auto_active: bool = False
+        self.ai_auto_suppressed: bool = False
+        self.ai_last_updated_at: float = 0.0
 
         self.last_present_stats: PresentStats | None = None
         self.hardware_connected: bool = False
@@ -315,11 +410,32 @@ class AppState:
         body: str,
         level: str = "info",
         duration_sec: float | None = 10.0,
+        *,
+        source_badge: str = "",
+        sub_tag: str = "",
+        meta_text: str = "",
+        right_value: str = "",
+        right_label: str = "",
+        bar_ratio: float | None = None,
+        notice_key: str = "",
     ) -> None:
         with self._lock:
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
             dur = float(duration_sec) if exp is not None else None
-            self.overlay = NoticeOverlay(title=title, body=body, level=level, expires_at=exp, duration_sec=dur)
+            self.overlay = NoticeOverlay(
+                title=title,
+                body=body,
+                level=level,
+                expires_at=exp,
+                duration_sec=dur,
+                source_badge=source_badge,
+                sub_tag=sub_tag,
+                meta_text=meta_text,
+                right_value=right_value,
+                right_label=right_label,
+                bar_ratio=bar_ratio,
+                notice_key=notice_key,
+            )
 
     def show_image(
         self,
@@ -387,7 +503,9 @@ class AppState:
         with self._lock:
             self.overlay = None
 
-    def get_active_overlay(self, now_ts: float | None = None) -> NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | None:
+    def get_active_overlay(
+        self, now_ts: float | None = None
+    ) -> NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | None:
         with self._lock:
             if self.overlay is None:
                 return None
@@ -449,6 +567,45 @@ class AppState:
         with self._lock:
             return self.media
 
+    def set_ai_context(self, ai_context: AiContextState, updated_at: float | None = None) -> None:
+        with self._lock:
+            self.ai_context = ai_context
+            self.ai_last_updated_at = time.monotonic() if updated_at is None else float(updated_at)
+
+    def get_ai_context(self) -> AiContextState:
+        with self._lock:
+            return self.ai_context
+
+    def show_ai_trends(
+        self,
+        title: str,
+        model_badge: str = "",
+        request_count: int = 0,
+        elapsed_text: str = "00:00",
+        latest_tps: float | None = None,
+        avg_ttft_sec: float | None = None,
+        cache_hit_percent: float | None = None,
+        thinking_percent: float | None = None,
+        context_history: list[int] | None = None,
+        max_tokens: int = 0,
+        duration_sec: float | None = 30.0,
+    ) -> None:
+        with self._lock:
+            exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
+            self.overlay = AiTrendsOverlay(
+                title=title,
+                model_badge=model_badge,
+                request_count=int(request_count),
+                elapsed_text=elapsed_text,
+                latest_tps=latest_tps,
+                avg_ttft_sec=avg_ttft_sec,
+                cache_hit_percent=cache_hit_percent,
+                thinking_percent=thinking_percent,
+                context_history=list(context_history or []),
+                max_tokens=int(max_tokens),
+                expires_at=exp,
+            )
+
     def snapshot_status(self) -> dict[str, object]:
         with self._lock:
             overlay = self.get_active_overlay()
@@ -462,6 +619,8 @@ class AppState:
                 overlay_type = "card"
             elif isinstance(overlay, ChartOverlay):
                 overlay_type = "chart"
+            elif isinstance(overlay, AiTrendsOverlay):
+                overlay_type = "ai_trends"
             return {
                 "active_page_id": self.active_page_id,
                 "page_ids": list(self.page_ids),
@@ -479,6 +638,11 @@ class AppState:
                 "media_artist": self.media.artist,
                 "media_auto_active": self.media_auto_active,
                 "media_auto_suppressed": self.media_auto_suppressed,
+                "ai_auto_active": self.ai_auto_active,
+                "ai_auto_suppressed": self.ai_auto_suppressed,
+                "ai_status": self.ai_context.status,
+                "ai_used_percent": round(self.ai_context.used_percent, 1),
+                "ai_model": self.ai_context.model_badge,
                 "recent_events_count": len(self.recent_events),
                 "forecast_days": len(self.weather_forecast),
                 "sensors": {k: v.value for k, v in self.sensors.items()},

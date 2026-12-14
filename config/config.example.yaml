@@ -52,3 +52,18 @@ ha_api:
       entity_id: "sensor.pc1_status"
       attribute: "memory"
       decimals: 0
+
+ai_hud:
+  enabled: false
+  auto_switch: true
+  poll_interval_sec: 3.0
+  idle_return_sec: 90.0
+  long_task_notify_sec: 30.0
+  cache_warn_threshold: 40.0
+  context_warn_threshold: 80.0
+  alert_on_waiting: true
+  alert_on_retrying: true
+  alert_on_task_done: true
+  node_path: "node"
+  powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
+  conversations_dir: "~/.gemini/antigravity/conversations"

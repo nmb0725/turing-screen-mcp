@@ -11,6 +11,7 @@ from typing import Callable
 
 from PIL import Image
 
+from .collectors.ai_context import AiContextCollector
 from .collectors.ha_rest import (
     HaRestCollector,
     _parse_iso_timestamp,
@@ -24,7 +25,18 @@ from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
 from .renderer.engine import PageRenderer
 from .renderer.widgets import normalize_chart_theme_name
-from .state import AppState, CardItem, ChartOverlay, ChartSeries, HomeEvent, ImageOverlay, MediaPlaybackState
+from .state import (
+    AiContextState,
+    AiTrendsOverlay,
+    AppState,
+    CardItem,
+    ChartOverlay,
+    ChartSeries,
+    HomeEvent,
+    ImageOverlay,
+    MediaPlaybackState,
+    NoticeOverlay,
+)
 
 
 class DisplayRuntime:
@@ -39,6 +51,7 @@ class DisplayRuntime:
         enable_mqtt: bool = True,
         enable_ha_api: bool = True,
         enable_media: bool = True,
+        enable_ai_hud: bool = True,
         enable_sleep_sync: bool | None = None,
         reconnect_interval_sec: float = 5.0,
     ) -> None:
@@ -49,6 +62,7 @@ class DisplayRuntime:
         self.enable_mqtt = enable_mqtt
         self.enable_ha_api = enable_ha_api
         self.enable_media = enable_media
+        self.enable_ai_hud = enable_ai_hud
         self.enable_sleep_sync = bool(enable_hardware) if enable_sleep_sync is None else bool(enable_sleep_sync)
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
 
@@ -74,11 +88,18 @@ class DisplayRuntime:
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._media_thread: threading.Thread | None = None
+        self._ai_thread: threading.Thread | None = None
         self._last_reconnect_attempt: float = 0.0
         self._last_ha_poll: float = 0.0
         self._last_forecast_poll: float = 0.0
         self._last_watched_states: dict[str, str] = {}
         self._entity_labels_seeded: bool = False
+        self._last_ai_conv_id: str = ""
+        self._last_ai_status: str = ""
+        self._last_ai_phase: str = ""
+        self._last_ai_phase_detail: str = ""
+        self._last_ai_retry_count: int = 0
+        self._last_ai_silent_alert_key: tuple[str, int] | None = None
         self._ha_collector: HaRestCollector | None = (
             HaRestCollector(self.config.ha_api)
             if (self.enable_ha_api and self.config.ha_api.enabled and self.config.ha_api.token)
@@ -87,6 +108,11 @@ class DisplayRuntime:
         self._media_collector: MacOsMediaCollector | None = (
             MacOsMediaCollector(source_label=self.config.media.source_label)
             if (self.enable_media and self.config.media.enabled and sys.platform == "darwin")
+            else None
+        )
+        self._ai_collector: AiContextCollector | None = (
+            AiContextCollector(self.config.ai_hud)
+            if (self.enable_ai_hud and self.config.ai_hud.enabled)
             else None
         )
         self._host_sleeping: bool = False
@@ -368,6 +394,191 @@ class DisplayRuntime:
             prev_auto,
         )
 
+    def _clear_ai_notice_if_matching(self, notice_key: str) -> None:
+        active = self.state.get_active_overlay()
+        if isinstance(active, NoticeOverlay) and active.notice_key == notice_key:
+            self.state.clear_overlay()
+
+    def _handle_ai_alerts(self, ctx: AiContextState) -> None:
+        ai_cfg = self.config.ai_hud
+        repo_short = (ctx.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
+        meta_parts = [f"项目: {ctx.repo_label}" if ctx.repo_label else "", ctx.model_badge]
+        meta_txt = " · ".join(p for p in meta_parts if p)
+
+        # 1. Waiting approval alert
+        is_waiting = ctx.status == "running" and ctx.phase == "waiting"
+        if is_waiting and ai_cfg.alert_on_waiting:
+            if (
+                self._last_ai_phase != "waiting"
+                or ctx.phase_detail != self._last_ai_phase_detail
+                or ctx.conversation_id != self._last_ai_conv_id
+            ):
+                wait_sec = int(max(0.0, (ctx.phase_elapsed_ms or 0.0) / 1000.0))
+                tool_lbl = ctx.phase_detail or "工具调用"
+                body_lines = []
+                if ctx.task_title:
+                    body_lines.append(ctx.task_title)
+                body_lines.append("AI 执行已暂停，等待你在桌面端点击允许或拒绝。")
+                self.state.show_notice(
+                    title=f"等待批准: {tool_lbl}",
+                    body="\n".join(body_lines),
+                    level="warn",
+                    duration_sec=120.0,
+                    source_badge="Antigravity",
+                    sub_tag="等待确认",
+                    right_value=f"{wait_sec}s",
+                    right_label="已等待",
+                    meta_text=meta_txt,
+                    bar_ratio=0.45,
+                    notice_key="ai:waiting",
+                )
+        elif self._last_ai_phase == "waiting" and not is_waiting:
+            self._clear_ai_notice_if_matching("ai:waiting")
+
+        # 2. Retrying / stream stall alert
+        is_retrying = ctx.status == "running" and ctx.phase == "retrying"
+        if is_retrying and ai_cfg.alert_on_retrying:
+            retry_n = max(1, ctx.retry_count)
+            if (
+                self._last_ai_phase != "retrying"
+                or retry_n > self._last_ai_retry_count
+                or ctx.conversation_id != self._last_ai_conv_id
+            ):
+                self._last_ai_retry_count = retry_n
+                silent_sec = int(max(0.0, (ctx.silent_ms or ctx.phase_elapsed_ms or 0.0) / 1000.0))
+                retry_meta_parts = [
+                    f"项目: {repo_short}",
+                    f"已重试 {retry_n} 次",
+                    ctx.model_badge,
+                ]
+                self.state.show_notice(
+                    title=ctx.retry_reason_zh or "上游请求异常重试中",
+                    body="模型请求遇到临时异常或拥堵，系统正在自动退避重试，无需手动干预。",
+                    level="alert",
+                    duration_sec=60.0,
+                    source_badge=f"重试 #{retry_n}",
+                    sub_tag="异常监控",
+                    right_value=f"{silent_sec}s",
+                    right_label="静默",
+                    meta_text=" · ".join(p for p in retry_meta_parts if p),
+                    bar_ratio=0.78,
+                    notice_key="ai:retrying",
+                )
+        else:
+            if self._last_ai_phase == "retrying" and not is_retrying:
+                self._clear_ai_notice_if_matching("ai:retrying")
+            self._last_ai_retry_count = 0
+
+        if (
+            ai_cfg.alert_on_retrying
+            and ctx.status == "running"
+            and not is_retrying
+            and not is_waiting
+            and ctx.silent_ms is not None
+            and ctx.silent_ms >= 90_000.0
+        ):
+            silent_key = (ctx.conversation_id, int(ctx.turn_count))
+            if self._last_ai_silent_alert_key != silent_key:
+                self._last_ai_silent_alert_key = silent_key
+                silent_sec = int(ctx.silent_ms / 1000.0)
+                self.state.show_notice(
+                    title="流式响应静默超时",
+                    body=f"当前已静默 {silent_sec} 秒未收到模型输出，可能存在网络波动或排队。",
+                    level="alert",
+                    duration_sec=30.0,
+                    source_badge="静默告警",
+                    sub_tag="异常监控",
+                    right_value=f"{silent_sec}s",
+                    right_label="静默",
+                    meta_text=meta_txt,
+                    bar_ratio=0.85,
+                    notice_key="ai:silent",
+                )
+
+        # 3. Long task completion feedback (5s green notice)
+        if (
+            ai_cfg.alert_on_task_done
+            and ctx.conversation_id
+            and self._last_ai_conv_id == ctx.conversation_id
+            and self._last_ai_status == "running"
+            and ctx.status == "complete"
+            and ctx.elapsed_ms is not None
+            and ctx.elapsed_ms >= ai_cfg.long_task_notify_sec * 1000.0
+        ):
+            dur_txt = PageRenderer._format_duration_short(ctx.elapsed_ms)
+            used_str = PageRenderer._format_tokens_short(ctx.used_tokens)
+            max_str = PageRenderer._format_tokens_short(ctx.max_tokens) if ctx.max_tokens > 0 else "--"
+            step_part = f"共完成 {ctx.completed}/{ctx.total} 步 · " if ctx.total > 0 else ""
+            body = (
+                f"{step_part}耗时 {dur_txt} · 调用工具 {ctx.tool_count} 次\n"
+                f"当前上下文占用 {ctx.used_percent:.1f}% ({used_str} / {max_str})"
+            )
+            self.state.show_notice(
+                title=ctx.task_title or "本轮 AI 任务已完成",
+                body=body,
+                level="ok",
+                duration_sec=5.0,
+                source_badge="任务完成",
+                sub_tag=repo_short,
+                right_value="5s",
+                right_label="后恢复",
+                meta_text=f"来源: parseSessionData · {ctx.model_badge}".strip(" ·"),
+                notice_key="ai:task_done",
+            )
+
+        self._last_ai_conv_id = ctx.conversation_id
+        self._last_ai_status = ctx.status
+        self._last_ai_phase = ctx.phase
+        self._last_ai_phase_detail = ctx.phase_detail
+
+    def poll_ai_context_once(self, now_mono: float | None = None, *, force: bool = False) -> bool:
+        """Poll local Antigravity session context and drive AI HUD state + alerts."""
+        if self._ai_collector is None:
+            return False
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        prev_ctx = self.state.get_ai_context()
+        prev_auto = self.state.ai_auto_active
+
+        try:
+            ctx = self._ai_collector.poll(force=force, now_mono=now_m)
+        except Exception:
+            ctx = None
+
+        if ctx is None:
+            cur = prev_ctx
+            idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
+            if (
+                self.state.ai_auto_active
+                and cur.status != "running"
+                and self.state.ai_last_updated_at > 0
+                and (now_m - self.state.ai_last_updated_at) >= idle_sec
+            ):
+                self.state.ai_auto_active = False
+                self.state.ai_auto_suppressed = False
+                return True
+            return False
+
+        self.state.set_ai_context(ctx, updated_at=now_m)
+        next_auto = bool(self.config.ai_hud.auto_switch)
+        self.state.ai_auto_active = next_auto
+        if not next_auto:
+            self.state.ai_auto_suppressed = False
+        self._handle_ai_alerts(ctx)
+
+        return (
+            next_auto != prev_auto
+            or ctx.conversation_id != prev_ctx.conversation_id
+            or ctx.status != prev_ctx.status
+            or ctx.phase != prev_ctx.phase
+            or ctx.phase_detail != prev_ctx.phase_detail
+            or ctx.used_tokens != prev_ctx.used_tokens
+            or ctx.completed != prev_ctx.completed
+            or ctx.total != prev_ctx.total
+            or ctx.recent_activity != prev_ctx.recent_activity
+            or ctx.retry_count != prev_ctx.retry_count
+            or ctx.active_subagents != prev_ctx.active_subagents
+        )
+
     def start(self) -> None:
         """Connect hardware (best-effort), start MQTT & HA polling, and start render loop."""
         if self._thread is not None and self._thread.is_alive():
@@ -383,12 +594,16 @@ class DisplayRuntime:
         self.poll_ha_forecast_once()
         self.poll_ha_events_once()
         self.poll_media_once()
+        self.poll_ai_context_once()
         self.render_once(push_hardware=True, sample_system=False)
         self._thread = threading.Thread(target=self._run_loop, name="turing-render-loop", daemon=True)
         self._thread.start()
         if self._media_collector is not None:
             self._media_thread = threading.Thread(target=self._media_loop, name="turing-media-loop", daemon=True)
             self._media_thread.start()
+        if self._ai_collector is not None:
+            self._ai_thread = threading.Thread(target=self._ai_context_loop, name="turing-ai-loop", daemon=True)
+            self._ai_thread.start()
         if self._sleep_watcher is not None:
             self._sleep_watcher.start()
 
@@ -405,8 +620,11 @@ class DisplayRuntime:
             self._thread.join(timeout=3.0)
         if self._media_thread is not None and self._media_thread.is_alive():
             self._media_thread.join(timeout=2.0)
+        if self._ai_thread is not None and self._ai_thread.is_alive():
+            self._ai_thread.join(timeout=2.0)
         self._thread = None
         self._media_thread = None
+        self._ai_thread = None
         if self._media_collector is not None and hasattr(self._media_collector, "close"):
             try:
                 self._media_collector.close()
@@ -419,6 +637,13 @@ class DisplayRuntime:
         interval = max(1.0, float(self.config.media.poll_interval_sec))
         while not self._stop_event.is_set():
             if self.poll_media_once():
+                self.wake_loop()
+            self._stop_event.wait(interval)
+
+    def _ai_context_loop(self) -> None:
+        interval = max(0.5, float(self.config.ai_hud.poll_interval_sec))
+        while not self._stop_event.is_set():
+            if self.poll_ai_context_once():
                 self.wake_loop()
             self._stop_event.wait(interval)
 
@@ -442,6 +667,15 @@ class DisplayRuntime:
                     if (t0 - media.stopped_at) >= self.config.media.return_delay_sec:
                         self.state.media_auto_active = False
                         self.state.media_auto_suppressed = False
+            if self.state.ai_auto_active:
+                ai_ctx = self.state.get_ai_context()
+                if (
+                    ai_ctx.status != "running"
+                    and self.state.ai_last_updated_at > 0
+                    and (t0 - self.state.ai_last_updated_at) >= self.config.ai_hud.idle_return_sec
+                ):
+                    self.state.ai_auto_active = False
+                    self.state.ai_auto_suppressed = False
             try:
                 self.render_once(push_hardware=True, sample_system=True, force_full=reconnected)
             except Exception:
@@ -454,8 +688,19 @@ class DisplayRuntime:
             else:
                 media = self.state.get_media()
                 active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
+                showing_ai_hud = (
+                    active_page.type == "ai_hud"
+                    or (
+                        active_page.type == "desk_home"
+                        and self.config.ai_hud.enabled
+                        and self.config.ai_hud.auto_switch
+                        and self.state.ai_auto_active
+                        and not self.state.ai_auto_suppressed
+                    )
+                )
                 showing_playing_music = media.is_playing and (
                     active_page.type == "now_playing"
+                    or showing_ai_hud
                     or (
                         active_page.type == "desk_home"
                         and self.state.media_auto_active
@@ -466,11 +711,22 @@ class DisplayRuntime:
                 if showing_playing_music:
                     play_wait = max(0.2, float(self.config.media.playing_refresh_interval_sec) - elapsed)
                     wait = min(wait, play_wait)
+                if showing_ai_hud and self.state.get_ai_context().status == "running":
+                    ai_wait = max(0.2, float(self.config.ai_hud.poll_interval_sec) - elapsed)
+                    wait = min(wait, ai_wait)
             if self.state.media_auto_active:
                 media = self.state.get_media()
                 if not media.is_playing and media.stopped_at is not None:
                     rem_media = max(0.0, self.config.media.return_delay_sec - (time.monotonic() - media.stopped_at))
                     wait = min(wait, max(0.05, rem_media + 0.05))
+            if self.state.ai_auto_active:
+                ai_ctx = self.state.get_ai_context()
+                if ai_ctx.status != "running" and self.state.ai_last_updated_at > 0:
+                    rem_ai = max(
+                        0.0,
+                        self.config.ai_hud.idle_return_sec - (time.monotonic() - self.state.ai_last_updated_at),
+                    )
+                    wait = min(wait, max(0.05, rem_ai + 0.05))
             self._wake_event.wait(timeout=wait)
             self._wake_event.clear()
 
@@ -506,9 +762,17 @@ class DisplayRuntime:
         with self._png_lock:
             return self._latest_png
 
+    def _sync_ai_suppression_for_page(self, page_id: str) -> None:
+        page_cfg = self.renderer._pages_by_id.get(page_id)
+        if page_cfg is not None and page_cfg.type in ("desk_home", "ai_hud"):
+            self.state.ai_auto_suppressed = False
+        else:
+            self.state.ai_auto_suppressed = True
+
     def set_page(self, page_id: str) -> str:
         self.state.media_auto_suppressed = False
         res = self.state.set_page(page_id)
+        self._sync_ai_suppression_for_page(res)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
         self.wake_loop()
@@ -516,6 +780,7 @@ class DisplayRuntime:
 
     def next_page(self) -> str:
         res = self.state.next_page()
+        self._sync_ai_suppression_for_page(res)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
         self.wake_loop()
@@ -907,3 +1172,110 @@ class DisplayRuntime:
 
         _load_and_show()
         return {"ok": True, "action": "shown", "overlay_key": effective_key}
+
+    def show_ai_trends(self, duration_sec: float = 30.0, toggle: bool = True) -> dict[str, object]:
+        """Display Demo 8 AI session health & context growth curve overlay; repeat call toggles off."""
+        clamped_duration = max(3.0, min(300.0, float(duration_sec)))
+        if toggle and isinstance(self.state.get_active_overlay(), AiTrendsOverlay):
+            self.clear_overlay()
+            return {"ok": True, "action": "cleared"}
+
+        if self._ai_collector is not None:
+            try:
+                self.poll_ai_context_once(force=True)
+            except Exception:
+                pass
+
+        ai = self.state.get_ai_context()
+        avg_ttft_sec = round(ai.avg_ttft_ms / 1000.0, 1) if ai.avg_ttft_ms is not None else None
+        elapsed_text = PageRenderer._format_elapsed_mmss(ai.elapsed_ms)
+        self.state.show_ai_trends(
+            title="会话体检 · 趋势",
+            model_badge=ai.model_badge,
+            request_count=ai.request_count,
+            elapsed_text=elapsed_text,
+            latest_tps=ai.latest_tps,
+            avg_ttft_sec=avg_ttft_sec,
+            cache_hit_percent=ai.cache_hit_percent,
+            thinking_percent=ai.thinking_ratio_percent,
+            context_history=ai.context_history,
+            max_tokens=ai.max_tokens,
+            duration_sec=clamped_duration,
+        )
+        self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.wake_loop()
+        return {
+            "ok": True,
+            "action": "shown",
+            "request_count": ai.request_count,
+            "turns": len(ai.context_history),
+        }
+
+    def cycle_ai_view(self, duration_sec: float = 30.0) -> dict[str, object]:
+        """Cycle AI views: AI HUD (A1/A2) -> AI Trends (Demo 8) -> desk_home/now_playing -> AI HUD."""
+        active_ov = self.state.get_active_overlay()
+        if isinstance(active_ov, AiTrendsOverlay):
+            self.state.clear_overlay()
+            self.state.ai_auto_suppressed = True
+            self.state.media_auto_suppressed = False
+            if "desk_home" in self.state.page_ids:
+                self.state.set_page("desk_home")
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+            self._notify_state_listeners()
+            self.wake_loop()
+            view = "now_playing" if (self.state.media_auto_active and self.config.media.auto_switch) else "desk_home"
+            return {
+                "ok": True,
+                "view": view,
+                "active_page_id": self.state.active_page_id,
+                "ai_auto_suppressed": True,
+            }
+
+        active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
+        showing_ai_hud = active_ov is None and (
+            active_page.type == "ai_hud"
+            or (
+                active_page.type == "desk_home"
+                and self.config.ai_hud.enabled
+                and self.config.ai_hud.auto_switch
+                and self.state.ai_auto_active
+                and not self.state.ai_auto_suppressed
+            )
+        )
+        if showing_ai_hud:
+            res = self.show_ai_trends(duration_sec=duration_sec, toggle=False)
+            return {
+                "ok": True,
+                "view": "ai_trends",
+                "request_count": res.get("request_count", 0),
+                "turns": res.get("turns", 0),
+            }
+
+        self.state.clear_overlay()
+        if self._ai_collector is not None:
+            try:
+                self.poll_ai_context_once(force=True)
+            except Exception:
+                pass
+        self.state.ai_auto_suppressed = False
+        self.state.ai_auto_active = True
+        self.state.ai_last_updated_at = time.monotonic()
+
+        if active_page.type != "ai_hud":
+            if self.config.ai_hud.enabled and self.config.ai_hud.auto_switch and "desk_home" in self.state.page_ids:
+                self.state.set_page("desk_home")
+            else:
+                ai_page = next((p.id for p in self.config.pages if p.type == "ai_hud"), None)
+                if ai_page is not None:
+                    self.state.set_page(ai_page)
+
+        self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        self.wake_loop()
+        return {
+            "ok": True,
+            "view": "ai_hud",
+            "active_page_id": self.state.active_page_id,
+            "ai_auto_active": True,
+            "ai_auto_suppressed": False,
+        }

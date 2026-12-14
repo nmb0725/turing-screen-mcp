@@ -40,6 +40,7 @@ def test_mcp_server_all_tools():
             "screen_show_ha_chart",
             "screen_show_ha_camera",
             "screen_set_chart_theme",
+            "screen_show_ai_trends",
             "screen_get_status",
             "screen_get_preview",
         }.issubset(names)
