@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -67,6 +68,132 @@ process.stdout.write(JSON.stringify(out));
 """.strip()
 
 _VALID_SESSION_SUFFIXES = (".db-wal", ".db", ".pb", ".sqlite")
+
+
+def _needs_translation(text: str) -> bool:
+    """Return True only for text containing ASCII letters and no CJK characters."""
+    if not text:
+        return False
+    has_ascii_alpha = False
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            return False
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            has_ascii_alpha = True
+    return has_ascii_alpha
+
+
+class PowertoolsTranslateCache:
+    """Zero-network read-only lookup over agy-powertools thinking-translate-cache.json."""
+
+    def __init__(self, plugin_data_dir: Path) -> None:
+        self._plugin_data_dir = plugin_data_dir
+        self._settings_stamp: tuple[int, int] | None = None
+        self._settings: tuple[str, str, str, str] = ("free", "", "", "zh-CN")
+        self._cache_stamp: tuple[int, int] | None = None
+        self._entries: dict[str, str] = {}
+
+    @property
+    def cache_path(self) -> Path:
+        return self._plugin_data_dir / "thinking-translate-cache.json"
+
+    @property
+    def settings_path(self) -> Path:
+        return self._plugin_data_dir / "settings.json"
+
+    @staticmethod
+    def _hash_parts(parts: list[str]) -> str:
+        raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _reload_settings_if_needed(self) -> None:
+        try:
+            st = self.settings_path.stat()
+        except OSError:
+            self._settings_stamp = None
+            self._settings = ("free", "", "", "zh-CN")
+            return
+        stamp = (st.st_mtime_ns, st.st_size)
+        if stamp == self._settings_stamp:
+            return
+        self._settings_stamp = stamp
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except Exception:
+            self._settings = ("free", "", "", "zh-CN")
+            return
+        if not isinstance(data, dict):
+            self._settings = ("free", "", "", "zh-CN")
+            return
+        engine = "ai" if data.get("betaThinkingEngine") == "ai" else "free"
+        raw_ref = str(data.get("betaAiTranslateModel") or data.get("betaAiModel") or "").strip()
+        model_name = raw_ref.split("::", 1)[1].strip() if "::" in raw_ref else raw_ref
+        effort = str(data.get("betaAiTranslateEffort") or "").strip()
+        raw_lang = str(data.get("betaTranslateTargetLang") or data.get("language") or "zh-CN").strip()
+        low_lang = raw_lang.lower()
+        if low_lang.startswith("zh-tw"):
+            target_lang = "zh-TW"
+        elif low_lang.startswith("zh"):
+            target_lang = "zh-CN"
+        else:
+            target_lang = raw_lang or "zh-CN"
+        self._settings = (engine, model_name, effort, target_lang)
+
+    def _reload_cache_if_needed(self) -> None:
+        try:
+            st = self.cache_path.stat()
+        except OSError:
+            self._cache_stamp = None
+            self._entries = {}
+            return
+        stamp = (st.st_mtime_ns, st.st_size)
+        if stamp == self._cache_stamp:
+            return
+        self._cache_stamp = stamp
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            self._entries = {}
+            return
+        raw_entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(raw_entries, list):
+            self._entries = {}
+            return
+        entries: dict[str, str] = {}
+        for item in raw_entries:
+            if not isinstance(item, list) or len(item) != 2:
+                continue
+            key, entry = item
+            if not isinstance(key, str) or not key or not isinstance(entry, dict):
+                continue
+            val = entry.get("value")
+            if isinstance(val, str):
+                stripped = val.strip()
+                if stripped:
+                    entries[key] = stripped
+        self._entries = entries
+
+    def translate_text(self, text: str) -> str:
+        if not _needs_translation(text):
+            return text
+        self._reload_settings_if_needed()
+        self._reload_cache_if_needed()
+        if not self._entries:
+            return text
+
+        engine, model_name, effort, target_lang = self._settings
+        candidates: list[list[str]] = []
+        if engine == "ai" and model_name:
+            model_key = json.dumps([model_name, effort], ensure_ascii=False, separators=(",", ":"))
+            candidates.append(["ai", model_key, target_lang, "summary", text])
+            candidates.append(["ai", model_key, target_lang, text])
+        candidates.append(["free", "", target_lang, text])
+
+        for parts in candidates:
+            hit = self._entries.get(self._hash_parts(parts))
+            if hit:
+                return hit
+        return text
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -373,6 +500,12 @@ class AiContextCollector:
         self._backoff_until: float = 0.0
         self._last_error: str = ""
         self._last_success_at: float = 0.0
+        self._last_dir_mtime_ns: int = -1
+        self._last_full_scan_at: float = 0.0
+        self._full_scan_interval_sec: float = 15.0
+        self._translate_cache = PowertoolsTranslateCache(
+            self.app_data_dir / "plugin_data" / "agy-powertools"
+        )
 
     @property
     def fail_streak(self) -> int:
@@ -412,11 +545,59 @@ class AiContextCollector:
         delay = min(60.0, 5.0 * (2 ** (self._fail_streak - 1)))
         self._backoff_until = now_mono + delay
 
-    def _scan_latest_session(self) -> tuple[str, tuple[int, ...]] | None:
-        """Level 1 mtime gate via os.scandir. Returns (conversation_id, stamp) or None."""
+    def _build_brain_stamp(self, conv_id: str) -> list[int]:
+        parts: list[int] = []
+        brain_dir = self.app_data_dir / "brain" / conv_id
+        for extra in (
+            brain_dir / ".system_generated" / "logs" / "transcript.jsonl",
+            brain_dir / "task.md",
+        ):
+            try:
+                est = extra.stat()
+                parts.extend((est.st_mtime_ns, est.st_size))
+            except OSError:
+                parts.extend((0, 0))
+        return parts
+
+    def _scan_latest_session(
+        self,
+        *,
+        now_mono: float | None = None,
+        force_full: bool = False,
+    ) -> tuple[str, tuple[int, ...]] | None:
+        """Level 1 mtime gate with active-session stat fast path. Returns (conversation_id, stamp) or None."""
         conv_dir = self.conversations_dir
-        if not conv_dir.is_dir():
+        try:
+            dir_st = conv_dir.stat()
+        except OSError:
             return None
+        if not os.path.isdir(conv_dir):
+            return None
+
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+
+        if (
+            not force_full
+            and self._last_conv_id
+            and dir_st.st_mtime_ns == self._last_dir_mtime_ns
+            and (now_m - self._last_full_scan_at) < self._full_scan_interval_sec
+        ):
+            fast_files: list[tuple[int, int]] = []
+            for suffix in _VALID_SESSION_SUFFIXES:
+                fpath = conv_dir / f"{self._last_conv_id}{suffix}"
+                try:
+                    if not fpath.is_file(follow_symlinks=False):
+                        continue
+                    fst = fpath.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                fast_files.append((fst.st_mtime_ns, fst.st_size))
+            if fast_files:
+                stamp_parts: list[int] = []
+                for mtime_ns, size in sorted(fast_files):
+                    stamp_parts.extend((mtime_ns, size))
+                stamp_parts.extend(self._build_brain_stamp(self._last_conv_id))
+                return (self._last_conv_id, tuple(stamp_parts))
 
         best_id = ""
         best_mtime_ns = -1
@@ -444,21 +625,13 @@ class AiContextCollector:
         if not best_id:
             return None
 
-        stamp_parts: list[int] = []
+        self._last_dir_mtime_ns = dir_st.st_mtime_ns
+        self._last_full_scan_at = now_m
+
+        stamp_parts = []
         for mtime_ns, size in sorted(files_by_id.get(best_id, [])):
             stamp_parts.extend((mtime_ns, size))
-
-        brain_dir = self.app_data_dir / "brain" / best_id
-        for extra in (
-            brain_dir / ".system_generated" / "logs" / "transcript.jsonl",
-            brain_dir / "task.md",
-        ):
-            try:
-                est = extra.stat()
-                stamp_parts.extend((est.st_mtime_ns, est.st_size))
-            except OSError:
-                stamp_parts.extend((0, 0))
-
+        stamp_parts.extend(self._build_brain_stamp(best_id))
         return (best_id, tuple(stamp_parts))
 
     def _invoke_parser(self, conversation_id: str) -> dict[str, Any] | None:
@@ -531,7 +704,7 @@ class AiContextCollector:
         if not force and now_m < self._backoff_until:
             return None
 
-        scanned = self._scan_latest_session()
+        scanned = self._scan_latest_session(now_mono=now_m, force_full=force)
         if scanned is None:
             return None
 
@@ -554,6 +727,16 @@ class AiContextCollector:
         self._last_error = ""
         self._last_success_at = now_m
         state = parse_session_payload(payload, updated_at=now_m)
+        if state.task_title:
+            state.task_title = self._translate_cache.translate_text(state.task_title)
+        if state.tasks:
+            state.tasks = [
+                AiTaskItem(
+                    title=self._translate_cache.translate_text(t.title),
+                    status=t.status,
+                )
+                for t in state.tasks
+            ]
         self._last_conv_id = conv_id
         self._last_stamp = stamp
         self._last_status = state.status

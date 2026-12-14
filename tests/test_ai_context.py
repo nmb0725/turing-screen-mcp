@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import hashlib
 import json
 import logging
 import os
@@ -1022,3 +1023,144 @@ def test_ai_task_done_does_not_clobber_user_overlay_but_waiting_preempts():
     rt.poll_ai_context_once(now_mono=30.0)
     ov = rt.state.get_active_overlay()
     assert isinstance(ov, NoticeOverlay) and ov.notice_key == "ai:waiting"
+
+
+def _make_pt_cache_key(parts: list[str]) -> str:
+    return hashlib.sha256(
+        json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def test_powertools_translate_cache_ai_and_free_keys(tmp_path, monkeypatch):
+    app_dir = tmp_path / "antigravity"
+    conv_dir = app_dir / "conversations"
+    plugin_dir = app_dir / "plugin_data" / "agy-powertools"
+    conv_dir.mkdir(parents=True)
+    plugin_dir.mkdir(parents=True)
+    db_file = conv_dir / "conv-tr.db"
+    db_file.write_bytes(b"v1")
+    parser_file = tmp_path / "session-parser.mjs"
+    parser_file.write_text("export function parseSessionData() { return {}; }", encoding="utf-8")
+
+    # 1. Missing cache file degrades silently with original English text
+    cfg = load_config(DEFAULT_CONFIG_PATH).ai_hud
+    cfg.enabled = True
+    cfg.conversations_dir = str(conv_dir)
+    cfg.powertools_parser_path = str(parser_file)
+    collector = AiContextCollector(cfg)
+
+    payload = _sample_payload(status="running")
+    payload["progress"]["title"] = "Add unit tests and verify"
+    payload["progress"]["tasks"] = [
+        {"title": "Update AI HUD configuration fields", "status": "complete"},
+        {"title": "Add free fallback entry", "status": "running"},
+        {"title": "已经是中文步骤", "status": "pending"},
+    ]
+
+    monkeypatch.setattr(
+        "turing_screen.collectors.ai_context.subprocess.run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr=""),
+    )
+
+    res0 = collector.poll(now_mono=10.0)
+    assert res0 is not None
+    assert res0.task_title == "Add unit tests and verify"
+    assert [t.title for t in res0.tasks] == [
+        "Update AI HUD configuration fields",
+        "Add free fallback entry",
+        "已经是中文步骤",
+    ]
+
+    # 2. Populate settings.json + thinking-translate-cache.json with both AI summary & free fallback entries
+    (plugin_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "betaThinkingEngine": "ai",
+                "betaAiModel": "prov_local::qw38",
+                "betaAiTranslateEffort": "",
+                "language": "zh-CN",
+            }
+        ),
+        encoding="utf-8",
+    )
+    model_key = json.dumps(["qw38", ""], ensure_ascii=False, separators=(",", ":"))
+    cache_entries = [
+        [_make_pt_cache_key(["ai", model_key, "zh-CN", "summary", "Add unit tests and verify"]), {"value": "添加单元测试并验证"}],
+        [_make_pt_cache_key(["ai", model_key, "zh-CN", "summary", "Update AI HUD configuration fields"]), {"value": "更新 AI HUD 配置字段"}],
+        [_make_pt_cache_key(["free", "", "zh-CN", "Add free fallback entry"]), {"value": "补充免费翻译兜底条目"}],
+    ]
+    cache_file = plugin_dir / "thinking-translate-cache.json"
+    cache_file.write_text(json.dumps({"version": 1, "entries": cache_entries}), encoding="utf-8")
+
+    res1 = collector.poll(now_mono=13.0)
+    assert res1 is not None
+    assert res1.task_title == "添加单元测试并验证"
+    assert [t.title for t in res1.tasks] == [
+        "更新 AI HUD 配置字段",
+        "补充免费翻译兜底条目",
+        "已经是中文步骤",
+    ]
+
+    # 3. Cache file mtime/size update triggers reload cleanly
+    cache_entries.append(
+        [_make_pt_cache_key(["ai", model_key, "zh-CN", "summary", "Deploy updated binary"]), {"value": "部署更新后的程序"}]
+    )
+    cache_file.write_text(json.dumps({"version": 1, "entries": cache_entries}), encoding="utf-8")
+    os.utime(cache_file, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+    payload["progress"]["tasks"].append({"title": "Deploy updated binary", "status": "pending"})
+
+    res2 = collector.poll(now_mono=16.0)
+    assert res2 is not None
+    assert res2.tasks[-1].title == "部署更新后的程序"
+
+
+def test_collector_fast_path_avoids_full_scandir(tmp_path, monkeypatch):
+    app_dir = tmp_path / "antigravity"
+    conv_dir = app_dir / "conversations"
+    conv_dir.mkdir(parents=True)
+    db_file = conv_dir / "conv-fast.db"
+    db_file.write_bytes(b"v1")
+    parser_file = tmp_path / "session-parser.mjs"
+    parser_file.write_text("export function parseSessionData() { return {}; }", encoding="utf-8")
+
+    cfg = load_config(DEFAULT_CONFIG_PATH).ai_hud
+    cfg.enabled = True
+    cfg.conversations_dir = str(conv_dir)
+    cfg.powertools_parser_path = str(parser_file)
+    collector = AiContextCollector(cfg)
+
+    scandir_calls = 0
+    real_scandir = os.scandir
+
+    def _counting_scandir(path):
+        nonlocal scandir_calls
+        scandir_calls += 1
+        return real_scandir(path)
+
+    monkeypatch.setattr("turing_screen.collectors.ai_context.os.scandir", _counting_scandir)
+    current_payload = _sample_payload(status="complete")
+    monkeypatch.setattr(
+        "turing_screen.collectors.ai_context.subprocess.run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(current_payload), stderr=""),
+    )
+
+    # First poll scans directory once
+    assert collector.poll(now_mono=10.0) is not None
+    assert scandir_calls == 1
+
+    # Second poll within 15s with unchanged file skips os.scandir completely
+    assert collector.poll(now_mono=15.0) is None
+    assert scandir_calls == 1
+
+    # In-place .db modification within 15s STILL triggers parse without calling os.scandir
+    current_payload = _sample_payload(status="complete", used_tokens=150_000)
+    db_file.write_bytes(b"v2-in-place-update")
+    os.utime(db_file, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    res_changed = collector.poll(now_mono=20.0)
+    assert res_changed is not None
+    assert res_changed.used_tokens == 150_000
+    assert scandir_calls == 1
+
+    # After 15s full-scan interval passes, os.scandir runs again to discover other conversations
+    assert collector.poll(now_mono=26.0) is None
+    assert scandir_calls == 2

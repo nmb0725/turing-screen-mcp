@@ -667,11 +667,16 @@ class DisplayRuntime:
             self._stop_event.wait(interval)
 
     def _ai_context_loop(self) -> None:
-        interval = max(0.5, float(self.config.ai_hud.poll_interval_sec))
+        active_interval = max(0.5, float(self.config.ai_hud.poll_interval_sec))
         while not self._stop_event.is_set():
             if self.poll_ai_context_once():
                 self.wake_loop()
-            self._stop_event.wait(interval)
+            sleep_sec = (
+                active_interval
+                if self.state.get_ai_context().status == "running"
+                else max(active_interval, 10.0)
+            )
+            self._stop_event.wait(sleep_sec)
 
     def _run_loop(self) -> None:
         interval = self.config.display.refresh_interval_sec
