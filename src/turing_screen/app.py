@@ -91,6 +91,9 @@ class DisplayRuntime:
         self._last_frame_bytes: bytes = b""
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
+        self._power_on_event = threading.Event()
+        if self.state.screen_on:
+            self._power_on_event.set()
         self._thread: threading.Thread | None = None
         self._media_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
@@ -638,6 +641,7 @@ class DisplayRuntime:
         """Stop background loop, MQTT bridge, and close hardware port."""
         self._stop_event.set()
         self._wake_event.set()
+        self._power_on_event.set()
         if self._sleep_watcher is not None:
             try:
                 self._sleep_watcher.stop()
@@ -657,12 +661,20 @@ class DisplayRuntime:
                 self._media_collector.close()
             except Exception:
                 pass
+        if self._ha_collector is not None and hasattr(self._ha_collector, "close"):
+            try:
+                self._ha_collector.close()
+            except Exception:
+                pass
         self.stop_mqtt()
         self.disconnect_hardware()
 
     def _media_loop(self) -> None:
         interval = max(1.0, float(self.config.media.poll_interval_sec))
         while not self._stop_event.is_set():
+            if not self.state.screen_on:
+                self._power_on_event.wait(timeout=30.0)
+                continue
             if self.poll_media_once():
                 self.wake_loop()
             self._stop_event.wait(interval)
@@ -670,6 +682,9 @@ class DisplayRuntime:
     def _ai_context_loop(self) -> None:
         active_interval = max(0.5, float(self.config.ai_hud.poll_interval_sec))
         while not self._stop_event.is_set():
+            if not self.state.screen_on:
+                self._power_on_event.wait(timeout=30.0)
+                continue
             if self.poll_ai_context_once():
                 self.wake_loop()
             sleep_sec = (
@@ -688,7 +703,7 @@ class DisplayRuntime:
                 if t0 - self._last_reconnect_attempt >= self.reconnect_interval_sec:
                     self._last_reconnect_attempt = t0
                     reconnected = self.connect_hardware()
-            if self._ha_collector is not None:
+            if self._ha_collector is not None and self.state.screen_on:
                 if t0 - self._last_ha_poll >= self.config.ha_api.poll_interval_sec:
                     self.poll_ha_once(render=False)
                 if t0 - self._last_forecast_poll >= self.config.ha_api.forecast_interval_sec:
@@ -768,6 +783,8 @@ class DisplayRuntime:
                         self.config.ai_hud.idle_return_sec - (time.monotonic() - self.state.ai_last_updated_at),
                     )
                     wait = min(wait, max(0.05, rem_ai + 0.05))
+            if not self.state.screen_on:
+                wait = max(wait, 30.0)
             self._wake_event.wait(timeout=wait)
             self._wake_event.clear()
 
@@ -956,7 +973,11 @@ class DisplayRuntime:
             except Exception:
                 self.disconnect_hardware()
         if self.state.screen_on:
+            self._power_on_event.set()
             self.render_once(push_hardware=self.state.hardware_connected, sample_system=False, force_full=True)
+            self.wake_loop()
+        else:
+            self._power_on_event.clear()
         self._notify_state_listeners()
         return self.state.screen_on
 

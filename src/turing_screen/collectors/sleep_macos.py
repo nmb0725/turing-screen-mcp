@@ -1,65 +1,42 @@
-"""macOS display & system sleep/wake watcher backed by Apple-signed /usr/bin/swift."""
+"""macOS display sleep/wake watcher backed by CoreGraphics ctypes polling (no Swift compiler)."""
 
 from __future__ import annotations
 
-import hashlib
-from pathlib import Path
-import subprocess
+import ctypes
+import sys
 import threading
 from typing import Callable
 
-_SWIFT_SLEEP_SOURCE = r"""
-import AppKit
-import CoreGraphics
-import Foundation
+_CG_LIB: ctypes.CDLL | None = None
+_CG_LOAD_ATTEMPTED = False
 
-let args = CommandLine.arguments
-let pollSec = args.count > 1 ? (Double(args[1]) ?? 2.0) : 2.0
 
-let app = NSApplication.shared
-app.setActivationPolicy(.prohibited)
-
-var lastAsleep: Bool = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
-let stateLock = NSLock()
-
-func emit(_ asleep: Bool) {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    if asleep == lastAsleep {
-        return
-    }
-    lastAsleep = asleep
-    print(asleep ? "sleep" : "wake")
-    fflush(stdout)
-}
-
-let nc = NSWorkspace.shared.notificationCenter
-_ = nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { _ in
-    emit(true)
-}
-_ = nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
-    emit(true)
-}
-_ = nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { _ in
-    emit(false)
-}
-_ = nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-    emit(false)
-}
-
-Timer.scheduledTimer(withTimeInterval: max(0.5, pollSec), repeats: true) { _ in
-    let asleepNow = (CGDisplayIsAsleep(CGMainDisplayID()) != 0)
-    emit(asleepNow)
-}
-
-print("ready asleep=\(lastAsleep ? 1 : 0)")
-fflush(stdout)
-RunLoop.main.run()
-"""
+def is_macos_display_asleep() -> bool | None:
+    """Return True if main macOS display is asleep, False if awake, or None if unavailable."""
+    global _CG_LIB, _CG_LOAD_ATTEMPTED
+    if sys.platform != "darwin":
+        return None
+    if not _CG_LOAD_ATTEMPTED:
+        _CG_LOAD_ATTEMPTED = True
+        try:
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cg.CGMainDisplayID.restype = ctypes.c_uint32
+            cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayIsAsleep.restype = ctypes.c_uint32
+            _CG_LIB = cg
+        except Exception:
+            _CG_LIB = None
+    if _CG_LIB is None:
+        return None
+    try:
+        did = _CG_LIB.CGMainDisplayID()
+        return bool(_CG_LIB.CGDisplayIsAsleep(did))
+    except Exception:
+        return None
 
 
 def parse_sleep_event(line: str) -> str | None:
-    """Parse one stdout event line from the Swift sleep watcher into 'sleep', 'wake', or None."""
+    """Parse one stdout event line into 'sleep', 'wake', or None."""
     token = str(line or "").strip().lower()
     if token in ("sleep", "screen_sleep", "system_sleep"):
         return "sleep"
@@ -69,101 +46,70 @@ def parse_sleep_event(line: str) -> str | None:
 
 
 class MacOsSleepWatcher:
-    """Watches macOS display/system sleep & wake notifications via Apple-signed /usr/bin/swift."""
+    """Watches macOS display sleep & wake via lightweight CoreGraphics polling."""
 
     def __init__(
         self,
         on_sleep: Callable[[], None],
         on_wake: Callable[[], None],
-        swift_bin: str = "/usr/bin/swift",
+        swift_bin: str = "/usr/bin/swift",  # kept for backwards compatibility, unused
         poll_interval_sec: float = 2.0,
+        is_asleep_fn: Callable[[], bool | None] | None = None,
     ) -> None:
+        del swift_bin
         self._on_sleep = on_sleep
         self._on_wake = on_wake
-        self._swift_bin = swift_bin
         self._poll_interval_sec = max(0.5, float(poll_interval_sec))
+        self._is_asleep_fn = is_asleep_fn if is_asleep_fn is not None else is_macos_display_asleep
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
-        self._proc: subprocess.Popen[str] | None = None
         self._thread: threading.Thread | None = None
-        self._script_path: Path | None = None
-
-    def _ensure_script(self) -> Path:
-        if self._script_path is not None and self._script_path.exists():
-            return self._script_path
-        digest = hashlib.sha256(_SWIFT_SLEEP_SOURCE.encode("utf-8")).hexdigest()[:8]
-        cache_dir = Path.home() / ".cache" / "turing-screen"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        path = cache_dir / f"sleep_watcher_{digest}.swift"
-        if not path.exists():
-            path.write_text(_SWIFT_SLEEP_SOURCE, encoding="utf-8")
-        self._script_path = path
-        return path
+        self._last_asleep: bool | None = None
 
     def start(self) -> bool:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return True
-            if not Path(self._swift_bin).exists():
+            initial = self._is_asleep_fn()
+            if initial is None:
                 return False
-            script_path = self._ensure_script()
+            self._last_asleep = bool(initial)
             self._stop_event.clear()
-            self._proc = subprocess.Popen(
-                [self._swift_bin, str(script_path), f"{self._poll_interval_sec:.1f}"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-            )
             self._thread = threading.Thread(
-                target=self._read_loop,
+                target=self._poll_loop,
                 name="turing-sleep-watcher",
                 daemon=True,
             )
             self._thread.start()
             return True
 
-    def _read_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
-            return
-        try:
-            for raw_line in proc.stdout:
-                if self._stop_event.is_set():
-                    break
-                ev = parse_sleep_event(raw_line)
-                if ev == "sleep":
-                    try:
-                        self._on_sleep()
-                    except Exception:
-                        pass
-                elif ev == "wake":
-                    try:
-                        self._on_wake()
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+    def _poll_loop(self) -> None:
+        while not self._stop_event.wait(self._poll_interval_sec):
+            try:
+                cur = self._is_asleep_fn()
+            except Exception:
+                continue
+            if cur is None:
+                continue
+            asleep = bool(cur)
+            if asleep == self._last_asleep:
+                continue
+            self._last_asleep = asleep
+            try:
+                if asleep:
+                    self._on_sleep()
+                else:
+                    self._on_wake()
+            except Exception:
+                pass
 
     def stop(self) -> None:
         self._stop_event.set()
         with self._lock:
-            proc = self._proc
             thread = self._thread
-            self._proc = None
             self._thread = None
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
         if thread is not None and thread.is_alive():
-            thread.join(timeout=1.5)
+            thread.join(timeout=2.0)
 
     def close(self) -> None:
         self.stop()

@@ -34,7 +34,7 @@
 - [x] **YAML 声明式多页面渲染引擎（定位为 Stream Deck 扩展屏）**：
   - `desk_home`（**方案 C · 默认主页**）：去顶栏释放顶部空间（仅 HA 断连时浮出黄色 `OFFLINE` 角标），大号 `100pt` `HH:MM` 无秒时钟 + `20pt` 日期星期 + `38pt` 当前温度与 `16pt` 粗体 HA 天气实体的 3 日预报 + 大字智能底栏（常态 4 格与活跃提醒右侧补位统一显示 **干燥箱湿度 + 酒柜中层温度 `wine_mid_temp`（与干燥箱同主色 `theme.accent`）+ 本机 CPU + 本机内存**；有活跃电器或超阈值告警时左侧显示 `16pt` 高亮大字提醒 pill；支持自动同步 HA `friendly_name` 与 `label:` 手动覆盖）；
   - `event_feed`（**方案 4 · 近期动态**）：去顶栏，左上 `54pt` 时钟与室外天气 + 右上最新 1 条焦点大卡（`19–21pt` 粗体 + 详情）+ 下方 3 条 `18–19pt` 大字历史时间线（已按 `(entity_id, title)` 跨分钟去重，如运行中的洗衣机仅保留最新剩余时间那一条）；
-  - `now_playing`（**方案 1 · 网易云正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；通过常驻 Apple 签名 `/usr/bin/swift` 读取 `MediaRemote` 实时播放状态与只读 `sqlite_storage.sqlite3` 专辑封面；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页；`/api/sd/page/toggle` 支持在音乐自动覆盖主页时在 `now_playing` ↔ `event_feed` ↔ `desk_home` 间智能轮切）；
+  - `now_playing`（**方案 1 · 正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；优先通过轻量 Apple 签名 `/usr/bin/python3` 读取 `MediaRemote`（支持任意 macOS 媒体播放）并配合网易云只读 `sqlite_storage.sqlite3` 封面缓存；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页；`/api/sd/page/toggle` 支持在音乐自动覆盖主页时在 `now_playing` ↔ `event_feed` ↔ `desk_home` 间智能轮切）；
   - `night_clock`（极简夜钟页 **方案 1**：纯黑低眩光 `124pt` 极简超大号冷灰蓝时钟 + 日期星期 + 底部无框单行室外天气/温度/湿度），同时向后兼容 `overview` / `homelab` / `home_env` 页面类型；
   - **30s 静默事件唤醒机制**：默认轮询调整为 `30s`（天气预报 30 分钟），无像素变化跳过 USB 发送，Stream Deck 按键/MQTT 插播与插播到期倒计时精准唤醒，延迟零妥协；
   - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏）、`ChartOverlay`（双/三曲线 HA 历史时序插播，严格按调用方传入的 `color` 参数原样绘制曲线不做强行转色，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带双开关状态如 `USB:开 | 插座:关`，以及智能最小 Y 轴跨度 `min_span` 与 `phosphor`/`inverted`/`dark` 配色切换）
@@ -56,10 +56,11 @@
   - **命名规范**：所有 HA 实体 ID、自动化 ID、MQTT 主题及代码标识符一律使用英文，禁止拼音。
   - **MCP 工具扩展与按键收尾**：用户已完成 Stream Deck 按键完善；`mcp_server.py` 已补齐 HA 历史曲线（`screen_show_ha_chart`）、摄像头抓拍（`screen_show_ha_camera`）、图表配色切换（`screen_set_chart_theme`）与 AI 会话趋势（`screen_show_ai_trends`），共 14 个 `screen_*` 工具。
 
-- [x] **Mac 息屏/睡眠联动熄屏**：通过 `collectors/sleep_macos.py`（`/usr/bin/swift` 监听 `NSWorkspace` 息屏/睡眠/唤醒 + `CGDisplayIsAsleep` 兜底，`display.sleep_with_host: true`）在 Mac 息屏/休眠时先推整屏纯黑帧（`to_black()` + `_tracker.reset()`）再执行 `screen_off()` 关闭背光并停刷，唤醒时仅恢复此前自动关闭的背光并强制整屏重绘
+- [x] **Mac 息屏/睡眠联动熄屏**：通过 `collectors/sleep_macos.py`（纯 Python `ctypes` 轮询 `CoreGraphics` `CGDisplayIsAsleep`，`display.sleep_with_host: true`）在 Mac 息屏/休眠时先推整屏纯黑帧（`to_black()` + `_tracker.reset()`）再执行 `screen_off()` 关闭背光并暂停高频背景轮询，唤醒时仅恢复此前自动关闭的背光并强制整屏重绘
 - [x] **注册 MCP 到 Antigravity**：已将 `http://127.0.0.1:8765/mcp` 挂载至 `~/.gemini/config/mcp_config.json`（`turing-screen`）
 - [x] **macOS 应用程序手动启动器**：新增 `deploy/macos/TuringScreenApp.swift` 与 `scripts/install_macos_app.sh`，生成 `/Applications/Turing Screen.app` 菜单栏应用（手动点击启动、单实例防冲突、状态/预览/启停/重启/查看及清空日志），默认抑制 `uvicorn`/`httpx` 常规访问轮询刷屏（可通过 `--verbose` 恢复），并将 `~/Library/Logs/turing-screen.log` 实时截断限制在 `<= 500,000` 字节（500 KB）以内
 - [x] **零 Token AI 会话 HUD（`ai_hud`）与审阅加固**：新增 `collectors/ai_context.py`（两级 mtime 门控 + `agy-powertools` 本地解析）、A1/A2/A3 视图与 `AiTrendsOverlay`、`screen_show_ai_trends` MCP 工具及 `/api/sd/ai/cycle`、`/api/sd/ai/trends`；支持竖屏 `320×480` 响应式排布、渲染异常日志兜底、Windows UTF-8 子进程解码、`maxTokens` 缺失语义、首轮防缓存误报、连续失败降级及静默告警独立配置
+- [x] **全局轻量化与日常常驻加固**：消除两份常驻 `swift-frontend` 编译器进程——息屏监听改用纯 Python `ctypes` CoreGraphics（省 `71 MB`），媒体监听切换为轻量 Apple 签名 `/usr/bin/python3` MediaRemote 助手（`9 MB` vs `52 MB`，支持任意 macOS 媒体播放）；字体 `lru_cache` 收敛至 32、HA REST 复用持久连接池、息屏时暂停高频采集；本机实测整套物理内存从 `235 MB` 降至 `116 MB`（降幅 `50.6%`），常驻单核 CPU 约 `1.3%`
 
 ### 待完成（仅剩可选暂缓项）
 - [ ] **（暂缓）启用 macOS `launchd` 开机后台自启**（参考 `deploy/com.turing.screen.plist.example`）

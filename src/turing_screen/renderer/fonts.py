@@ -89,7 +89,7 @@ def _resolve_macos_pingfang_indices() -> dict[str, tuple[str, int]]:
     return resolved
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=32)
 def get_font(size: int, bold: bool = False, weight: str | None = None) -> FontType:
     """Return a cached TrueType font (or Pillow default fallback) for the requested size."""
     eff_weight = (weight or ("semibold" if bold else "regular")).strip().lower()

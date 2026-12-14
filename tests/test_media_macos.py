@@ -153,3 +153,49 @@ def test_media_collector_caches_cover_url_and_skips_redundant_sqlite_lookups(tmp
     assert sqlite_calls == 3
     assert collector.poll().artwork_url == "https://p4.music.126.net/track_b/cover.jpg?param=180y180"
     assert sqlite_calls == 3
+
+
+def test_media_collector_prefers_apple_python3_helper(tmp_path: Path, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    collector = MacOsMediaCollector(db_path=tmp_path / "missing.sqlite3", cache_dir=tmp_path / "cache")
+
+    captured: dict[str, object] = {}
+
+    class _FakeProc:
+        stdin = SimpleNamespace(write=lambda _: None, flush=lambda: None, close=lambda: None)
+        stdout = SimpleNamespace(readline=lambda: "")
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            pass
+
+    def _fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return _FakeProc()
+
+    real_exists = Path.exists
+
+    def _fake_exists(self: Path) -> bool:
+        if str(self) == "/usr/bin/python3":
+            return True
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", _fake_exists)
+    monkeypatch.setattr(media_macos.subprocess, "Popen", _fake_popen)
+
+    proc = collector._ensure_process_locked()
+    assert proc is not None
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert cmd[0] == "/usr/bin/python3"
+    assert cmd[1] == "-u"
+    assert str(cmd[2]).endswith(".py")
+    assert Path(str(cmd[2])).exists()
+    collector.close()

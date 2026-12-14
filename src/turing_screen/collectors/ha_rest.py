@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import math
 import re
+import threading
 from typing import Any
 
 import httpx
@@ -190,6 +191,29 @@ class HaRestCollector:
         self.cfg = cfg
         self.base_url = cfg.url.rstrip("/")
         self.timeout = timeout
+        self._client_lock = threading.Lock()
+        self._client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None:
+                self._client = httpx.Client(
+                    base_url=self.base_url,
+                    timeout=self.timeout,
+                    limits=httpx.Limits(max_connections=6, max_keepalive_connections=3),
+                )
+            return self._client
+
+    def close(self) -> None:
+        """Close the shared persistent HTTP client if opened."""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def fetch_all_with_states(self) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
         """Fetch configured entity bindings plus raw entity state dicts in one `/api/states` call."""
@@ -200,10 +224,10 @@ class HaRestCollector:
             "Authorization": f"Bearer {self.cfg.token}",
             "Content-Type": "application/json",
         }
-        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-            resp = client.get("/api/states", headers=headers)
-            resp.raise_for_status()
-            states_list = resp.json()
+        client = self._get_client()
+        resp = client.get("/api/states", headers=headers)
+        resp.raise_for_status()
+        states_list = resp.json()
 
         by_id: dict[str, dict[str, Any]] = {}
         if isinstance(states_list, list):
@@ -234,14 +258,14 @@ class HaRestCollector:
             "Content-Type": "application/json",
         }
         try:
-            with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-                resp = client.post(
-                    "/api/services/weather/get_forecasts?return_response",
-                    headers=headers,
-                    json={"entity_id": eid, "type": "daily"},
-                )
-                resp.raise_for_status()
-                payload = resp.json()
+            client = self._get_client()
+            resp = client.post(
+                "/api/services/weather/get_forecasts?return_response",
+                headers=headers,
+                json={"entity_id": eid, "type": "daily"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
         except Exception:
             return []
 
@@ -322,10 +346,15 @@ class HaRestCollector:
             "significant_changes_only": "true",
         }
         try:
-            with httpx.Client(base_url=self.base_url, timeout=max(self.timeout, 10.0)) as client:
-                resp = client.get(f"/api/history/period/{start_iso}", headers=headers, params=params)
-                resp.raise_for_status()
-                payload = resp.json()
+            client = self._get_client()
+            resp = client.get(
+                f"/api/history/period/{start_iso}",
+                headers=headers,
+                params=params,
+                timeout=max(self.timeout, 10.0),
+            )
+            resp.raise_for_status()
+            payload = resp.json()
         except Exception:
             return []
 
@@ -406,10 +435,15 @@ class HaRestCollector:
             "minimal_response": "true",
             "significant_changes_only": "true",
         }
-        with httpx.Client(base_url=self.base_url, timeout=max(self.timeout, 10.0)) as client:
-            resp = client.get(f"/api/history/period/{start_iso}", headers=headers, params=params)
-            resp.raise_for_status()
-            payload = resp.json()
+        client = self._get_client()
+        resp = client.get(
+            f"/api/history/period/{start_iso}",
+            headers=headers,
+            params=params,
+            timeout=max(self.timeout, 10.0),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
 
         if not isinstance(payload, list):
             return result
@@ -449,10 +483,10 @@ class HaRestCollector:
             "Content-Type": "application/json",
         }
         try:
-            with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-                resp = client.get(f"/api/states/{entity_id}", headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
+            client = self._get_client()
+            resp = client.get(f"/api/states/{entity_id}", headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
         except Exception:
             return None
         if not isinstance(data, dict):
@@ -471,9 +505,13 @@ class HaRestCollector:
             raise ValueError("entity_id is required")
 
         headers = {"Authorization": f"Bearer {self.cfg.token}"}
-        with httpx.Client(base_url=self.base_url, timeout=max(self.timeout, float(timeout))) as client:
-            resp = client.get(f"/api/camera_proxy/{eid}", headers=headers)
-            resp.raise_for_status()
+        client = self._get_client()
+        resp = client.get(
+            f"/api/camera_proxy/{eid}",
+            headers=headers,
+            timeout=max(self.timeout, float(timeout)),
+        )
+        resp.raise_for_status()
 
         raw = resp.content
         ctype = resp.headers.get("content-type", "").lower()

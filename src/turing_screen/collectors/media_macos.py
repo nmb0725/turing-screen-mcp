@@ -24,6 +24,233 @@ DEFAULT_NETEASE_DB_PATH = (
     / "Library/Application Support/com.netease.163music/Documents/storage/sqlite_storage.sqlite3"
 )
 
+_PYTHON_MEDIA_HELPER_SOURCE = r"""
+import ctypes
+import json
+import sys
+import threading
+import time
+
+try:
+    _libSystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _mr = ctypes.CDLL("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote")
+    _READY = True
+except Exception:
+    _READY = False
+
+if not _READY:
+    for _ in sys.stdin:
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+    sys.exit(0)
+
+_kCFStringEncodingUTF8 = 0x08000100
+_kCFNumberDoubleType = 13
+_kCFAbsoluteTimeIntervalSince1970 = 978307200.0
+
+_cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+_cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+_cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+_cf.CFStringGetCString.restype = ctypes.c_bool
+_cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+_cf.CFStringGetLength.restype = ctypes.c_long
+_cf.CFStringGetMaximumSizeForEncoding.argtypes = [ctypes.c_long, ctypes.c_uint32]
+_cf.CFStringGetMaximumSizeForEncoding.restype = ctypes.c_long
+_cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+_cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+_cf.CFGetTypeID.restype = ctypes.c_ulong
+_cf.CFStringGetTypeID.restype = ctypes.c_ulong
+_cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+_cf.CFDateGetTypeID.restype = ctypes.c_ulong
+_cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
+_cf.CFNumberGetValue.restype = ctypes.c_bool
+_cf.CFDateGetAbsoluteTime.argtypes = [ctypes.c_void_p]
+_cf.CFDateGetAbsoluteTime.restype = ctypes.c_double
+
+_TYPE_STR = _cf.CFStringGetTypeID()
+_TYPE_NUM = _cf.CFNumberGetTypeID()
+_TYPE_DATE = _cf.CFDateGetTypeID()
+
+
+def _make_cfstr(s):
+    return _cf.CFStringCreateWithCString(None, s.encode("utf-8"), _kCFStringEncodingUTF8)
+
+
+_KEYS = {
+    k: _make_cfstr(k)
+    for k in (
+        "kMRMediaRemoteNowPlayingInfoTitle",
+        "kMRMediaRemoteNowPlayingInfoArtist",
+        "kMRMediaRemoteNowPlayingInfoAlbum",
+        "kMRMediaRemoteNowPlayingInfoDuration",
+        "kMRMediaRemoteNowPlayingInfoElapsedTime",
+        "kMRMediaRemoteNowPlayingInfoPlaybackRate",
+        "kMRMediaRemoteNowPlayingInfoTimestamp",
+    )
+}
+
+
+def _cf_to_str(ptr):
+    if not ptr or _cf.CFGetTypeID(ptr) != _TYPE_STR:
+        return ""
+    length = _cf.CFStringGetLength(ptr)
+    max_sz = _cf.CFStringGetMaximumSizeForEncoding(length, _kCFStringEncodingUTF8) + 1
+    buf = ctypes.create_string_buffer(max(16, max_sz))
+    if _cf.CFStringGetCString(ptr, buf, len(buf), _kCFStringEncodingUTF8):
+        return buf.value.decode("utf-8", errors="replace")
+    return ""
+
+
+def _cf_to_float(ptr, default=0.0):
+    if not ptr or _cf.CFGetTypeID(ptr) != _TYPE_NUM:
+        return default
+    out = ctypes.c_double(0.0)
+    if _cf.CFNumberGetValue(ptr, _kCFNumberDoubleType, ctypes.byref(out)):
+        return float(out.value)
+    return default
+
+
+def _cf_to_unix_ts(ptr):
+    if not ptr or _cf.CFGetTypeID(ptr) != _TYPE_DATE:
+        return None
+    return float(_cf.CFDateGetAbsoluteTime(ptr)) + _kCFAbsoluteTimeIntervalSince1970
+
+
+class _BlockDescriptor(ctypes.Structure):
+    _fields_ = [("reserved", ctypes.c_ulong), ("size", ctypes.c_ulong)]
+
+
+_INVOKE_BOOL = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_bool)
+_INVOKE_PTR = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+
+
+class _BlockLiteral(ctypes.Structure):
+    _fields_ = [
+        ("isa", ctypes.c_void_p),
+        ("flags", ctypes.c_int),
+        ("reserved", ctypes.c_int),
+        ("invoke", ctypes.c_void_p),
+        ("descriptor", ctypes.POINTER(_BlockDescriptor)),
+    ]
+
+
+_isa_global = ctypes.c_void_p.in_dll(_libSystem, "_NSConcreteGlobalBlock")
+_desc = _BlockDescriptor(0, ctypes.sizeof(_BlockLiteral))
+_libSystem.dispatch_get_global_queue.argtypes = [ctypes.c_long, ctypes.c_ulong]
+_libSystem.dispatch_get_global_queue.restype = ctypes.c_void_p
+_queue = _libSystem.dispatch_get_global_queue(0, 0)
+_mr.MRMediaRemoteGetNowPlayingApplicationIsPlaying.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_mr.MRMediaRemoteGetNowPlayingInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+_state_lock = threading.Lock()
+_req_seq = 0
+_active_play_seq = 0
+_active_info_seq = 0
+_playing_val = False
+_info_payload = {}
+_ev_play = threading.Event()
+_ev_info = threading.Event()
+
+
+@_INVOKE_BOOL
+def _on_play(_blk, val):
+    with _state_lock:
+        if _active_play_seq != _req_seq:
+            return
+        globals()["_playing_val"] = bool(val)
+        _ev_play.set()
+
+
+@_INVOKE_PTR
+def _on_info(_blk, dptr):
+    with _state_lock:
+        if _active_info_seq != _req_seq:
+            return
+        playing = _playing_val
+        out = {"is_playing": playing}
+        if dptr:
+            title = _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoTitle"]))
+            artist = _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoArtist"]))
+            album = _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoAlbum"]))
+            duration = _cf_to_float(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoDuration"]), 0.0)
+            elapsed = _cf_to_float(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoElapsedTime"]), 0.0)
+            rate = _cf_to_float(
+                _cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoPlaybackRate"]),
+                1.0 if playing else 0.0,
+            )
+            ts = _cf_to_unix_ts(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoTimestamp"]))
+            if playing and rate > 0 and ts is not None:
+                delta = time.time() - ts
+                if delta > 0:
+                    elapsed += delta * rate
+            if duration > 0:
+                elapsed = min(duration, max(0.0, elapsed))
+            else:
+                elapsed = max(0.0, elapsed)
+            out.update(
+                {
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "duration": duration,
+                    "elapsed": elapsed,
+                }
+            )
+        globals()["_info_payload"] = out
+        _ev_info.set()
+
+
+_BLK_IS_GLOBAL = 1 << 28
+_blk_play = _BlockLiteral(
+    ctypes.addressof(_isa_global),
+    _BLK_IS_GLOBAL,
+    0,
+    ctypes.cast(_on_play, ctypes.c_void_p).value,
+    ctypes.pointer(_desc),
+)
+_blk_info = _BlockLiteral(
+    ctypes.addressof(_isa_global),
+    _BLK_IS_GLOBAL,
+    0,
+    ctypes.cast(_on_info, ctypes.c_void_p).value,
+    ctypes.pointer(_desc),
+)
+
+
+def _query_once():
+    global _req_seq, _active_play_seq, _active_info_seq, _playing_val, _info_payload
+    with _state_lock:
+        _req_seq += 1
+        seq = _req_seq
+        _active_play_seq = seq
+        _active_info_seq = seq
+        _playing_val = False
+        _info_payload = {}
+        _ev_play.clear()
+        _ev_info.clear()
+
+    _mr.MRMediaRemoteGetNowPlayingApplicationIsPlaying(_queue, ctypes.byref(_blk_play))
+    _ev_play.wait(1.5)
+    _mr.MRMediaRemoteGetNowPlayingInfo(_queue, ctypes.byref(_blk_info))
+    _ev_info.wait(1.5)
+
+    with _state_lock:
+        _active_play_seq = -1
+        _active_info_seq = -1
+        return dict(_info_payload)
+
+
+for _ in sys.stdin:
+    try:
+        data = _query_once()
+        sys.stdout.write(json.dumps(data, ensure_ascii=False) + "\n")
+    except Exception:
+        sys.stdout.write("{}\n")
+    sys.stdout.flush()
+"""
+
 _SWIFT_HELPER_SOURCE = r"""
 import Foundation
 
@@ -278,21 +505,31 @@ class MacOsMediaCollector:
     def _ensure_process_locked(self) -> subprocess.Popen[str] | None:
         if sys.platform != "darwin":
             return None
-        swift_bin = Path("/usr/bin/swift")
-        if not swift_bin.exists():
-            return None
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
 
         self._reset_process_locked()
-        digest = hashlib.sha256(_SWIFT_HELPER_SOURCE.encode("utf-8")).hexdigest()[:8]
-        src_path = self.cache_dir / f"nowplaying_daemon_{digest}.swift"
+        py_bin = Path("/usr/bin/python3")
+        if py_bin.exists():
+            digest = hashlib.sha256(_PYTHON_MEDIA_HELPER_SOURCE.encode("utf-8")).hexdigest()[:8]
+            src_path = self.cache_dir / f"nowplaying_daemon_{digest}.py"
+            cmd_source = _PYTHON_MEDIA_HELPER_SOURCE
+            cmd = [str(py_bin), "-u", str(src_path)]
+        else:
+            swift_bin = Path("/usr/bin/swift")
+            if not swift_bin.exists():
+                return None
+            digest = hashlib.sha256(_SWIFT_HELPER_SOURCE.encode("utf-8")).hexdigest()[:8]
+            src_path = self.cache_dir / f"nowplaying_daemon_{digest}.swift"
+            cmd_source = _SWIFT_HELPER_SOURCE
+            cmd = [str(swift_bin), str(src_path)]
+
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             if not src_path.exists():
-                src_path.write_text(_SWIFT_HELPER_SOURCE, encoding="utf-8")
+                src_path.write_text(cmd_source, encoding="utf-8")
             self._proc = subprocess.Popen(
-                [str(swift_bin), str(src_path)],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

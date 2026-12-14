@@ -102,3 +102,57 @@ def test_sleep_clears_to_black_before_screen_off():
     wake_calls = [c[0] for c in mock_screen.mock_calls]
     assert wake_calls == ["screen_on", "set_brightness", "present"]
     assert mock_screen.present.call_args.kwargs.get("force_full") is True
+
+
+def test_ctypes_sleep_watcher_transitions_without_subprocess():
+    import threading
+    from turing_screen.collectors.sleep_macos import MacOsSleepWatcher
+
+    events: list[str] = []
+    transitioned = threading.Event()
+    states = iter([False, False, True, False])
+
+    def _fake_is_asleep() -> bool:
+        try:
+            return next(states)
+        except StopIteration:
+            return False
+
+    def _on_sleep():
+        events.append("sleep")
+
+    def _on_wake():
+        events.append("wake")
+        transitioned.set()
+
+    watcher = MacOsSleepWatcher(
+        on_sleep=_on_sleep,
+        on_wake=_on_wake,
+        poll_interval_sec=0.5,
+        is_asleep_fn=_fake_is_asleep,
+    )
+    watcher._poll_interval_sec = 0.02
+    assert watcher.start() is True
+    assert transitioned.wait(timeout=1.5) is True
+    watcher.stop()
+    assert events == ["sleep", "wake"]
+
+    unavailable = MacOsSleepWatcher(on_sleep=lambda: None, on_wake=lambda: None, is_asleep_fn=lambda: None)
+    assert unavailable.start() is False
+
+
+def test_set_power_gates_background_polling_event():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=False,
+    )
+    assert rt._power_on_event.is_set() is True
+    rt.set_power(False)
+    assert rt._power_on_event.is_set() is False
+    rt.set_power(True)
+    assert rt._power_on_event.is_set() is True

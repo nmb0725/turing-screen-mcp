@@ -313,3 +313,28 @@ def test_recent_events_dedupes_repeated_washer_and_entity_titles():
     running = [ev for ev in latest if ev.title == "洗衣机 · 运行中"]
     assert len(running) == 1
     assert running[0].detail == "剩余 45"
+
+
+def test_ha_rest_collector_reuses_persistent_client_and_closes():
+    cfg = HaApiConfig(
+        enabled=True,
+        url="http://192.168.1.10:8123",
+        token="dummy-token",
+        entities=[HaEntityBinding(key="pi_temp", entity_id="sensor.raspinfo")],
+    )
+    ok_resp = MagicMock()
+    ok_resp.json.return_value = [{"entity_id": "sensor.raspinfo", "state": "48.0", "attributes": {}}]
+    single_resp = MagicMock()
+    single_resp.json.return_value = {"entity_id": "switch.rack_fan", "state": "on"}
+
+    mock_client = MagicMock()
+    mock_client.get.side_effect = [ok_resp, single_resp]
+
+    with patch("turing_screen.collectors.ha_rest.httpx.Client", return_value=mock_client) as client_ctor:
+        collector = HaRestCollector(cfg)
+        assert collector.fetch_all() == {"pi_temp": "48.0"}
+        assert collector.fetch_entity_state("switch.rack_fan") == "on"
+        assert client_ctor.call_count == 1
+        collector.close()
+        mock_client.close.assert_called_once()
+        assert collector._client is None
