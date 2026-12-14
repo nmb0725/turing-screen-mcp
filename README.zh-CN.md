@@ -21,9 +21,10 @@
 - **零 `numpy` 跨平台底层驱动**：纯 Python `RGB565 LE` 像素编码、`16×16` 脏矩形增量刷新（局部更新约 `100–320ms`，整帧约 `2.0s`）、大面积变动自动合并单帧全刷、异步最新帧槽硬件推屏线程（硬件忙时自动丢弃过期帧）、USB 断线自动重连，并已解决多项常见硬件坑（macOS `AppleUSBACMData` ZLP 纵拉花屏、64 字节 CDC 边界 29px 错位、横屏 `TO_BLACK` 残留 160px 等）。
 - **4 套大字体桌面页面 + 浏览器虚拟预览**：内置 `desk_home`（桌面主屏）、`event_feed`（近期动态）、`now_playing`（正在播放）、`night_clock`（极简夜钟）及兼容系统监控页；支持 `--no-hardware` 无硬件浏览器实时预览调试，并内置 `/ipad` 全屏 Kiosk 模式（纯 ES5，兼容 iOS 9.3.5 Safari），配合 `frame_seq`/ETag 条件缓存实现低延迟画面同步。
 - **Home Assistant 双向联动**：通过 `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连轮询实体、历史曲线和摄像头抓拍，自动同步并清洗 HA `friendly_name`（无需写死设备名）；同时支持 MQTT Discovery 自动注册 `light` / `select` / `button` 实体与多类主题插播。
-- **丰富的全屏插播层**：支持最多 3 曲线双 Y 轴历史趋势图（严格按传入 `color` 原样渲染，提供 `phosphor` 示波器磷绿、`inverted` 倒色亮底和 `dark` 配色并支持一键切换）、摄像头实时抓拍、AI 动态 KPI 卡片与通知弹窗，支持再次按键关闭。
+- **丰富的全屏插播层**：支持最多 3 曲线双 Y 轴历史趋势图（严格按传入 `color` 原样渲染，提供 `phosphor` 示波器磷绿、`inverted` 倒色亮底和 `dark` 配色并支持一键切换）、摄像头实时抓拍（支持事件触发自动插播 `camera.auto_overlay`）、AI 动态 KPI 卡片与通知弹窗，支持再次按键关闭。
 - **原生 MCP Server（`/mcp` & `stdio`）**：守护进程启动后直接在 `http://127.0.0.1:8765/mcp` 暴露 Streamable HTTP MCP 端点，提供 **14 个 `screen_*` 工具**（包含 `screen_get_preview` 让多模态 AI 直接“看到”小屏实时画面，以及 `screen_show_ai_trends` 展示 AI 会话趋势）。
-- **Stream Deck 静默无弹窗控制（`/api/sd/*`）**：配合 Elgato Stream Deck「网站 → 后台 GET 请求（`openInBrowser: false`）」实现零窗口切页、调亮度、开关屏、切图表配色及弹窗。
+- **Stream Deck 静默无弹窗控制（`/api/sd/*`）**：配合 Elgato Stream Deck「网站 → 后台 GET 请求（`openInBrowser: false`）」实现零窗口切页、调亮度、开关屏、切图表配色及弹窗；掉电卡死时还有 best-effort USB 自动恢复（手动兜底：`scripts/reset_streamdeck_usb.py`）。
+- **网页设置控制台（`/settings`）**：浏览器里直接调亮度、iPad Kiosk 开关、Stream Deck 自动唤醒、快速黑屏补丁、媒体/相机自动插播、AI HUD 自动切页与通知/返回时长，改动经 `/api/settings` 持久化回 `config.yaml`。
 - **跨平台自适应系统监控**：CPU 全平台统一按逻辑核心总占用采样，内存自动适配各系统真实口径（macOS 读取 `vm_stat` 对齐活动监视器、Windows 对齐任务管理器 `psutil`、Linux/树莓派按 `MemAvailable` 排除可回收缓存）。
 - **macOS 桌面可选增强**：支持 Mac 息屏/休眠联动熄屏（先推整屏纯黑帧再关背光）、`MediaRemote` 媒体播放自动切页以及原生 Swift 菜单栏启动器（`/Applications/Turing Screen.app`）。
 
