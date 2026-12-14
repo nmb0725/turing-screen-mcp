@@ -16,8 +16,8 @@
 
 ## 核心特性
 
-- **零 `numpy` 跨平台底层驱动**：纯 Python `RGB565 LE` 像素编码、`16×16` 脏矩形增量刷新（局部更新约 `100–320ms`，整帧约 `2.0s`）、大面积变动自动合并单帧全刷、USB 断线自动重连，并已解决多项常见硬件坑（macOS `AppleUSBACMData` ZLP 纵拉花屏、64 字节 CDC 边界 29px 错位、横屏 `TO_BLACK` 残留 160px 等）。
-- **4 套大字体桌面页面 + 浏览器虚拟预览**：内置 `desk_home`（桌面主屏）、`event_feed`（近期动态）、`now_playing`（正在播放）、`night_clock`（极简夜钟）及兼容系统监控页；支持 `--no-hardware` 无硬件浏览器实时预览调试。
+- **零 `numpy` 跨平台底层驱动**：纯 Python `RGB565 LE` 像素编码、`16×16` 脏矩形增量刷新（局部更新约 `100–320ms`，整帧约 `2.0s`）、大面积变动自动合并单帧全刷、异步最新帧槽硬件推屏线程（硬件忙时自动丢弃过期帧）、USB 断线自动重连，并已解决多项常见硬件坑（macOS `AppleUSBACMData` ZLP 纵拉花屏、64 字节 CDC 边界 29px 错位、横屏 `TO_BLACK` 残留 160px 等）。
+- **4 套大字体桌面页面 + 浏览器虚拟预览**：内置 `desk_home`（桌面主屏）、`event_feed`（近期动态）、`now_playing`（正在播放）、`night_clock`（极简夜钟）及兼容系统监控页；支持 `--no-hardware` 无硬件浏览器实时预览调试，并内置 `/ipad` 全屏 Kiosk 模式（纯 ES5，兼容 iOS 9.3.5 Safari），配合 `frame_seq`/ETag 条件缓存实现低延迟画面同步。
 - **Home Assistant 双向联动**：通过 `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连轮询实体、历史曲线和摄像头抓拍，自动同步并清洗 HA `friendly_name`（无需写死设备名）；同时支持 MQTT Discovery 自动注册 `light` / `select` / `button` 实体与多类主题插播。
 - **丰富的全屏插播层**：支持最多 3 曲线双 Y 轴历史趋势图（严格按传入 `color` 原样渲染，提供 `phosphor` 示波器磷绿、`inverted` 倒色亮底和 `dark` 配色并支持一键切换）、摄像头实时抓拍、AI 动态 KPI 卡片与通知弹窗，支持再次按键关闭。
 - **原生 MCP Server（`/mcp` & `stdio`）**：守护进程启动后直接在 `http://127.0.0.1:8765/mcp` 暴露 Streamable HTTP MCP 端点，提供 **14 个 `screen_*` 工具**（包含 `screen_get_preview` 让多模态 AI 直接“看到”小屏实时画面，以及 `screen_show_ai_trends` 展示 AI 会话趋势）。
@@ -36,6 +36,8 @@
 | ![桌面主屏](docs/images/desk_home.png) | ![近期动态](docs/images/event_feed.png) | ![正在播放](docs/images/now_playing.png) |
 | **极简夜钟 (`night_clock`)** | **双 Y 轴曲线 · 磷绿 (`phosphor`)** | **三分区曲线 · 倒色 (`inverted`)** |
 | ![极简夜钟](docs/images/night_clock.png) | ![双Y轴曲线](docs/images/chart_phosphor.png) | ![三区温度曲线](docs/images/chart_inverted.png) |
+| **AI 会话 HUD · 上下文分布 (A1)** | **AI 会话 HUD · 执行进度 (A2)** | **AI 会话趋势插播层** |
+| ![AI HUD 上下文](docs/images/ai_hud_context.png) | ![AI HUD 进度](docs/images/ai_hud_steps.png) | ![AI 趋势插播](docs/images/ai_trends.png) |
 
 ---
 
@@ -44,7 +46,7 @@
 1. **请使用 USB-A to USB-C 数据线**：多数 `1A86:5722` 小屏的 Type-C 母座缺少 5.1kΩ CC 下拉电阻，直接用 C-to-C 线插电脑不会枚举设备，需通过 **USB-A to C 数据线**经由带 USB-A 口的扩展坞或显示器 Hub 连接。
 2. **macOS 下自动绕过 `AppleUSBACMData` ZLP 花屏**：macOS 原生串口写超过 1 KB 会自动补发 ZLP 导致画面纵向错位。本驱动在 macOS 下 `transport: auto` 默认直连 **USB Bulk OUT**（`usb:1A86:5722`，基于 `libusb` + `pyusb`，免 `sudo`）。
 3. **CDC 64 字节帧头隔离**：6 字节 `DISPLAY_BITMAP (197)` 帧头不能与像素字节合并一次发送，否则首包会产生 29 像素偏移；驱动层已严格拆包并由 [tests/test_driver.py](tests/test_driver.py) 锁定回归。
-4. **横屏下全黑清屏补全**：该屏在横屏（`REVERSE_LANDSCAPE 480×320`）下单独发硬件 `TO_BLACK (103)` 指令右侧会残留 `160px` 原画面；驱动 `to_black()` 已改为推送整屏 `480×320` 纯黑位图并重置脏矩形缓存。
+4. **横屏下全黑清屏补全**：该屏在横屏（`REVERSE_LANDSCAPE 480×320`）下单独发硬件 `TO_BLACK (103)` 指令右侧会残留 `160px` 原画面（竖屏下单条指令即可整屏清黑）；驱动 `to_black()` 现改为先发 `TO_BLACK`、再补一块 `160×320` 纯黑 `DISPLAY_BITMAP` 条带（比整屏 `480×320` 全黑位图快约 3 倍）并重置脏矩形缓存。
 
 ---
 
@@ -61,7 +63,7 @@ pytest -v
 python scripts/run_preview.py --no-hardware --host 0.0.0.0 --web-port 8765
 ```
 
-浏览器打开 `http://127.0.0.1:8765` 即可实时预览画面、调试页面与各类弹窗。
+浏览器打开 `http://127.0.0.1:8765` 即可实时预览画面、调试页面与各类弹窗；打开 `http://127.0.0.1:8765/ipad` 可进入全屏 iPad/平板 Kiosk 镜像模式（点按屏幕呼出控制条）。
 
 ### macOS（Apple Silicon / Intel）
 

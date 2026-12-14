@@ -16,8 +16,8 @@ Cross-platform Python driver (`macOS` / `Windows` / `Linux`), Home Assistant sma
 
 ## Key Features
 
-- **Zero-`numpy` Cross-Platform Hardware Driver**: Pure Python `RGB565 LE` encoding, `16×16` dirty-rectangle incremental updates (`~100–320 ms` partial refresh vs `~2.0 s` full frame), automatic full-frame coalescing, USB disconnect auto-reconnect, and verified fixes for tricky hardware bugs (macOS `AppleUSBACMData` ZLP image corruption, 64-byte CDC packet boundary 29px shift, and landscape `TO_BLACK` 160px residue).
-- **4 Companion Dashboard Pages + Browser Virtual Preview**: Built-in `desk_home`, `event_feed`, `now_playing`, and `night_clock` (plus legacy system/homelab layouts) rendered with Pillow and previewable anytime in a browser with `--no-hardware`.
+- **Zero-`numpy` Cross-Platform Hardware Driver**: Pure Python `RGB565 LE` encoding, `16×16` dirty-rectangle incremental updates (`~100–320 ms` partial refresh vs `~2.0 s` full frame), automatic full-frame coalescing, an asynchronous latest-slot hardware presenter that drops stale frames while the panel is busy, USB disconnect auto-reconnect, and verified fixes for tricky hardware bugs (macOS `AppleUSBACMData` ZLP image corruption, 64-byte CDC packet boundary 29px shift, and landscape `TO_BLACK` 160px residue).
+- **4 Companion Dashboard Pages + Browser Virtual Preview**: Built-in `desk_home`, `event_feed`, `now_playing`, and `night_clock` (plus legacy system/homelab layouts) rendered with Pillow and previewable anytime in a browser with `--no-hardware`, including a fullscreen `/ipad` kiosk mode (pure ES5, iOS 9.3.5 Safari compatible) with `frame_seq`/ETag conditional frame caching for low-latency mirroring.
 - **Home Assistant Bidirectional Integration**: Direct REST polling (`/api/states`, `/api/history/period`, `/api/camera_proxy`) with automatic `friendly_name` syncing + MQTT Discovery (`light`, `select`, `button` entities + `{prefix}/notify`, `{prefix}/card`, `{prefix}/chart`, `{prefix}/camera`, `{prefix}/image` topics).
 - **Interactive Overlays (Charts, Camera Snapshots, Dynamic Cards)**: Up to 3-series dual-Y-axis history charts preserving exact caller colors (`phosphor`, `inverted`, and `dark` palettes), live camera snapshots, AI-rendered KPI cards, and full-screen alerts with repeat-press toggle-off.
 - **Native MCP Server (`/mcp` & `stdio`)**: Built-in Streamable HTTP MCP endpoint at `http://127.0.0.1:8765/mcp` exposing **14 `screen_*` tools** (including `screen_get_preview` returning screenshots so multimodal AI agents can visually verify the display, and `screen_show_ai_trends` for AI session health curves).
@@ -36,6 +36,8 @@ All screenshots below are rendered directly at native `480×320` resolution usin
 | ![Desk Home](docs/images/desk_home.png) | ![Event Timeline](docs/images/event_feed.png) | ![Now Playing](docs/images/now_playing.png) |
 | **Night Clock (`night_clock`)** | **History Chart · Phosphor (`phosphor`)** | **3-Zone Chart · Inverted (`inverted`)** |
 | ![Night Clock](docs/images/night_clock.png) | ![Dual-Axis Chart](docs/images/chart_phosphor.png) | ![Three-Series Chart](docs/images/chart_inverted.png) |
+| **AI HUD · Context Distribution (A1)** | **AI HUD · Live Steps (A2)** | **AI Session Trends Overlay** |
+| ![AI HUD Context](docs/images/ai_hud_context.png) | ![AI HUD Steps](docs/images/ai_hud_steps.png) | ![AI Trends](docs/images/ai_trends.png) |
 
 ---
 
@@ -44,7 +46,7 @@ All screenshots below are rendered directly at native `480×320` resolution usin
 1. **Use a USB-A to USB-C Data Cable**: Turing 3.5" (`1A86:5722`) USB-C receptacles typically omit the 5.1kΩ CC pull-down resistors, so a direct USB-C to USB-C cable will not enumerate. Connect via a **USB-A to USB-C cable** (through a USB hub or monitor USB-A port).
 2. **macOS `AppleUSBACMData` ZLP Bypass**: Writing >1 KiB chunks to `/dev/cu.usbmodem*` on macOS triggers automatic Zero-Length Packets (ZLPs) that corrupt the display vertically. On macOS, `transport: auto` automatically selects direct **USB Bulk OUT** (`usb:1A86:5722` via `libusb` + `pyusb`, no `sudo` required).
 3. **CDC 64-Byte Header Isolation**: Sending the 6-byte `DISPLAY_BITMAP` header in the same write as RGB565 pixel bytes causes a 29-pixel horizontal shift on the first 64-byte USB packet. `driver.py` isolates every header write and locks this behavior in [tests/test_driver.py](tests/test_driver.py).
-4. **Landscape `TO_BLACK` Partial Clear**: Hardware opcode `103` (`TO_BLACK`) only clears the leftmost `320×320` region in `REVERSE_LANDSCAPE (480×320)`. `driver.py` blits a full `480×320` solid black frame and resets the dirty-rect tracker before `SCREEN_OFF (108)`.
+4. **Landscape `TO_BLACK` Partial Clear**: Hardware opcode `103` (`TO_BLACK`) instantly clears the whole native `320×480` panel in portrait, but only the leftmost `320×320` region in `REVERSE_LANDSCAPE (480×320)`. `driver.py` sends `TO_BLACK` followed by a `160×320` black `DISPLAY_BITMAP` strip patch at `x=320` (~3× faster than blitting a full `480×320` black frame) and resets the dirty-rect tracker before `SCREEN_OFF (108)`.
 
 ---
 
@@ -61,7 +63,7 @@ pytest -v
 python scripts/run_preview.py --no-hardware --host 0.0.0.0 --web-port 8765
 ```
 
-Open `http://127.0.0.1:8765` in your browser to inspect live frames, switch pages, or test notifications and charts.
+Open `http://127.0.0.1:8765` in your browser to inspect live frames, switch pages, or test notifications and charts; open `http://127.0.0.1:8765/ipad` for the fullscreen iPad/tablet kiosk mirror (tap the screen to reveal the on-screen control bar).
 
 ### macOS (Apple Silicon / Intel)
 
