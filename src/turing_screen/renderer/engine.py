@@ -853,24 +853,34 @@ class PageRenderer:
     def _render_image_overlay(self, overlay: ImageOverlay, width: int, height: int) -> Image.Image:
         theme = self.config.theme
         canvas = Image.new("RGB", (width, height), (0, 0, 0))
-        has_bar = bool(overlay.caption or overlay.expires_at is not None)
+        is_cam = overlay.overlay_key.startswith("camera:") or any(
+            k in overlay.caption for k in ("门前", "摄像", "抓拍", "CAM")
+        )
+        if overlay.show_bar is not None:
+            has_bar = bool(overlay.show_bar)
+        else:
+            has_bar = bool(overlay.caption or is_cam)
+        fit_mode = "cover" if str(overlay.fit or "").strip().lower() == "cover" else "contain"
+
+        def _fit_image(target_w: int, target_h: int) -> Image.Image:
+            if fit_mode == "cover":
+                return ImageOps.fit(overlay.image, (target_w, target_h), method=Image.Resampling.LANCZOS)
+            return ImageOps.contain(overlay.image, (target_w, target_h), method=Image.Resampling.LANCZOS)
+
         if not has_bar:
-            fitted = ImageOps.contain(overlay.image, (width, height), method=Image.Resampling.LANCZOS)
+            fitted = _fit_image(width, height)
             canvas.paste(fitted, ((width - fitted.width) // 2, (height - fitted.height) // 2))
             return canvas
 
         # Option 3: 50px bold top bar + 16:9 zero-crop image below
         bar_h = 50
         avail_h = max(1, height - bar_h)
-        fitted = ImageOps.contain(overlay.image, (width, avail_h), method=Image.Resampling.LANCZOS)
+        fitted = _fit_image(width, avail_h)
         ox = (width - fitted.width) // 2
         oy = bar_h + (avail_h - fitted.height) // 2
         canvas.paste(fitted, (ox, oy))
 
         draw = ImageDraw.Draw(canvas)
-        is_cam = overlay.overlay_key.startswith("camera:") or any(
-            k in overlay.caption for k in ("门前", "摄像", "抓拍", "CAM")
-        )
         badge = "CAM" if is_cam else "IMG"
         bar_accent = parse_color(theme.warn if is_cam else theme.accent)
 

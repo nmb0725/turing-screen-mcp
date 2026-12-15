@@ -62,6 +62,8 @@ class ImageBase64Request(BaseModel):
     image_base64: str
     caption: str = ""
     duration_sec: float = Field(default=15.0, ge=0.0, le=3600.0)
+    show_bar: bool | None = None
+    fit: str = "contain"
 
 
 class SensorRequest(BaseModel):
@@ -1680,17 +1682,25 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         file: UploadFile = File(...),
         caption: str = Form(default=""),
         duration_sec: float = Form(default=15.0),
+        show_bar: bool | None = Form(default=None),
+        fit: str = Form(default="contain"),
     ) -> dict[str, bool]:
+        fit_mode = fit.strip().lower()
+        if fit_mode not in ("contain", "cover"):
+            raise HTTPException(status_code=400, detail=f"Unsupported fit mode: {fit}")
         raw = await file.read()
         try:
             img = Image.open(io.BytesIO(raw)).convert("RGB")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid image file: {exc}") from exc
-        runtime.show_image(img, caption=caption, duration_sec=duration_sec)
+        runtime.show_image(img, caption=caption, duration_sec=duration_sec, show_bar=show_bar, fit=fit_mode)
         return {"ok": True}
 
     @app.post("/api/image/base64")
     def api_image_base64(req: ImageBase64Request) -> dict[str, bool]:
+        fit_mode = req.fit.strip().lower()
+        if fit_mode not in ("contain", "cover"):
+            raise HTTPException(status_code=400, detail=f"Unsupported fit mode: {req.fit}")
         b64 = req.image_base64.strip()
         if "," in b64 and b64.startswith("data:"):
             b64 = b64.split(",", 1)[1]
@@ -1699,7 +1709,13 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
             img = Image.open(io.BytesIO(raw)).convert("RGB")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
-        runtime.show_image(img, caption=req.caption, duration_sec=req.duration_sec)
+        runtime.show_image(
+            img,
+            caption=req.caption,
+            duration_sec=req.duration_sec,
+            show_bar=req.show_bar,
+            fit=fit_mode,
+        )
         return {"ok": True}
 
     @app.post("/api/sensor")
@@ -1730,6 +1746,21 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         return runtime.state.snapshot_status()
 
     # Silent GET endpoints for Elgato Stream Deck native Website (openInBrowser=false) actions
+    @app.get("/api/sd/page/peek/{page_id}")
+    def sd_page_peek(page_id: str) -> dict[str, object]:
+        try:
+            active = runtime.toggle_page(page_id, page_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "active_page_id": active,
+            "media_auto_suppressed": runtime.state.media_auto_suppressed,
+            "ai_auto_suppressed": runtime.state.ai_auto_suppressed,
+            "overlay_active": runtime.state.get_active_overlay() is not None,
+            "peeking": runtime.state.return_snapshot is not None,
+        }
+
     @app.get("/api/sd/page/{page_id}")
     def sd_page(page_id: str, a: str = "desk_home", b: str = "event_feed") -> dict[str, object]:
         if page_id == "next":
@@ -1743,6 +1774,9 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
                 "ok": True,
                 "active_page_id": active,
                 "media_auto_suppressed": runtime.state.media_auto_suppressed,
+                "ai_auto_suppressed": runtime.state.ai_auto_suppressed,
+                "overlay_active": runtime.state.get_active_overlay() is not None,
+                "peeking": runtime.state.return_snapshot is not None,
             }
         else:
             try:

@@ -66,6 +66,8 @@ class ImageOverlay:
     caption: str = ""
     expires_at: float | None = None
     overlay_key: str = ""
+    show_bar: bool | None = None
+    fit: str = "contain"
 
 
 @dataclass(slots=True)
@@ -251,6 +253,16 @@ class AiTrendsOverlay:
     expires_at: float | None = None
 
 
+@dataclass(slots=True)
+class PageReturnSnapshot:
+    """Saved view state before a temporary peek/toggle so a second press restores it."""
+
+    page_id: str
+    media_auto_suppressed: bool = False
+    ai_auto_suppressed: bool = False
+    overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | None = None
+
+
 class AppState:
     """Thread-safe state container shared between background loops and HTTP/MQTT handlers."""
 
@@ -285,6 +297,8 @@ class AppState:
         self.screen_on = bool(screen_on)
         self.chart_theme = str(chart_theme or "phosphor")
         self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | None = None
+        self.return_snapshot: PageReturnSnapshot | None = None
+        self.return_target_page_id: str | None = None
         self.weather_forecast: list[WeatherForecastDay] = []
         self.recent_events: list[HomeEvent] = []
         self.entity_labels: dict[str, str] = {}
@@ -421,6 +435,8 @@ class AppState:
         notice_key: str = "",
     ) -> None:
         with self._lock:
+            self.return_snapshot = None
+            self.return_target_page_id = None
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
             dur = float(duration_sec) if exp is not None else None
             self.overlay = NoticeOverlay(
@@ -444,14 +460,21 @@ class AppState:
         caption: str = "",
         duration_sec: float | None = 15.0,
         overlay_key: str = "",
+        show_bar: bool | None = None,
+        fit: str = "contain",
     ) -> None:
         with self._lock:
+            self.return_snapshot = None
+            self.return_target_page_id = None
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
+            fit_mode = "cover" if str(fit or "").strip().lower() == "cover" else "contain"
             self.overlay = ImageOverlay(
                 image=image.convert("RGB"),
                 caption=caption,
                 expires_at=exp,
                 overlay_key=overlay_key,
+                show_bar=show_bar,
+                fit=fit_mode,
             )
 
     def show_card(
@@ -463,6 +486,8 @@ class AppState:
         duration_sec: float | None = 15.0,
     ) -> None:
         with self._lock:
+            self.return_snapshot = None
+            self.return_target_page_id = None
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
             self.overlay = CardOverlay(
                 title=title,
@@ -486,6 +511,8 @@ class AppState:
         duration_sec: float | None = 30.0,
     ) -> None:
         with self._lock:
+            self.return_snapshot = None
+            self.return_target_page_id = None
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
             self.overlay = ChartOverlay(
                 title=title,
@@ -503,6 +530,44 @@ class AppState:
     def clear_overlay(self) -> None:
         with self._lock:
             self.overlay = None
+
+    def clear_return_snapshot(self) -> None:
+        with self._lock:
+            self.return_snapshot = None
+            self.return_target_page_id = None
+
+    def capture_return_snapshot(self, target_page_id: str) -> None:
+        with self._lock:
+            if self.return_snapshot is None:
+                self.return_snapshot = PageReturnSnapshot(
+                    page_id=self.active_page_id,
+                    media_auto_suppressed=self.media_auto_suppressed,
+                    ai_auto_suppressed=self.ai_auto_suppressed,
+                    overlay=self.get_active_overlay(),
+                )
+            self.return_target_page_id = target_page_id
+
+    def restore_return_snapshot(self, now_ts: float | None = None) -> str | None:
+        with self._lock:
+            snap = self.return_snapshot
+            self.return_snapshot = None
+            self.return_target_page_id = None
+            if snap is None:
+                return None
+            if snap.page_id in self.page_ids:
+                self.active_page_id = snap.page_id
+            elif self.page_ids:
+                self.active_page_id = self.page_ids[0]
+            self.last_page_switch_at = time.monotonic()
+            self.media_auto_suppressed = snap.media_auto_suppressed
+            self.ai_auto_suppressed = snap.ai_auto_suppressed
+            ov = snap.overlay
+            now = time.time() if now_ts is None else now_ts
+            if ov is not None and (ov.expires_at is None or now < ov.expires_at):
+                self.overlay = ov
+            else:
+                self.overlay = None
+            return self.active_page_id
 
     def get_active_overlay(
         self, now_ts: float | None = None
@@ -591,6 +656,8 @@ class AppState:
         duration_sec: float | None = 30.0,
     ) -> None:
         with self._lock:
+            self.return_snapshot = None
+            self.return_target_page_id = None
             exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
             self.overlay = AiTrendsOverlay(
                 model_badge=model_badge,

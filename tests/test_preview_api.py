@@ -13,7 +13,7 @@ from turing_screen.app import DisplayRuntime
 from turing_screen.driver import PresentStats
 from turing_screen.preview import create_app
 from turing_screen.renderer.config import DEFAULT_CONFIG_PATH, load_config
-from turing_screen.state import MediaPlaybackState
+from turing_screen.state import ChartSeries, MediaPlaybackState
 
 
 def test_virtual_preview_and_public_api_endpoints():
@@ -94,6 +94,36 @@ def test_virtual_preview_and_public_api_endpoints():
     # /api/image/base64 + /api/control
     b64 = base64.b64encode(raw_png).decode("ascii")
     assert client.post("/api/image/base64", json={"image_base64": b64, "caption": "b64"}).status_code == 200
+    assert (
+        client.post(
+            "/api/image/base64",
+            json={"image_base64": b64, "caption": "", "duration_sec": 15, "fit": "cover"},
+        ).status_code
+        == 200
+    )
+    ov_b64 = runtime.state.get_active_overlay()
+    assert ov_b64 is not None
+    assert ov_b64.fit == "cover"
+    assert ov_b64.show_bar is None
+    assert (
+        client.post(
+            "/api/image/base64",
+            json={"image_base64": b64, "fit": "stretch"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/image",
+            files={"file": ("snap.png", raw_png, "image/png")},
+            data={"caption": "标题", "duration_sec": "10", "show_bar": "false", "fit": "cover"},
+        ).status_code
+        == 200
+    )
+    ov_form = runtime.state.get_active_overlay()
+    assert ov_form is not None
+    assert ov_form.show_bar is False
+    assert ov_form.fit == "cover"
     ctrl = client.post(
         "/api/control",
         json={"clear_overlay": True, "page_id": "night_clock", "brightness": 15, "power": True},
@@ -171,26 +201,198 @@ def test_stream_deck_get_endpoints():
     assert client.get("/api/sd/overlay/clear").status_code == 200
     assert client.get("/api/status").json()["overlay_active"] is False
 
-    # 3-way toggle while music auto-covers desk_home: music -> event_feed -> desk_home(suppressed) -> music
+    # Peek / Toggle-Back while music auto-covers desk_home
     client.get("/api/sd/page/desk_home")
     runtime.state.set_media(MediaPlaybackState(is_playing=True, title="Test Song", artist="Artist", duration_sec=120.0, elapsed_sec=10.0))
     runtime.state.media_auto_active = True
     music_png = runtime.render_once(push_hardware=False, sample_system=False)
 
+    # First press of /toggle peeks into event_feed
     t1 = client.get("/api/sd/page/toggle").json()
     assert t1["active_page_id"] == "event_feed"
     assert t1["media_auto_suppressed"] is False
+    assert t1["peeking"] is True
 
+    # Second press restores desk_home with music auto-cover active again
     t2 = client.get("/api/sd/page/toggle").json()
     assert t2["active_page_id"] == "desk_home"
-    assert t2["media_auto_suppressed"] is True
+    assert t2["media_auto_suppressed"] is False
+    assert t2["peeking"] is False
+    assert runtime.render_once(push_hardware=False, sample_system=False).tobytes() == music_png.tobytes()
+
+    # /peek/desk_home (or toggle?b=desk_home) forces raw desk_home by suppressing music auto-cover
+    t3 = client.get("/api/sd/page/peek/desk_home").json()
+    assert t3["active_page_id"] == "desk_home"
+    assert t3["media_auto_suppressed"] is True
+    assert t3["peeking"] is True
     home_png = runtime.render_once(push_hardware=False, sample_system=False)
     assert home_png.tobytes() != music_png.tobytes()
 
-    t3 = client.get("/api/sd/page/toggle").json()
-    assert t3["active_page_id"] == "desk_home"
-    assert t3["media_auto_suppressed"] is False
+    # Second press restores music auto-cover
+    t4 = client.get("/api/sd/page/peek/desk_home").json()
+    assert t4["active_page_id"] == "desk_home"
+    assert t4["media_auto_suppressed"] is False
+    assert t4["peeking"] is False
     assert runtime.render_once(push_hardware=False, sample_system=False).tobytes() == music_png.tobytes()
+
+
+def test_page_switch_clears_active_overlay():
+    runtime = DisplayRuntime(config=load_config(DEFAULT_CONFIG_PATH), enable_hardware=False, enable_media=False)
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+
+    def _show_chart() -> None:
+        now = time.time()
+        runtime.show_chart(
+            title="Test Chart",
+            series=[ChartSeries(label="Temp", unit="°C", color="#FBBF24", points=[(now - 600, 22.0), (now, 22.5)])],
+            start_ts=now - 3600,
+            end_ts=now,
+            hours=1.0,
+            duration_sec=30.0,
+        )
+        st = client.get("/api/status").json()
+        assert st["overlay_active"] is True
+        assert st["overlay_type"] == "chart"
+
+    # 1. Direct switch to night_clock clears chart overlay
+    _show_chart()
+    resp = client.get("/api/sd/page/night_clock")
+    assert resp.status_code == 200
+    assert resp.json()["active_page_id"] == "night_clock"
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # 2. Default toggle clears chart overlay
+    _show_chart()
+    assert client.get("/api/sd/page/toggle").status_code == 200
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # 3. Parameterized toggle (e.g. desk_home <-> night_clock) clears chart overlay
+    _show_chart()
+    resp_clock_toggle = client.get("/api/sd/page/toggle?a=desk_home&b=night_clock")
+    assert resp_clock_toggle.status_code == 200
+    assert resp_clock_toggle.json()["active_page_id"] == "night_clock"
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # 4. Next page clears notice overlay
+    assert client.get("/api/sd/notify?title=Test&duration_sec=30").status_code == 200
+    assert client.get("/api/status").json()["overlay_active"] is True
+    assert client.get("/api/sd/page/next").status_code == 200
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # 5. Toggle / peek from overlaid page clears overlay into clean target, then second press restores it
+    client.get("/api/sd/page/event_feed")
+    runtime.state.set_media(MediaPlaybackState(is_playing=True, title="Song", artist="Artist", duration_sec=100.0, elapsed_sec=10.0))
+    runtime.state.media_auto_active = True
+    _show_chart()
+    t_music = client.get("/api/sd/page/toggle")
+    assert t_music.status_code == 200
+    assert t_music.json()["active_page_id"] == "event_feed"
+    assert t_music.json()["overlay_active"] is False
+    assert t_music.json()["peeking"] is True
+
+    # Pressing /peek/desk_home while covered by chart enters raw desk_home cleanly
+    p_desk = client.get("/api/sd/page/peek/desk_home")
+    assert p_desk.status_code == 200
+    assert p_desk.json()["active_page_id"] == "desk_home"
+    assert p_desk.json()["media_auto_suppressed"] is True
+    assert p_desk.json()["overlay_active"] is False
+
+    # 6. Invalid page requests (404) do NOT clear active overlay
+    _show_chart()
+    assert client.get("/api/sd/page/nonexistent").status_code == 404
+    assert client.get("/api/status").json()["overlay_active"] is True
+    assert client.get("/api/sd/page/toggle?a=desk_home&b=missing_page").status_code == 404
+    assert client.get("/api/status").json()["overlay_active"] is True
+
+
+def test_page_toggle_peek_and_restore():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    runtime = DisplayRuntime(config=cfg, enable_hardware=False, enable_media=False)
+    app = create_app(runtime, manage_lifecycle=False)
+    client = TestClient(app)
+
+    def _show_chart(title: str = "Test Chart") -> None:
+        now = time.time()
+        runtime.show_chart(
+            title=title,
+            series=[ChartSeries(label="Temp", unit="°C", color="#FBBF24", points=[(now - 600, 22.0), (now, 22.5)])],
+            start_ts=now - 3600,
+            end_ts=now,
+            hours=1.0,
+            duration_sec=30.0,
+        )
+
+    # 1. Chart overlay unexpired (1A): peek -> event_feed -> press again restores chart overlay
+    client.get("/api/sd/page/desk_home")
+    _show_chart("Rack Temp")
+    p1 = client.get("/api/sd/page/toggle").json()
+    assert p1["active_page_id"] == "event_feed"
+    assert p1["overlay_active"] is False
+    assert p1["peeking"] is True
+
+    p2 = client.get("/api/sd/page/toggle").json()
+    assert p2["active_page_id"] == "desk_home"
+    assert p2["overlay_active"] is True
+    assert p2["peeking"] is False
+    st = client.get("/api/status").json()
+    assert st["overlay_type"] == "chart"
+    assert runtime.state.get_active_overlay().title == "Rack Temp"
+
+    # 2. Chart overlay expired while peeking (1A): expired chart drops cleanly
+    client.get("/api/sd/overlay/clear")
+    _show_chart("Old Chart")
+    q1 = client.get("/api/sd/page/toggle?a=desk_home&b=night_clock").json()
+    assert q1["active_page_id"] == "night_clock"
+    assert q1["peeking"] is True
+    assert runtime.state.return_snapshot is not None
+    assert runtime.state.return_snapshot.overlay is not None
+    runtime.state.return_snapshot.overlay.expires_at = time.time() - 1.0
+
+    q2 = client.get("/api/sd/page/toggle?a=desk_home&b=night_clock").json()
+    assert q2["active_page_id"] == "desk_home"
+    assert q2["overlay_active"] is False
+    assert q2["peeking"] is False
+
+    # 3. Single-layer snapshot A -> B (2A): chart -> event_feed -> night_clock -> restores initial chart
+    _show_chart("Initial Chart")
+    s1 = client.get("/api/sd/page/toggle").json()
+    assert s1["active_page_id"] == "event_feed"
+    assert s1["peeking"] is True
+
+    s2 = client.get("/api/sd/page/toggle?a=desk_home&b=night_clock").json()
+    assert s2["active_page_id"] == "night_clock"
+    assert s2["peeking"] is True
+
+    s3 = client.get("/api/sd/page/toggle?a=desk_home&b=night_clock").json()
+    assert s3["active_page_id"] == "desk_home"
+    assert s3["overlay_active"] is True
+    assert s3["peeking"] is False
+    assert runtime.state.get_active_overlay().title == "Initial Chart"
+
+    # 4. Peek desk_home over active AI HUD -> second press restores AI HUD
+    client.get("/api/sd/overlay/clear")
+    client.get("/api/sd/page/desk_home")
+    runtime.state.ai_auto_active = True
+    runtime.state.ai_auto_suppressed = False
+    ai1 = client.get("/api/sd/page/peek/desk_home").json()
+    assert ai1["active_page_id"] == "desk_home"
+    assert ai1["ai_auto_suppressed"] is True
+    assert ai1["peeking"] is True
+
+    ai2 = client.get("/api/sd/page/peek/desk_home").json()
+    assert ai2["active_page_id"] == "desk_home"
+    assert ai2["ai_auto_suppressed"] is False
+    assert ai2["peeking"] is False
+
+    # 5. New overlay during peek invalidates stale return_snapshot
+    runtime.state.ai_auto_active = False
+    _ = client.get("/api/sd/page/toggle").json()
+    assert runtime.state.return_snapshot is not None
+    assert client.get("/api/sd/notify?title=New&duration_sec=30").status_code == 200
+    assert runtime.state.return_snapshot is None
 
 
 def test_ha_history_chart_endpoints():

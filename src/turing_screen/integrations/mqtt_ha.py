@@ -357,7 +357,9 @@ class MqttHaBridge:
         raw_bytes = payload
         caption = ""
         duration_sec = 15.0
-        # Support either raw PNG/JPEG bytes or JSON {"image_base64", "caption", "duration_sec"}
+        show_bar: bool | None = None
+        fit = "contain"
+        # Support either raw PNG/JPEG bytes or JSON {"image_base64", "caption", "duration_sec", "show_bar", "fit"}
         if payload.lstrip().startswith(b"{"):
             try:
                 data = json.loads(payload.decode("utf-8"))
@@ -367,10 +369,19 @@ class MqttHaBridge:
                 raw_bytes = base64.b64decode(b64)
                 caption = str(data.get("caption", ""))
                 duration_sec = float(data.get("duration_sec", 15.0))
+                if data.get("show_bar") is not None:
+                    show_bar = bool(data.get("show_bar"))
+                fit = str(data.get("fit", "contain"))
             except Exception:
                 return
         try:
             img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-            self.runtime.show_image(img, caption=caption, duration_sec=duration_sec)
+            self.runtime.show_image(
+                img,
+                caption=caption,
+                duration_sec=duration_sec,
+                show_bar=show_bar,
+                fit=fit,
+            )
         except Exception:
             pass

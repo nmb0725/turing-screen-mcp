@@ -856,3 +856,26 @@ def test_notice_option1_and_camera_option3_overlays():
     assert raw_img.size == (480, 320)
     assert raw_img.getpixel((240, 10)) == (0, 0, 0)
     assert raw_img.getpixel((240, 160)) == (20, 180, 90)
+
+    # Timed image with caption="" defaults to NO top bar (full-screen contain)
+    state.show_image(green_cam, caption="", duration_sec=15.0)
+    raw_timed = renderer.render(state, now=now)
+    assert raw_timed.size == (480, 320)
+    assert raw_timed.getpixel((240, 10)) == (0, 0, 0)
+    assert raw_timed.getpixel((240, 160)) == (20, 180, 90)
+
+    # Timed image with fit="cover" fills entire 480x320 canvas without top bar
+    state.show_image(green_cam, caption="", duration_sec=15.0, fit="cover")
+    cover_img = renderer.render(state, now=now)
+    assert cover_img.getpixel((240, 10)) == (20, 180, 90)
+    assert cover_img.getpixel((240, 310)) == (20, 180, 90)
+
+    # Explicit show_bar=True forces 50px top bar even when caption=""
+    state.show_image(green_cam, caption="", duration_sec=15.0, show_bar=True)
+    forced_bar_img = renderer.render(state, now=now)
+    assert forced_bar_img.getpixel((240, 4)) == (16, 22, 38)
+
+    # Camera snapshots keep 50px top bar even when caption=""
+    state.show_image(green_cam, caption="", duration_sec=15.0, overlay_key="camera:front")
+    cam_blank_img = renderer.render(state, now=now)
+    assert cam_blank_img.getpixel((240, 4)) == (16, 22, 38)

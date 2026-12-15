@@ -147,7 +147,7 @@ Or run as a `stdio` proxy (`scripts/run_mcp.py --api-url http://127.0.0.1:8765`)
 | :--- | :--- |
 | `screen_show_notice` | Show a temporary full-screen alert (`info` / `warn` / `alert`) |
 | `screen_render_card` | Dynamically render structured KPI cards + sparklines |
-| `screen_show_image` | Display any local image path or Base64 PNG/JPEG |
+| `screen_show_image` | Display any local image path or Base64 PNG/JPEG (`show_bar` caption-bar toggle, `fit` contain/cover) |
 | `screen_show_ha_chart` | Plot 1–3 Home Assistant history series + optional switch badges |
 | `screen_show_ha_camera` | Fetch and show a live HA camera snapshot (`/api/camera_proxy`) |
 | `screen_set_chart_theme` | Switch chart theme (`phosphor` / `inverted` / `dark` / `toggle`) |
@@ -165,6 +165,7 @@ Or run as a `stdio` proxy (`scripts/run_mcp.py --api-url http://127.0.0.1:8765`)
 Bind Elgato Stream Deck's built-in **Website** action with **GET request in background** (`openInBrowser: false`):
 
 - **Switch / Toggle Page**: `GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|toggle}` (`toggle` alternates `?a=desk_home&b=event_feed` by default)
+- **Peek & Restore**: `GET .../api/sd/page/peek/{page_id}` peeks into a page; a second press restores the exact prior view (unexpired overlay, music, AI HUD)
 - **Power & Brightness**: `GET .../api/sd/power/{on|off|toggle}` and `GET .../api/sd/brightness/{up|down|0..100}`
 - **Chart Theme Toggle**: `GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
 - **Charts & Cameras**: `GET .../api/sd/chart/ha?entity_id=...&hours=24`, `GET .../api/sd/camera/ha?entity_id=...`

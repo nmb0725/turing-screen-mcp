@@ -147,7 +147,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 | :--- | :--- |
 | `screen_show_notice` | 弹出临时全屏通知（`info` / `warn` / `alert`） |
 | `screen_render_card` | 动态绘制 KPI 数据卡片与可选迷你折线图 |
-| `screen_show_image` | 缩放显示本地图片或 Base64 PNG/JPEG |
+| `screen_show_image` | 缩放显示本地图片或 Base64 PNG/JPEG(支持 `show_bar` 标题栏开关与 `fit` contain/cover 适配) |
 | `screen_show_ha_chart` | 绘制 1–3 条 HA 历史曲线（含顶部开关状态徽章） |
 | `screen_show_ha_camera` | 拉取 HA `/api/camera_proxy` 实时抓拍画面并插播 |
 | `screen_set_chart_theme` | 切换图表配色方案（`phosphor` / `inverted` / `dark` / `toggle`） |
@@ -165,6 +165,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 在 Elgato Stream Deck 添加「网站」操作并勾选后台 GET 请求（`openInBrowser: false`）：
 
 - **切页 / 智能轮切**：`GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|toggle}`
+- **Peek 回弹**：`GET .../api/sd/page/peek/{page_id}` 预览某页，第二次按键精确恢复之前视图（未过期插播、音乐、AI HUD）
 - **开关与亮度**：`GET .../api/sd/power/{on|off|toggle}`、`GET .../api/sd/brightness/{up|down|0..100}`
 - **图表配色切换**：`GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
 - **曲线与抓拍**：`GET .../api/sd/chart/ha?entity_id=...&hours=24`、`GET .../api/sd/camera/ha?entity_id=...`

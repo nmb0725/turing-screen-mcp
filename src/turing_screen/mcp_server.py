@@ -39,7 +39,14 @@ class ScreenBackend(Protocol):
         duration_sec: float = 15.0,
     ) -> dict[str, Any]: ...
 
-    def show_image_bytes(self, raw_bytes: bytes, caption: str = "", duration_sec: float = 15.0) -> dict[str, Any]: ...
+    def show_image_bytes(
+        self,
+        raw_bytes: bytes,
+        caption: str = "",
+        duration_sec: float = 15.0,
+        show_bar: bool | None = None,
+        fit: str = "contain",
+    ) -> dict[str, Any]: ...
 
     def clear_overlay(self) -> dict[str, Any]: ...
 
@@ -122,9 +129,16 @@ class LocalRuntimeBackend:
         )
         return {"ok": True}
 
-    def show_image_bytes(self, raw_bytes: bytes, caption: str = "", duration_sec: float = 15.0) -> dict[str, Any]:
+    def show_image_bytes(
+        self,
+        raw_bytes: bytes,
+        caption: str = "",
+        duration_sec: float = 15.0,
+        show_bar: bool | None = None,
+        fit: str = "contain",
+    ) -> dict[str, Any]:
         img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-        self.runtime.show_image(img, caption=caption, duration_sec=duration_sec)
+        self.runtime.show_image(img, caption=caption, duration_sec=duration_sec, show_bar=show_bar, fit=fit)
         return {"ok": True}
 
     def clear_overlay(self) -> dict[str, Any]:
@@ -251,11 +265,24 @@ class HttpApiBackend:
             },
         )
 
-    def show_image_bytes(self, raw_bytes: bytes, caption: str = "", duration_sec: float = 15.0) -> dict[str, Any]:
+    def show_image_bytes(
+        self,
+        raw_bytes: bytes,
+        caption: str = "",
+        duration_sec: float = 15.0,
+        show_bar: bool | None = None,
+        fit: str = "contain",
+    ) -> dict[str, Any]:
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         return self._post(
             "/api/image/base64",
-            {"image_base64": b64, "caption": caption, "duration_sec": duration_sec},
+            {
+                "image_base64": b64,
+                "caption": caption,
+                "duration_sec": duration_sec,
+                "show_bar": show_bar,
+                "fit": fit,
+            },
         )
 
     def clear_overlay(self) -> dict[str, Any]:
@@ -393,6 +420,8 @@ def create_mcp_server(backend: ScreenBackend, name: str = "turing-screen") -> MC
         image_base64: str = "",
         caption: str = "",
         duration_sec: float = 15.0,
+        show_bar: bool | None = None,
+        fit: str = "contain",
     ) -> dict[str, Any]:
         """Display an image (PNG/JPEG) on the 3.5-inch screen from a local file path or base64 string."""
         if image_path:
@@ -404,7 +433,13 @@ def create_mcp_server(backend: ScreenBackend, name: str = "turing-screen") -> MC
             raw = base64.b64decode(b64)
         else:
             raise ValueError("Either image_path or image_base64 must be provided")
-        return backend.show_image_bytes(raw_bytes=raw, caption=caption, duration_sec=duration_sec)
+        return backend.show_image_bytes(
+            raw_bytes=raw,
+            caption=caption,
+            duration_sec=duration_sec,
+            show_bar=show_bar,
+            fit=fit,
+        )
 
     @mcp.tool()
     def screen_clear_overlay() -> dict[str, Any]:

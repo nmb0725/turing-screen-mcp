@@ -1026,9 +1026,33 @@ class DisplayRuntime:
         else:
             self.state.ai_auto_suppressed = True
 
+    def _is_cleanly_showing_page(self, page_id: str) -> bool:
+        if self.state.get_active_overlay() is not None:
+            return False
+        if self.state.active_page_id != page_id:
+            return False
+        page_cfg = self.renderer._pages_by_id.get(page_id)
+        if page_cfg is not None and page_cfg.type == "desk_home":
+            ai_covers = (
+                self.config.ai_hud.enabled
+                and self.config.ai_hud.auto_switch
+                and self.state.ai_auto_active
+                and not self.state.ai_auto_suppressed
+            )
+            media_covers = (
+                self.config.media.auto_switch
+                and self.state.media_auto_active
+                and not self.state.media_auto_suppressed
+            )
+            if ai_covers or media_covers:
+                return False
+        return True
+
     def set_page(self, page_id: str) -> str:
-        self.state.media_auto_suppressed = False
         res = self.state.set_page(page_id)
+        self.state.clear_overlay()
+        self.state.clear_return_snapshot()
+        self.state.media_auto_suppressed = False
         self._sync_ai_suppression_for_page(res)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
@@ -1037,6 +1061,8 @@ class DisplayRuntime:
 
     def next_page(self) -> str:
         res = self.state.next_page()
+        self.state.clear_overlay()
+        self.state.clear_return_snapshot()
         self._sync_ai_suppression_for_page(res)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
@@ -1044,39 +1070,50 @@ class DisplayRuntime:
         return res
 
     def toggle_page(self, page_a: str = "desk_home", page_b: str = "event_feed") -> str:
-        """Toggle between page_a and page_b; when music auto-covers desk_home, cycle music -> page_b -> desk_home -> music."""
+        """Peek into page_b and restore the exact prior view (including unexpired overlay / music / AI HUD) on second press."""
         if page_a not in self.state.page_ids:
             raise ValueError(f"Unknown page id: {page_a}")
         if page_b not in self.state.page_ids:
             raise ValueError(f"Unknown page id: {page_b}")
 
-        a_cfg = self.renderer._pages_by_id.get(page_a)
-        music_covers_a = bool(
-            a_cfg is not None
-            and a_cfg.type == "desk_home"
-            and self.state.media_auto_active
-            and self.config.media.auto_switch
-        )
-        if music_covers_a:
-            if self.state.active_page_id == page_b:
-                self.state.media_auto_suppressed = True
-                res = self.state.set_page(page_a)
-                self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
-                self._notify_state_listeners()
-                self.wake_loop()
-                return res
-            if self.state.active_page_id == page_a and self.state.media_auto_suppressed:
-                self.state.media_auto_suppressed = False
-                self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
-                self._notify_state_listeners()
-                self.wake_loop()
-                return page_a
-            self.state.media_auto_suppressed = False
-            return self.set_page(page_b)
+        target = page_b
+        cleanly_on_target = self._is_cleanly_showing_page(target)
 
-        self.state.media_auto_suppressed = False
-        target = page_a if self.state.active_page_id == page_b else page_b
-        return self.set_page(target)
+        # Second press on the active peek target -> restore original snapshot (1A: expired overlays drop naturally)
+        if (
+            self.state.return_snapshot is not None
+            and self.state.return_target_page_id == target
+            and cleanly_on_target
+        ):
+            restored = self.state.restore_return_snapshot()
+            res = restored if restored is not None else self.state.active_page_id
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+            self._notify_state_listeners()
+            self.wake_loop()
+            return res
+
+        # Not cleanly showing target -> capture initial snapshot (2A: single-layer) and peek into target
+        if not cleanly_on_target:
+            self.state.capture_return_snapshot(target)
+            self.state.clear_overlay()
+            res = self.state.set_page(target)
+            target_cfg = self.renderer._pages_by_id.get(target)
+            if target_cfg is not None and target_cfg.type == "desk_home":
+                # Force raw desk_home view by temporarily suppressing auto-takeovers
+                self.state.media_auto_suppressed = True
+                self.state.ai_auto_suppressed = True
+            else:
+                self.state.media_auto_suppressed = False
+                self._sync_ai_suppression_for_page(res)
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+            self._notify_state_listeners()
+            self.wake_loop()
+            return res
+
+        # Already cleanly on target with no saved snapshot -> classic fallback to page_a (or no-op if page_a == target)
+        if page_a != target:
+            return self.set_page(page_a)
+        return target
 
     def set_brightness(self, percent: int) -> int:
         clamped = max(0, min(100, int(percent)))
@@ -1277,12 +1314,16 @@ class DisplayRuntime:
         caption: str = "",
         duration_sec: float = 15.0,
         overlay_key: str = "",
+        show_bar: bool | None = None,
+        fit: str = "contain",
     ) -> None:
         self.state.show_image(
             image=img,
             caption=caption,
             duration_sec=duration_sec,
             overlay_key=overlay_key,
+            show_bar=show_bar,
+            fit=fit,
         )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
@@ -1648,6 +1689,7 @@ class DisplayRuntime:
         active_ov = self.state.get_active_overlay()
         if isinstance(active_ov, AiTrendsOverlay):
             self.state.clear_overlay()
+            self.state.clear_return_snapshot()
             self.state.ai_auto_suppressed = True
             self.state.media_auto_suppressed = False
             if "desk_home" in self.state.page_ids:
@@ -1684,6 +1726,7 @@ class DisplayRuntime:
             }
 
         self.state.clear_overlay()
+        self.state.clear_return_snapshot()
         if self._ai_collector is not None:
             try:
                 self.poll_ai_context_once(force=True)
