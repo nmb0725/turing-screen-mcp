@@ -624,13 +624,13 @@ def test_runtime_media_auto_switch_and_overlay_remaining_wakeup():
     assert runtime.poll_media_once(now_mono=100.0) is True
     assert runtime.state.media_auto_active is True
 
-    # Late cover URL lookup on same song wakes render loop
+    # Late artwork arrival on same song wakes render loop
     mock_media.poll.return_value = MediaPlaybackState(
         is_playing=True,
         title="Test Song",
         artist="Test Artist",
         album="Test Album",
-        artwork_url="https://p4.music.126.net/cover.jpg",
+        artwork_id="a1b2c3d4e5f60708",
         duration_sec=200.0,
         elapsed_sec=34.0,
         sampled_at=time.time(),
@@ -826,6 +826,14 @@ def test_kiosk_page_and_frame_seq_etag_caching():
     assert "/preview/frame.png" in html
     assert "frame_epoch" in html
 
+    # 1b. iPad bottom nav bar exposes the new quick features: front-door camera & night clock
+    assert 'data-action="camera"' in html
+    assert "门前镜头" in html
+    assert "/api/sd/camera/door" in html
+    assert 'data-page="night_clock"' in html
+    assert "极简夜钟" in html
+    assert "/api/sd/page/" in html
+
     script_match = re.search(r"<script>([\s\S]*?)</script>", html)
     assert script_match is not None
     script_body = script_match.group(1)
@@ -928,3 +936,52 @@ def test_kiosk_page_and_frame_seq_etag_caching():
     r_restarted = client2.get("/preview/frame.png", headers={"If-None-Match": expected_etag})
     assert r_restarted.status_code == 200
     assert epoch2 in r_restarted.headers["etag"]
+
+
+def test_kiosk_nav_buttons_camera_door_and_prev_page():
+    """The iPad nav bar's 门前镜头 button hits /api/sd/camera/door and prev goes back a page."""
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    assert cfg.camera.entity_id == "camera.front_door_n1"
+
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_sleep_sync=False,
+    )
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360), (20, 80, 140)).save(buf, format="JPEG")
+    mock_collector = MagicMock()
+    mock_collector.fetch_camera_snapshot.return_value = buf.getvalue()
+    rt._ha_collector = mock_collector
+
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # First tap -> async fetch of the configured door camera entity, overlay shown
+    res1 = client.get("/api/sd/camera/door")
+    assert res1.status_code == 200
+    assert res1.json()["action"] == "loading"
+    time.sleep(0.15)
+    assert client.get("/api/status").json()["overlay_type"] == "image"
+    mock_collector.fetch_camera_snapshot.assert_called_with("camera.front_door_n1")
+
+    # Repeat tap -> toggles the same overlay off
+    res2 = client.get("/api/sd/camera/door")
+    assert res2.status_code == 200
+    assert res2.json()["action"] == "cleared"
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # Missing camera entity -> 404 (and does not crash)
+    rt.config.camera.entity_id = ""
+    assert client.get("/api/sd/camera/door").status_code == 404
+
+    # prev page wraps around the configured page order
+    assert client.get("/api/frame/meta").json()["active_page_id"] == "desk_home"
+    prev_res = client.get("/api/sd/page/prev")
+    assert prev_res.status_code == 200
+    assert prev_res.json()["active_page_id"] == "night_clock"
+    assert client.get("/api/sd/page/prev").json()["active_page_id"] == "now_playing"
+    assert client.get("/api/sd/page/next").json()["active_page_id"] == "night_clock"

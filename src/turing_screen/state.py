@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -145,28 +147,31 @@ class HomeEvent:
 
 @dataclass(slots=True)
 class MediaPlaybackState:
-    """Current desktop media playback snapshot (e.g., NetEase Cloud Music via MediaRemote)."""
+    """Current desktop media playback snapshot (via macOS MediaRemote)."""
 
     is_playing: bool = False
     title: str = ""
     artist: str = ""
     album: str = ""
-    source: str = "网易云音乐"
+    source: str = "系统媒体"
     duration_sec: float = 0.0
     elapsed_sec: float = 0.0
     sampled_at: float = 0.0
-    artwork_url: str = ""
+    artwork_id: str = ""
     artwork: Image.Image | None = None
     stopped_at: float | None = None
 
     def current_elapsed_sec(self, now_ts: float | None = None) -> float:
         """Compute current playback position in seconds, clamped cleanly to [0, duration_sec]."""
-        base = max(0.0, float(self.elapsed_sec))
-        if self.is_playing and self.sampled_at > 0:
+        raw_el = float(self.elapsed_sec)
+        base = raw_el if (math.isfinite(raw_el) and raw_el > 0) else 0.0
+        if self.is_playing and math.isfinite(self.sampled_at) and self.sampled_at > 0:
             now_val = time.time() if now_ts is None else float(now_ts)
-            base += max(0.0, now_val - self.sampled_at)
-        if self.duration_sec > 0:
-            return max(0.0, min(float(self.duration_sec), base))
+            if math.isfinite(now_val):
+                base += max(0.0, now_val - self.sampled_at)
+        dur = float(self.duration_sec)
+        if math.isfinite(dur) and dur > 0:
+            return max(0.0, min(dur, base))
         return max(0.0, base)
 
 

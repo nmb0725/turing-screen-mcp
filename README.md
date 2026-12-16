@@ -26,7 +26,7 @@ Cross-platform Python driver (`macOS` / `Windows` / `Linux`), Home Assistant sma
 - **Stream Deck Silent Control (`/api/sd/*`)**: Background HTTP GET endpoints designed for Elgato Stream Deck's native Website action (`openInBrowser: false`) for instant, windowless page toggling, brightness, chart theme switching, and overlays — plus best-effort USB auto-recovery when a power-cycled Stream Deck hangs (manual fallback: `scripts/reset_streamdeck_usb.py`).
 - **Web Settings Console (`/settings`)**: Browser UI to adjust brightness, iPad kiosk on/off, Stream Deck auto-wake, fast `TO_BLACK` patch, media & camera auto-overlay, AI HUD auto-switch, and notice/media durations — changes persist back to `config.yaml` via `/api/settings`.
 - **Platform-Adaptive System Metrics**: Consistent cross-platform CPU% (`psutil.cpu_percent`) and OS-aware memory sampling (macOS `vm_stat` matching Activity Monitor, Windows `psutil` matching Task Manager, Linux/Raspberry Pi `MemAvailable` excluding reclaimable cache).
-- **Optional macOS Desktop Enhancements**: Display/system sleep sync (full-frame pure-black clear before backlight off), `MediaRemote` + NetEase Cloud Music playback auto-switch, and a native Swift menu-bar launcher (`/Applications/Turing Screen.app`).
+- **Optional macOS Desktop Enhancements**: Display/system sleep sync (full-frame pure-black clear before backlight off), `MediaRemote` system media playback & cover art auto-switch, and a native Swift menu-bar launcher (`/Applications/Turing Screen.app`).
 
 ---
 
@@ -164,11 +164,11 @@ Or run as a `stdio` proxy (`scripts/run_mcp.py --api-url http://127.0.0.1:8765`)
 
 Bind Elgato Stream Deck's built-in **Website** action with **GET request in background** (`openInBrowser: false`):
 
-- **Switch / Toggle Page**: `GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|toggle}` (`toggle` alternates `?a=desk_home&b=event_feed` by default)
+- **Switch / Toggle Page**: `GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|prev|toggle}` (`toggle` alternates `?a=desk_home&b=event_feed` by default)
 - **Peek & Restore**: `GET .../api/sd/page/peek/{page_id}` peeks into a page; a second press restores the exact prior view (unexpired overlay, music, AI HUD)
 - **Power & Brightness**: `GET .../api/sd/power/{on|off|toggle}` and `GET .../api/sd/brightness/{up|down|0..100}`
 - **Chart Theme Toggle**: `GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
-- **Charts & Cameras**: `GET .../api/sd/chart/ha?entity_id=...&hours=24`, `GET .../api/sd/camera/ha?entity_id=...`
+- **Charts & Cameras**: `GET .../api/sd/chart/ha?entity_id=...&hours=24`, `GET .../api/sd/camera/ha?entity_id=...`, `GET .../api/sd/camera/door` (one-tap front-door snapshot using `camera.entity_id`, repeat to close)
 - **AI HUD Cycle & Trends**: `GET .../api/sd/ai/cycle`, `GET .../api/sd/ai/trends?duration_sec=30&toggle=true`
 - **Overlays**: `GET .../api/sd/notify?title=...&body=...&level=warn&duration_sec=15`, `GET .../api/sd/card/status`, `GET .../api/sd/overlay/clear`
 

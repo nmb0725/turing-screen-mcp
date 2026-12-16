@@ -1,6 +1,6 @@
 # 图灵 3.5 寸副屏跨平台驱动与智能桌面信息牌 —— 项目进度与技术方案文档
 
-> 文档更新日期：2026-12-14  
+> 文档更新日期：2026-12-15  
 > 适用对象：后续在 **Mac mini (macOS)** 上继续开发、调试与部署（开发者本人或 AI 编程助手可直接据此上下文无缝接续）  
 > 相关设计规范：[UI 设计风格规范 (UI_STYLE_GUIDE.md)](UI_STYLE_GUIDE.md) ｜ [AI HUD 设计规格 (AI_HUD_DESIGN.md)](AI_HUD_DESIGN.md)
 
@@ -24,7 +24,7 @@
 
 ---
 
-## 2. 当前开发进度（截至 2026-12-14）
+## 2. 当前开发进度（截至 2026-12-15，`v1.1.0` 已发布）
 
 ### 已完成（第 1 步 ~ 第 5 步全部核心模块已落地）
 - [x] **串口协议逆向与官方校对**：完整还原并核验 [protocol.md](protocol.md)，包含官方 `255` 冷启动探测与唤醒序列。
@@ -34,10 +34,10 @@
 - [x] **YAML 声明式多页面渲染引擎（定位为 Stream Deck 扩展屏）**：
   - `desk_home`（**方案 C · 默认主页**）：去顶栏释放顶部空间（仅 HA 断连时浮出黄色 `OFFLINE` 角标），大号 `100pt` `HH:MM` 无秒时钟 + `20pt` 日期星期 + `38pt` 当前温度与 `16pt` 粗体 HA 天气实体的 3 日预报 + 大字智能底栏（常态 4 格与活跃提醒右侧补位统一显示 **干燥箱湿度 + 酒柜中层温度 `wine_mid_temp`（与干燥箱同主色 `theme.accent`）+ 本机 CPU + 本机内存**；有活跃电器或超阈值告警时左侧显示 `16pt` 高亮大字提醒 pill；支持自动同步 HA `friendly_name` 与 `label:` 手动覆盖）；
   - `event_feed`（**方案 4 · 近期动态**）：去顶栏，左上 `54pt` 时钟与室外天气 + 右上最新 1 条焦点大卡（`19–21pt` 粗体 + 详情）+ 下方 3 条 `18–19pt` 大字历史时间线（已按 `(entity_id, title)` 跨分钟去重，如运行中的洗衣机仅保留最新剩余时间那一条）；
-  - `now_playing`（**方案 1 · 正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；优先通过轻量 Apple 签名 `/usr/bin/python3` 读取 `MediaRemote`（支持任意 macOS 媒体播放）并配合网易云只读 `sqlite_storage.sqlite3` 封面缓存；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度（本地库刚写入封面时自动补刷），暂停/停播 15s 自动退回主页**（不打断插播与手动切页；`/api/sd/page/toggle` 支持在音乐自动覆盖主页时在 `now_playing` ↔ `event_feed` ↔ `desk_home` 间智能轮切）；
+  - `now_playing`（**方案 1 · 正在播放**）：去顶栏，顶部 `64pt` 大时钟与 `32pt` 室外天气条 + 下方 `164px` 大封面、`24pt` 粗体歌名、`17pt` 歌手专辑与通栏红条进度；优先通过轻量 Apple 签名 `/usr/bin/python3` 读取 `MediaRemote`（支持任意 macOS 媒体播放），直接提取系统封面字节（`kMRMediaRemoteNowPlayingInfoArtworkData`）及当前播放应用名（`MRMediaRemoteGetNowPlayingClient`）并缓存；**在 `desk_home` 下播放音乐自动切入，播放期间每 4s 刷新进度，暂停/停播 15s 自动退回主页**（不打断插播与手动切页；`/api/sd/page/toggle` 支持在音乐自动覆盖主页时在 `now_playing` ↔ `event_feed` ↔ `desk_home` 间智能轮切）；
   - `night_clock`（极简夜钟页 **方案 1**：纯黑低眩光 `124pt` 极简超大号冷灰蓝时钟 + 日期星期 + 底部无框单行室外天气/温度/湿度），同时向后兼容 `overview` / `homelab` / `home_env` 页面类型；
   - **30s 静默事件唤醒机制**：默认轮询调整为 `30s`（天气预报 30 分钟），无像素变化跳过 USB 发送，Stream Deck 按键/MQTT 插播与插播到期倒计时精准唤醒，延迟零妥协；
-  - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏）、`ChartOverlay`（双/三曲线 HA 历史时序插播，严格按调用方传入的 `color` 参数原样绘制曲线不做强行转色，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带双开关状态如 `USB:开 | 插座:关`，以及智能最小 Y 轴跨度 `min_span` 与 `phosphor`/`inverted`/`dark` 配色切换）
+  - 临时插播层：`NoticeOverlay`、`CardOverlay`（AI/脚本动态卡片）、`ImageOverlay`（支持 `overlay_key` 再按关闭与底部 `30px` 不遮挡状态栏，`show_bar` 控制状态栏显隐、`fit` 支持 `contain`/`cover` 适配）、`ChartOverlay`（双/三曲线 HA 历史时序插播，严格按调用方传入的 `color` 参数原样绘制曲线不做强行转色，支持真实时间戳横轴、极值摘要卡、重复按压开关、附带双开关状态如 `USB:开 | 插座:关`，以及智能最小 Y 轴跨度 `min_span` 与 `phosphor`/`inverted`/`dark` 配色切换）
 - [x] **Home Assistant REST 实体直连采集器 + MQTT Discovery**：
   - `collectors/ha_rest.py` 直接通过 HA `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 读取实时实体、历史时序及摄像头抓拍字节（`fetch_camera_snapshot`，含远程主机与节点传感器），自动翻译中文天气；
   - `integrations/mqtt_ha.py` 自动注册英文实体 `Backlight`（`light.<device_id>_backlight`）、`Display Page`（`select.<device_id>_page`）、`Clear Overlay`（`button.<device_id>_clear_overlay`），并订阅 `{prefix}/chart`（历史曲线）与 `{prefix}/camera`（摄像头抓拍）。
@@ -66,11 +66,20 @@
   - 根因：帧缓存标识只使用进程内 `frame_seq`，服务每次重启都会从 `0` 重新计数，与 iPad Safari 中缓存的旧帧 URL `?seq=N` / ETag `"f-N"` 碰撞；服务重启后 ETag 再次匹配，浏览器拿 304 直接显示旧缓存帧。服务端本身只有一个 `overlay` 槽位并按 `expires_at` 过期，没有插屏队列；
   - 修复：`DisplayRuntime` 启动时生成随机 `frame_epoch`；ETag 改为 `"f-<epoch>-<seq>"`，帧 URL 改为 `?seq=<seq>&e=<epoch>`，`/api/frame/meta` 与状态接口暴露 `frame_epoch`；iPad 页面检测到 epoch 变化即重新拉帧，旧缓存永不匹配；
   - `/ipad` 顶栏「刷新」按钮由「强制拉单帧」改为真正的 `window.location.reload()` 页面刷新；`reload_hours`（默认 6 小时）仍为定时页面刷新；
-  - 测试已补充重启后 epoch 不同、旧 ETag 不命中 304 的断言，全量 **97 passed**。
+  - 测试已补充重启后 epoch 不同、旧 ETag 不命中 304 的断言（当时全量 97 passed，2026-12-15 已增至 **105 passed**）。
 - [x] **功能设置页与配置持久化**：新增 `/settings` 页面及 `GET/POST /api/settings`，支持 `display.streamdeck_auto_wake`、`display.to_black_patch`、`display.brightness`、`display.ipad_enabled`、`media.auto_switch`、`media.return_delay_sec`、`camera.auto_overlay`、`camera.duration_sec`、`ai_hud.auto_switch`、`ai_hud.idle_return_sec`、`notice.duration_sec`；保存时保留 YAML 注释与顺序写回 `config.yaml`，并实时更新运行态。
 - [x] **显示器唤醒恢复与 Stream Deck 自动恢复**：`handle_host_wake()` 释放旧 libusb 句柄并重连/冷启动小屏；受 `display.streamdeck_auto_wake` 控制，唤醒后按延迟检查 Elgato 日志，异常时 USB reset，仍异常或 HID 监听器崩溃则重启 Elgato Stream Deck 应用；菜单栏 App 新增「重置 Stream Deck USB」。
 - [x] **显示输出保守时序与息屏硬件快清开关**：USB Bulk 分块恢复 `4096`，头部/位图后等待恢复 `10ms`；新增 `display.to_black_patch`（设置页名称「息屏硬件快清」，默认开启使用 `TO_BLACK + 160×320` 快速清屏，关闭则退回保守的整帧黑图刷新）。
 - [x] **AI HUD 冷启动与主页文案精简**：冷启动读到已结束会话不再自动接管桌面；主页提醒文案压缩为短标签，`now_playing` 去掉「自动切入 ·」前缀。
+- [x] **Python 3.10–3.12 兼容性修复（2026-12-15）**：`collectors/ai_context.py` 改用 `stat.S_ISREG` 判断文件类型，兼容 Python 3.10–3.12（`v1.1.0` 前最后一处补丁）。
+- [x] **`v1.1.0` 正式发布（2026-12-15）**：打包 tag `v1.1.0`，汇总 Stream Deck USB 自动恢复、持久化运行设置、摄像头自动插播与图片插播增强等特性。
+- [x] **图片插播增强与页面 Peek 精确回弹（2026-12-15）**：
+  - `screen_show_image` / `show_image_bytes` / MQTT `{prefix}/image` 与 `/api/sd/image` 全链路新增 `show_bar`（底部状态栏显隐）与 `fit`（`contain` / `cover` 适配模式）参数，`ImageOverlay` 渲染层同步支持；
+  - 新增 `GET /api/sd/page/peek/{page_id}` 页面 Peek 接口：预览某页后第二次按键**精确恢复**此前视图（未过期插播、音乐 `now_playing` 自动覆盖、AI HUD 状态均原样回弹），供 Stream Deck「预览-回弹」按键使用。
+- [x] **iPad 导航条新增快捷功能（2026-12-16）**：
+  - `/ipad` 底部控制条（点按屏幕呼出）新增「门前镜头」与「极简夜钟」两个快捷按钮：`data-action="camera"` 调 `GET /api/sd/camera/door`（读取 `config.camera.entity_id`，默认 `camera.front_door_n1`，异步抓拍 `20s` 插播、再按关闭），`data-page="night_clock"` 调 `GET /api/sd/page/night_clock`；当前页面与按钮高亮联动（`active_page_id` 驱动 `.hud-btn-active`）；
+  - 新增 `GET /api/sd/camera/door`（`camera.entity_id` 未配置返回 404）与 `GET /api/sd/page/prev`，`TuringScreen` 运行态新增 `prev_page()`；`CameraConfig` 增加 `entity_id` 字段；
+  - 全量 **105 passed**（新增 `test_kiosk_nav_buttons_camera_door_and_prev_page`）。
 
 ### 已落地开机自启选项
 - [x] **菜单栏一键「开机自动启动」**：在 `Turing Screen.app` 菜单栏直接勾选写入/移除 `~/Library/LaunchAgents/com.turing.screen.launcher.plist`（另保留 [deploy/com.turing.screen.plist.example](deploy/com.turing.screen.plist.example) 供纯无界面 `launchd` 部署参考）
@@ -135,7 +144,7 @@ flowchart TD
 | [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS `vm_stat` / Windows `psutil` / Linux `MemAvailable` 自适应内存口径与磁盘/网络速率） |
 | [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连采集器（属性提取、缩放、中文天气、历史曲线、摄像头抓拍） |
 | [src/turing_screen/collectors/ai_context.py](../src/turing_screen/collectors/ai_context.py) | 零 Token Antigravity 会话健康采集器（两级 mtime 门控、UTF-8 编码、分类分桶与失败健康状态） |
-| [src/turing_screen/collectors/media_macos.py](../src/turing_screen/collectors/media_macos.py) | macOS `MediaRemote` 播放状态 + 网易云音乐只读 `sqlite_storage.sqlite3` 专辑封面采集器 |
+| [src/turing_screen/collectors/media_macos.py](../src/turing_screen/collectors/media_macos.py) | macOS `MediaRemote` 系统媒体播放状态、应用来源与封面采集器 |
 | [src/turing_screen/collectors/sleep_macos.py](../src/turing_screen/collectors/sleep_macos.py) | macOS `NSWorkspace` + `CGDisplayIsAsleep` 息屏/睡眠/唤醒监听模块 |
 | [src/turing_screen/collectors/streamdeck_recovery.py](../src/turing_screen/collectors/streamdeck_recovery.py) | 读取 Elgato Stream Deck 日志判断失联/固件预热失败/HID 监听崩溃，执行 USB reset 或重启应用 |
 | [scripts/reset_streamdeck_usb.py](../scripts/reset_streamdeck_usb.py) | 手动重置 Stream Deck XL（`0fd9:006c`）USB 连接的脚本 |
@@ -151,7 +160,7 @@ flowchart TD
 | [deploy/macos/TuringScreenApp.swift](../deploy/macos/TuringScreenApp.swift) | macOS 手动点击启动菜单栏 App 源码（含 500 KB 日志自动截断） |
 | [scripts/install_macos_app.sh](../scripts/install_macos_app.sh) | 编译生成图标并安装 `/Applications/Turing Screen.app` 的脚本 |
 | [Dockerfile](../Dockerfile) | 轻量 Python 3.12 容器构建模板（可选树莓派/Linux 部署） |
-| [tests/](../tests/) | 14 个测试模块（97 条用例）：`test_ai_context.py`、`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py`、`test_system.py`、`test_settings.py`、`test_streamdeck_recovery.py` |
+| [tests/](../tests/) | 14 个测试模块（105 条用例，2026-12-15 实测全过）：`test_ai_context.py`、`test_protocol.py`、`test_framebuffer.py`、`test_driver.py`、`test_renderer.py`、`test_preview_api.py`、`test_ha_rest.py`、`test_mqtt_ha.py`、`test_mcp_server.py`、`test_media_macos.py`、`test_sleep_macos.py`、`test_system.py`、`test_settings.py`、`test_streamdeck_recovery.py` |
 
 ---
 

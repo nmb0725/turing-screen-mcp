@@ -66,7 +66,7 @@ pytest -v
 python scripts/run_preview.py --no-hardware --host 0.0.0.0 --web-port 8765
 ```
 
-浏览器打开 `http://127.0.0.1:8765` 即可实时预览画面、调试页面与各类弹窗；打开 `http://127.0.0.1:8765/ipad` 可进入全屏 iPad/平板 Kiosk 镜像模式（点按屏幕呼出控制条）。
+浏览器打开 `http://127.0.0.1:8765` 即可实时预览画面、调试页面与各类弹窗；打开 `http://127.0.0.1:8765/ipad` 可进入全屏 iPad/平板 Kiosk 镜像模式（点按屏幕呼出控制条，含「门前镜头」「极简夜钟」快捷按钮）。
 
 ### macOS（Apple Silicon / Intel）
 
@@ -164,11 +164,11 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 
 在 Elgato Stream Deck 添加「网站」操作并勾选后台 GET 请求（`openInBrowser: false`）：
 
-- **切页 / 智能轮切**：`GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|toggle}`
+- **切页 / 智能轮切**：`GET http://127.0.0.1:8765/api/sd/page/{desk_home|event_feed|now_playing|night_clock|next|prev|toggle}`
 - **Peek 回弹**：`GET .../api/sd/page/peek/{page_id}` 预览某页，第二次按键精确恢复之前视图（未过期插播、音乐、AI HUD）
 - **开关与亮度**：`GET .../api/sd/power/{on|off|toggle}`、`GET .../api/sd/brightness/{up|down|0..100}`
 - **图表配色切换**：`GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
-- **曲线与抓拍**：`GET .../api/sd/chart/ha?entity_id=...&hours=24`、`GET .../api/sd/camera/ha?entity_id=...`
+- **曲线与抓拍**：`GET .../api/sd/chart/ha?entity_id=...&hours=24`、`GET .../api/sd/camera/ha?entity_id=...`、`GET .../api/sd/camera/door`（按 `camera.entity_id` 一键门前抓拍，再按关闭）
 - **AI 视图轮切与趋势**：`GET .../api/sd/ai/cycle`、`GET .../api/sd/ai/trends?duration_sec=30&toggle=true`
 - **通知与清屏**：`GET .../api/sd/notify?title=...&body=...&level=warn&duration_sec=15`、`GET .../api/sd/card/status`、`GET .../api/sd/overlay/clear`
 

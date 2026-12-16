@@ -497,7 +497,7 @@ class DisplayRuntime:
                         duration_sec=prev.duration_sec,
                         elapsed_sec=prev.elapsed_sec,
                         sampled_at=prev.sampled_at,
-                        artwork_url=prev.artwork_url,
+                        artwork_id=prev.artwork_id,
                         artwork=prev.artwork,
                         stopped_at=stopped_at,
                     )
@@ -512,13 +512,15 @@ class DisplayRuntime:
             media.is_playing,
             media.title,
             media.artist,
-            media.artwork_url,
+            media.source,
+            media.artwork_id,
             next_auto,
         ) != (
             prev.is_playing,
             prev.title,
             prev.artist,
-            prev.artwork_url,
+            prev.source,
+            prev.artwork_id,
             prev_auto,
         )
 
@@ -1068,6 +1070,16 @@ class DisplayRuntime:
         self._notify_state_listeners()
         self.wake_loop()
         return res
+
+    def prev_page(self) -> str:
+        ids = list(self.state.page_ids)
+        if not ids:
+            return self.state.active_page_id
+        try:
+            idx = ids.index(self.state.active_page_id)
+        except ValueError:
+            idx = 0
+        return self.set_page(ids[(idx - 1) % len(ids)])
 
     def toggle_page(self, page_a: str = "desk_home", page_b: str = "event_feed") -> str:
         """Peek into page_b and restore the exact prior view (including unexpired overlay / music / AI HUD) on second press."""

@@ -132,7 +132,7 @@ class MediaConfig:
     poll_interval_sec: float = 4.0
     playing_refresh_interval_sec: float = 4.0
     return_delay_sec: float = 15.0
-    source_label: str = "网易云音乐"
+    source_label: str = "系统媒体"
 
 
 @dataclass(slots=True)
@@ -158,6 +158,7 @@ class AiHudConfig:
 class CameraConfig:
     auto_overlay: bool = True
     duration_sec: float = 20.0
+    entity_id: str = ""
 
 
 @dataclass(slots=True)
@@ -380,7 +381,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         poll_interval_sec=max(1.0, float(media_raw.get("poll_interval_sec", 4.0))),
         playing_refresh_interval_sec=max(1.0, float(media_raw.get("playing_refresh_interval_sec", 4.0))),
         return_delay_sec=max(0.0, float(media_raw.get("return_delay_sec", 15.0))),
-        source_label=str(media_raw.get("source_label", "网易云音乐") or "网易云音乐"),
+        source_label=str(media_raw.get("source_label", "系统媒体") or "系统媒体"),
     )
 
     ai_raw = raw_data.get("ai_hud", {}) or {}
@@ -415,6 +416,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
     camera = CameraConfig(
         auto_overlay=bool(camera_raw.get("auto_overlay", True)),
         duration_sec=max(3.0, min(300.0, float(camera_raw.get("duration_sec", 20.0)))),
+        entity_id=str(camera_raw.get("entity_id", "") or ""),
     )
 
     notice_raw = raw_data.get("notice", {}) or {}

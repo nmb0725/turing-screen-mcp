@@ -57,7 +57,7 @@ media:
   poll_interval_sec: 4.0
   playing_refresh_interval_sec: 4.0
   return_delay_sec: 15.0
-  source_label: "网易云音乐"
+  source_label: "系统媒体"
 
 ai_hud:
   enabled: false
@@ -79,6 +79,7 @@ ai_hud:
 camera:
   auto_overlay: true
   duration_sec: 20.0
+  entity_id: "camera.front_door_n1"
 
 notice:
   duration_sec: 10.0

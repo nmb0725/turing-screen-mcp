@@ -1265,6 +1265,11 @@ _KIOSK_HTML = """<!doctype html>
       background: #7c2d12;
       border-color: #f59e0b;
     }
+    .hud-btn-active {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
   </style>
 </head>
 <body>
@@ -1275,6 +1280,8 @@ _KIOSK_HTML = """<!doctype html>
   <div id="conn-banner">连接中...</div>
   <div id="hud-bar">
     <div id="hud-panel">
+      <button type="button" class="hud-btn" data-action="camera">门前镜头</button>
+      <button type="button" class="hud-btn" data-page="night_clock">极简夜钟</button>
       <button type="button" class="hud-btn" data-url="/api/sd/page/next">切页</button>
       <button type="button" class="hud-btn" data-url="/api/sd/ai/cycle">AI 轮切</button>
       <button type="button" class="hud-btn" data-url="/api/sd/page/desk_home">主页</button>
@@ -1290,6 +1297,7 @@ _KIOSK_HTML = """<!doctype html>
       var sleepEl = document.getElementById('sleep-mask');
       var connEl = document.getElementById('conn-banner');
       var hudEl = document.getElementById('hud-bar');
+      var hudButtons = hudEl.getElementsByTagName('button');
 
       function getParam(name) {
         var search = window.location.search || '';
@@ -1429,6 +1437,7 @@ _KIOSK_HTML = """<!doctype html>
             hideBanner();
             screenOn = data.screen_on !== false;
             sleepEl.style.display = screenOn ? 'none' : 'block';
+            setButtonActive(typeof data.active_page_id === 'string' ? data.active_page_id : '');
 
             if (reloadMs > 0 && (Date.now() - bootAt) >= reloadMs && screenOn && !hudVisible) {
               window.location.reload();
@@ -1469,6 +1478,19 @@ _KIOSK_HTML = """<!doctype html>
         xhr.send(null);
       }
 
+      function setButtonActive(pageId) {
+        for (var i = 0; i < hudButtons.length; i++) {
+          var btn = hudButtons[i];
+          var dataPage = btn.getAttribute ? btn.getAttribute('data-page') : null;
+          if (!dataPage) continue;
+          if (dataPage === pageId) {
+            btn.className = btn.className + ' hud-btn-active';
+          } else {
+            btn.className = btn.className.replace(/\\s*hud-btn-active/g, '');
+          }
+        }
+      }
+
       stageEl.onclick = function () {
         toggleHud();
       };
@@ -1481,6 +1503,17 @@ _KIOSK_HTML = """<!doctype html>
         if (!target) return;
         var actionUrl = target.getAttribute ? target.getAttribute('data-url') : null;
         var actionType = target.getAttribute ? target.getAttribute('data-action') : null;
+        var actionPage = target.getAttribute ? target.getAttribute('data-page') : null;
+        if (actionType === 'camera') {
+          resetHudTimer();
+          sendAction('/api/sd/camera/door');
+          return;
+        }
+        if (actionPage) {
+          resetHudTimer();
+          sendAction('/api/sd/page/' + encodeURIComponent(actionPage));
+          return;
+        }
         if (actionType === 'refresh') {
           resetHudTimer();
           if (pollTimer) clearTimeout(pollTimer);
@@ -1765,6 +1798,8 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     def sd_page(page_id: str, a: str = "desk_home", b: str = "event_feed") -> dict[str, object]:
         if page_id == "next":
             active = runtime.next_page()
+        elif page_id == "prev":
+            active = runtime.prev_page()
         elif page_id == "toggle":
             try:
                 active = runtime.toggle_page(a, b)
@@ -2017,6 +2052,29 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
                 duration_sec=duration_sec,
                 toggle=toggle,
                 overlay_key=overlay_key or None,
+                async_fetch=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/sd/camera/door")
+    def sd_camera_door(
+        caption: str = "门前画面",
+        duration_sec: float | None = None,
+        toggle: bool = True,
+    ) -> dict[str, object]:
+        """One-tap front-door camera snapshot for the iPad nav bar (uses camera.entity_id from config)."""
+        camera_cfg = getattr(runtime.config, "camera", None)
+        entity_id = getattr(camera_cfg, "entity_id", "") or ""
+        if not entity_id.strip():
+            raise HTTPException(status_code=404, detail="camera.entity_id is not configured")
+        try:
+            return runtime.show_ha_camera_snapshot(
+                entity_id=entity_id,
+                caption=caption,
+                duration_sec=(float(camera_cfg.duration_sec) if duration_sec is None else duration_sec),
+                toggle=toggle,
+                overlay_key="camera:door",
                 async_fetch=True,
             )
         except ValueError as exc:

@@ -1,32 +1,30 @@
-"""macOS MediaRemote + read-only NetEase Cloud Music playback & artwork collector."""
+"""macOS MediaRemote system playback & artwork collector."""
 
 from __future__ import annotations
 
+import base64
 from collections import OrderedDict
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import select
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
 
-import httpx
 from PIL import Image, ImageOps
 
 from ..state import MediaPlaybackState
 
-DEFAULT_NETEASE_DB_PATH = (
-    Path.home()
-    / "Library/Application Support/com.netease.163music/Documents/storage/sqlite_storage.sqlite3"
-)
-
 _PYTHON_MEDIA_HELPER_SOURCE = r"""
+import base64
 import ctypes
+import hashlib
 import json
+import math
 import sys
 import threading
 import time
@@ -48,6 +46,7 @@ if not _READY:
 _kCFStringEncodingUTF8 = 0x08000100
 _kCFNumberDoubleType = 13
 _kCFAbsoluteTimeIntervalSince1970 = 978307200.0
+_MAX_ARTWORK_BYTES = 10 * 1024 * 1024
 
 _cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
 _cf.CFStringCreateWithCString.restype = ctypes.c_void_p
@@ -64,14 +63,20 @@ _cf.CFGetTypeID.restype = ctypes.c_ulong
 _cf.CFStringGetTypeID.restype = ctypes.c_ulong
 _cf.CFNumberGetTypeID.restype = ctypes.c_ulong
 _cf.CFDateGetTypeID.restype = ctypes.c_ulong
+_cf.CFDataGetTypeID.restype = ctypes.c_ulong
 _cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p]
 _cf.CFNumberGetValue.restype = ctypes.c_bool
 _cf.CFDateGetAbsoluteTime.argtypes = [ctypes.c_void_p]
 _cf.CFDateGetAbsoluteTime.restype = ctypes.c_double
+_cf.CFDataGetLength.argtypes = [ctypes.c_void_p]
+_cf.CFDataGetLength.restype = ctypes.c_long
+_cf.CFDataGetBytePtr.argtypes = [ctypes.c_void_p]
+_cf.CFDataGetBytePtr.restype = ctypes.c_void_p
 
 _TYPE_STR = _cf.CFStringGetTypeID()
 _TYPE_NUM = _cf.CFNumberGetTypeID()
 _TYPE_DATE = _cf.CFDateGetTypeID()
+_TYPE_DATA = _cf.CFDataGetTypeID()
 
 
 def _make_cfstr(s):
@@ -88,6 +93,7 @@ _KEYS = {
         "kMRMediaRemoteNowPlayingInfoElapsedTime",
         "kMRMediaRemoteNowPlayingInfoPlaybackRate",
         "kMRMediaRemoteNowPlayingInfoTimestamp",
+        "kMRMediaRemoteNowPlayingInfoArtworkData",
     )
 }
 
@@ -103,19 +109,32 @@ def _cf_to_str(ptr):
     return ""
 
 
-def _cf_to_float(ptr, default=0.0):
+def _cf_to_opt_float(ptr):
     if not ptr or _cf.CFGetTypeID(ptr) != _TYPE_NUM:
-        return default
+        return None
     out = ctypes.c_double(0.0)
     if _cf.CFNumberGetValue(ptr, _kCFNumberDoubleType, ctypes.byref(out)):
-        return float(out.value)
-    return default
+        val = float(out.value)
+        return val if math.isfinite(val) else None
+    return None
 
 
 def _cf_to_unix_ts(ptr):
     if not ptr or _cf.CFGetTypeID(ptr) != _TYPE_DATE:
         return None
     return float(_cf.CFDateGetAbsoluteTime(ptr)) + _kCFAbsoluteTimeIntervalSince1970
+
+
+def _cf_to_bytes(ptr):
+    if not ptr or _cf.CFGetTypeID(ptr) != _TYPE_DATA:
+        return b""
+    ln = _cf.CFDataGetLength(ptr)
+    if ln <= 0 or ln > _MAX_ARTWORK_BYTES:
+        return b""
+    raw_ptr = _cf.CFDataGetBytePtr(ptr)
+    if not raw_ptr:
+        return b""
+    return ctypes.string_at(raw_ptr, ln)
 
 
 class _BlockDescriptor(ctypes.Structure):
@@ -144,13 +163,25 @@ _queue = _libSystem.dispatch_get_global_queue(0, 0)
 _mr.MRMediaRemoteGetNowPlayingApplicationIsPlaying.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 _mr.MRMediaRemoteGetNowPlayingInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
+_HAS_CLIENT_API = hasattr(_mr, "MRMediaRemoteGetNowPlayingClient") and hasattr(
+    _mr, "MRNowPlayingClientGetDisplayName"
+)
+if _HAS_CLIENT_API:
+    _mr.MRMediaRemoteGetNowPlayingClient.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _mr.MRNowPlayingClientGetDisplayName.argtypes = [ctypes.c_void_p]
+    _mr.MRNowPlayingClientGetDisplayName.restype = ctypes.c_void_p
+
 _state_lock = threading.Lock()
 _req_seq = 0
 _active_play_seq = 0
+_active_client_seq = 0
 _active_info_seq = 0
 _playing_val = False
-_info_payload = {}
+_client_name = ""
+_info_raw = {}
+_last_artwork_hash = ""
 _ev_play = threading.Event()
+_ev_client = threading.Event()
 _ev_info = threading.Event()
 
 
@@ -164,41 +195,38 @@ def _on_play(_blk, val):
 
 
 @_INVOKE_PTR
+def _on_client(_blk, cptr):
+    with _state_lock:
+        if _active_client_seq != _req_seq:
+            return
+        dn = _cf_to_str(_mr.MRNowPlayingClientGetDisplayName(cptr)).strip() if cptr else ""
+        globals()["_client_name"] = dn
+        _ev_client.set()
+
+
+@_INVOKE_PTR
 def _on_info(_blk, dptr):
     with _state_lock:
         if _active_info_seq != _req_seq:
             return
-        playing = _playing_val
-        out = {"is_playing": playing}
+        raw = {}
         if dptr:
-            title = _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoTitle"]))
-            artist = _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoArtist"]))
-            album = _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoAlbum"]))
-            duration = _cf_to_float(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoDuration"]), 0.0)
-            elapsed = _cf_to_float(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoElapsedTime"]), 0.0)
-            rate = _cf_to_float(
-                _cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoPlaybackRate"]),
-                1.0 if playing else 0.0,
-            )
-            ts = _cf_to_unix_ts(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoTimestamp"]))
-            if playing and rate > 0 and ts is not None:
-                delta = time.time() - ts
-                if delta > 0:
-                    elapsed += delta * rate
-            if duration > 0:
-                elapsed = min(duration, max(0.0, elapsed))
-            else:
-                elapsed = max(0.0, elapsed)
-            out.update(
-                {
-                    "title": title,
-                    "artist": artist,
-                    "album": album,
-                    "duration": duration,
-                    "elapsed": elapsed,
-                }
-            )
-        globals()["_info_payload"] = out
+            duration = _cf_to_opt_float(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoDuration"]))
+            elapsed = _cf_to_opt_float(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoElapsedTime"]))
+            rate = _cf_to_opt_float(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoPlaybackRate"]))
+            raw = {
+                "title": _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoTitle"])),
+                "artist": _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoArtist"])),
+                "album": _cf_to_str(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoAlbum"])),
+                "duration": 0.0 if duration is None else duration,
+                "elapsed": 0.0 if elapsed is None else elapsed,
+                "rate": rate,
+                "ts": _cf_to_unix_ts(_cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoTimestamp"])),
+                "artwork_bytes": _cf_to_bytes(
+                    _cf.CFDictionaryGetValue(dptr, _KEYS["kMRMediaRemoteNowPlayingInfoArtworkData"])
+                ),
+            }
+        globals()["_info_raw"] = raw
         _ev_info.set()
 
 
@@ -208,6 +236,13 @@ _blk_play = _BlockLiteral(
     _BLK_IS_GLOBAL,
     0,
     ctypes.cast(_on_play, ctypes.c_void_p).value,
+    ctypes.pointer(_desc),
+)
+_blk_client = _BlockLiteral(
+    ctypes.addressof(_isa_global),
+    _BLK_IS_GLOBAL,
+    0,
+    ctypes.cast(_on_client, ctypes.c_void_p).value,
     ctypes.pointer(_desc),
 )
 _blk_info = _BlockLiteral(
@@ -220,26 +255,86 @@ _blk_info = _BlockLiteral(
 
 
 def _query_once():
-    global _req_seq, _active_play_seq, _active_info_seq, _playing_val, _info_payload
+    global _req_seq, _active_play_seq, _active_client_seq, _active_info_seq
+    global _playing_val, _client_name, _info_raw, _last_artwork_hash
     with _state_lock:
         _req_seq += 1
         seq = _req_seq
         _active_play_seq = seq
+        _active_client_seq = seq if _HAS_CLIENT_API else -1
         _active_info_seq = seq
         _playing_val = False
-        _info_payload = {}
+        _client_name = ""
+        _info_raw = {}
         _ev_play.clear()
+        _ev_client.clear()
         _ev_info.clear()
 
     _mr.MRMediaRemoteGetNowPlayingApplicationIsPlaying(_queue, ctypes.byref(_blk_play))
-    _ev_play.wait(1.5)
+    if _HAS_CLIENT_API:
+        _mr.MRMediaRemoteGetNowPlayingClient(_queue, ctypes.byref(_blk_client))
     _mr.MRMediaRemoteGetNowPlayingInfo(_queue, ctypes.byref(_blk_info))
-    _ev_info.wait(1.5)
+
+    deadline = time.monotonic() + 1.5
+    events = (_ev_play, _ev_client, _ev_info) if _HAS_CLIENT_API else (_ev_play, _ev_info)
+    for ev in events:
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            ev.wait(rem)
 
     with _state_lock:
         _active_play_seq = -1
+        _active_client_seq = -1
         _active_info_seq = -1
-        return dict(_info_payload)
+        playing = _playing_val
+        client_name = _client_name
+        raw = dict(_info_raw)
+
+    out = {"is_playing": playing}
+    if client_name:
+        out["source"] = client_name
+    if raw:
+        raw_dur = raw["duration"]
+        duration = raw_dur if (math.isfinite(raw_dur) and raw_dur > 0) else 0.0
+        raw_el = raw["elapsed"]
+        elapsed = raw_el if (math.isfinite(raw_el) and raw_el > 0) else 0.0
+        raw_rate = raw["rate"]
+        if raw_rate is not None and math.isfinite(raw_rate):
+            rate = raw_rate
+        else:
+            rate = 1.0 if playing else 0.0
+        ts = raw["ts"]
+        if playing and rate > 0 and ts is not None and math.isfinite(ts):
+            delta = time.time() - ts
+            if delta > 0:
+                elapsed += delta * rate
+        if duration > 0:
+            elapsed = min(duration, max(0.0, elapsed))
+        else:
+            elapsed = max(0.0, elapsed)
+        out.update(
+            {
+                "title": raw["title"],
+                "artist": raw["artist"],
+                "album": raw["album"],
+                "duration": duration,
+                "elapsed": elapsed,
+            }
+        )
+        artwork_bytes = raw.get("artwork_bytes") or b""
+        if artwork_bytes:
+            artwork_hash = hashlib.sha1(artwork_bytes).hexdigest()[:16]
+            out["artwork_hash"] = artwork_hash
+            if artwork_hash != _last_artwork_hash:
+                out["artwork_b64"] = base64.b64encode(artwork_bytes).decode("ascii")
+            _last_artwork_hash = artwork_hash
+        else:
+            _last_artwork_hash = ""
+            out["artwork_hash"] = ""
+    else:
+        _last_artwork_hash = ""
+        out["artwork_hash"] = ""
+    return out
 
 
 for _ in sys.stdin:
@@ -267,6 +362,8 @@ guard let bundle = CFBundleCreate(
 
 typealias MRGetInfoFn = @convention(c) (DispatchQueue, @escaping ([String: Any]) -> Void) -> Void
 typealias MRGetIsPlayingFn = @convention(c) (DispatchQueue, @escaping (Bool) -> Void) -> Void
+typealias MRGetClientFn = @convention(c) (DispatchQueue, @escaping (UnsafeMutableRawPointer?) -> Void) -> Void
+typealias MRClientNameFn = @convention(c) (UnsafeMutableRawPointer?) -> Unmanaged<CFString>?
 
 guard let infoPtr = CFBundleGetFunctionPointerForName(bundle, "MRMediaRemoteGetNowPlayingInfo" as CFString),
       let playPtr = CFBundleGetFunctionPointerForName(bundle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying" as CFString) else {
@@ -279,43 +376,92 @@ guard let infoPtr = CFBundleGetFunctionPointerForName(bundle, "MRMediaRemoteGetN
 
 let getInfo = unsafeBitCast(infoPtr, to: MRGetInfoFn.self)
 let getIsPlaying = unsafeBitCast(playPtr, to: MRGetIsPlayingFn.self)
+let getClient: MRGetClientFn? = CFBundleGetFunctionPointerForName(
+    bundle, "MRMediaRemoteGetNowPlayingClient" as CFString
+).map { unsafeBitCast($0, to: MRGetClientFn.self) }
+let getClientName: MRClientNameFn? = CFBundleGetFunctionPointerForName(
+    bundle, "MRNowPlayingClientGetDisplayName" as CFString
+).map { unsafeBitCast($0, to: MRClientNameFn.self) }
+
+let maxArtworkBytes = 10 * 1024 * 1024
+var lastArtworkHash = ""
+
+func fnv1aHash(_ data: Data) -> String {
+    var h: UInt64 = 14695981039346656037
+    for b in data {
+        h ^= UInt64(b)
+        h &*= 1099511628211
+    }
+    return String(format: "%d:%016llx", data.count, h)
+}
 
 while let _ = readLine() {
     var playing = false
-    var out: [String: Any] = [:]
+    var clientName = ""
+    var rawInfo: [String: Any] = [:]
 
-    let sem1 = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    group.enter()
     getIsPlaying(DispatchQueue.global()) { val in
         playing = val
-        sem1.signal()
+        group.leave()
     }
-    _ = sem1.wait(timeout: .now() + 1.5)
-
-    let sem2 = DispatchSemaphore(value: 0)
-    getInfo(DispatchQueue.global()) { info in
-        out["is_playing"] = playing
-        out["title"] = (info["kMRMediaRemoteNowPlayingInfoTitle"] as? String) ?? ""
-        out["artist"] = (info["kMRMediaRemoteNowPlayingInfoArtist"] as? String) ?? ""
-        out["album"] = (info["kMRMediaRemoteNowPlayingInfoAlbum"] as? String) ?? ""
-        let duration = (info["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue ?? 0.0
-        var elapsed = (info["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)?.doubleValue ?? 0.0
-        let rate = (info["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue ?? (playing ? 1.0 : 0.0)
-        if playing, rate > 0, let ts = info["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date {
-            let delta = Date().timeIntervalSince(ts)
-            if delta > 0 {
-                elapsed += delta * rate
+    if let getClient = getClient, let getClientName = getClientName {
+        group.enter()
+        getClient(DispatchQueue.global()) { clientPtr in
+            if let clientPtr = clientPtr, let cfName = getClientName(clientPtr) {
+                clientName = (cfName.takeUnretainedValue() as String).trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            group.leave()
         }
-        if duration > 0 {
-            elapsed = min(duration, max(0.0, elapsed))
-        } else {
-            elapsed = max(0.0, elapsed)
-        }
-        out["duration"] = duration
-        out["elapsed"] = elapsed
-        sem2.signal()
     }
-    _ = sem2.wait(timeout: .now() + 1.5)
+    group.enter()
+    getInfo(DispatchQueue.global()) { info in
+        rawInfo = info
+        group.leave()
+    }
+    _ = group.wait(timeout: .now() + 1.5)
+
+    var out: [String: Any] = ["is_playing": playing]
+    if !clientName.isEmpty {
+        out["source"] = clientName
+    }
+    out["title"] = (rawInfo["kMRMediaRemoteNowPlayingInfoTitle"] as? String) ?? ""
+    out["artist"] = (rawInfo["kMRMediaRemoteNowPlayingInfoArtist"] as? String) ?? ""
+    out["album"] = (rawInfo["kMRMediaRemoteNowPlayingInfoAlbum"] as? String) ?? ""
+    let rawDuration = (rawInfo["kMRMediaRemoteNowPlayingInfoDuration"] as? NSNumber)?.doubleValue ?? 0.0
+    let duration = (rawDuration.isFinite && rawDuration > 0) ? rawDuration : 0.0
+    let rawElapsed = (rawInfo["kMRMediaRemoteNowPlayingInfoElapsedTime"] as? NSNumber)?.doubleValue ?? 0.0
+    var elapsed = (rawElapsed.isFinite && rawElapsed > 0) ? rawElapsed : 0.0
+    let rawRate = (rawInfo["kMRMediaRemoteNowPlayingInfoPlaybackRate"] as? NSNumber)?.doubleValue
+    let rate = (rawRate != nil && rawRate!.isFinite) ? rawRate! : (playing ? 1.0 : 0.0)
+    if playing, rate > 0, let ts = rawInfo["kMRMediaRemoteNowPlayingInfoTimestamp"] as? Date {
+        let delta = Date().timeIntervalSince(ts)
+        if delta > 0 {
+            elapsed += delta * rate
+        }
+    }
+    if duration > 0 {
+        elapsed = min(duration, max(0.0, elapsed))
+    } else {
+        elapsed = max(0.0, elapsed)
+    }
+    out["duration"] = duration
+    out["elapsed"] = elapsed
+
+    if let artData = rawInfo["kMRMediaRemoteNowPlayingInfoArtworkData"] as? Data,
+       !artData.isEmpty,
+       artData.count <= maxArtworkBytes {
+        let h = fnv1aHash(artData)
+        out["artwork_hash"] = h
+        if h != lastArtworkHash {
+            out["artwork_b64"] = artData.base64EncodedString()
+        }
+        lastArtworkHash = h
+    } else {
+        lastArtworkHash = ""
+        out["artwork_hash"] = ""
+    }
 
     if let data = try? JSONSerialization.data(withJSONObject: out, options: []),
        let text = String(data: data, encoding: .utf8) {
@@ -328,12 +474,53 @@ while let _ = readLine() {
 """
 
 
-def parse_mediaremote_json(
-    raw: str,
-    source_label: str = "网易云音乐",
+def _state_from_mediaremote_dict(
+    data: dict[str, object],
+    source_label: str = "系统媒体",
     now_ts: float | None = None,
 ) -> MediaPlaybackState:
-    """Parse JSON line emitted by the MediaRemote Swift helper into MediaPlaybackState."""
+    source = str(data.get("source") or "").strip() or source_label or "系统媒体"
+    if not data:
+        return MediaPlaybackState(source=source)
+
+    title = str(data.get("title") or "").strip()
+    artist = str(data.get("artist") or "").strip()
+    album = str(data.get("album") or "").strip()
+    is_playing = bool(data.get("is_playing", False)) and bool(title)
+    try:
+        raw_dur = float(data.get("duration") or 0.0)
+        duration = raw_dur if (math.isfinite(raw_dur) and raw_dur > 0) else 0.0
+    except (TypeError, ValueError):
+        duration = 0.0
+    try:
+        raw_el = float(data.get("elapsed") or 0.0)
+        elapsed = raw_el if (math.isfinite(raw_el) and raw_el > 0) else 0.0
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    if duration > 0:
+        elapsed = min(duration, elapsed)
+
+    artwork_id = str(data.get("artwork_hash") or "").strip() if title else ""
+    ts = time.time() if now_ts is None else float(now_ts)
+    return MediaPlaybackState(
+        is_playing=is_playing,
+        title=title,
+        artist=artist,
+        album=album,
+        source=source,
+        duration_sec=duration,
+        elapsed_sec=elapsed,
+        sampled_at=ts,
+        artwork_id=artwork_id,
+    )
+
+
+def parse_mediaremote_json(
+    raw: str,
+    source_label: str = "系统媒体",
+    now_ts: float | None = None,
+) -> MediaPlaybackState:
+    """Parse JSON line emitted by the MediaRemote helper into MediaPlaybackState."""
     text = (raw or "").strip()
     if not text:
         return MediaPlaybackState(source=source_label)
@@ -343,145 +530,24 @@ def parse_mediaremote_json(
         return MediaPlaybackState(source=source_label)
     if not isinstance(data, dict) or not data:
         return MediaPlaybackState(source=source_label)
-
-    title = str(data.get("title") or "").strip()
-    artist = str(data.get("artist") or "").strip()
-    album = str(data.get("album") or "").strip()
-    is_playing = bool(data.get("is_playing", False)) and bool(title)
-    try:
-        duration = max(0.0, float(data.get("duration") or 0.0))
-    except (TypeError, ValueError):
-        duration = 0.0
-    try:
-        elapsed = max(0.0, float(data.get("elapsed") or 0.0))
-    except (TypeError, ValueError):
-        elapsed = 0.0
-    if duration > 0:
-        elapsed = min(duration, elapsed)
-
-    ts = time.time() if now_ts is None else float(now_ts)
-    return MediaPlaybackState(
-        is_playing=is_playing,
-        title=title,
-        artist=artist,
-        album=album,
-        source=source_label,
-        duration_sec=duration,
-        elapsed_sec=elapsed,
-        sampled_at=ts,
-    )
-
-
-def _normalize_cover_url(url: str) -> str:
-    clean = str(url or "").strip()
-    if not clean:
-        return ""
-    if "music.126.net" in clean and "?" not in clean:
-        return f"{clean}?param=180y180"
-    return clean
-
-
-def _extract_cover_from_track_json(raw_json: str, title_low: str, artist_low: str) -> tuple[int, str]:
-    try:
-        obj = json.loads(raw_json)
-    except ValueError:
-        return (0, "")
-    if not isinstance(obj, dict):
-        return (0, "")
-    name = str(obj.get("name") or "").strip()
-    if not name:
-        return (0, "")
-    name_low = name.lower()
-    if name_low == title_low:
-        score = 3
-    elif title_low in name_low or name_low in title_low:
-        score = 1
-    else:
-        return (0, "")
-
-    artists_raw = obj.get("artists") or obj.get("ar") or []
-    artist_names = " ".join(
-        str(a.get("name", "")).strip().lower() for a in artists_raw if isinstance(a, dict)
-    )
-    if artist_low and artist_names and (artist_low in artist_names or any(part in artist_names for part in artist_low.split(",") if part.strip())):
-        score += 2
-
-    album = obj.get("album") or obj.get("al") or {}
-    if not isinstance(album, dict):
-        return (0, "")
-    url = _normalize_cover_url(album.get("picUrl") or album.get("blurPicUrl") or "")
-    if not url:
-        return (0, "")
-    return (score, url)
-
-
-def lookup_netease_cover_url(
-    db_path: Path | None,
-    title: str,
-    artist: str = "",
-) -> str:
-    """Look up the album cover URL from NetEase Cloud Music's local SQLite cache read-only."""
-    title_clean = (title or "").strip()
-    if not title_clean or db_path is None or not db_path.exists():
-        return ""
-
-    title_low = title_clean.lower()
-    artist_low = (artist or "").strip().lower()
-    best_score = 0
-    best_url = ""
-
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
-        cur = conn.cursor()
-        queries = (
-            "SELECT jsonStr FROM historyTracks ORDER BY playtime DESC LIMIT 40",
-            "SELECT jsonStr FROM dbTrack ORDER BY rowid DESC LIMIT 120",
-        )
-        for sql in queries:
-            try:
-                rows = cur.execute(sql).fetchall()
-            except sqlite3.Error:
-                continue
-            for row in rows:
-                if not row or not row[0]:
-                    continue
-                score, url = _extract_cover_from_track_json(str(row[0]), title_low, artist_low)
-                if score > best_score:
-                    best_score = score
-                    best_url = url
-                    if best_score >= 5:
-                        return best_url
-        return best_url
-    except Exception:
-        return ""
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    return _state_from_mediaremote_dict(data, source_label=source_label, now_ts=now_ts)
 
 
 class MacOsMediaCollector:
-    """Polls macOS MediaRemote Now Playing metadata and caches NetEase album covers."""
+    """Polls macOS MediaRemote Now Playing metadata and caches system album artwork."""
 
     def __init__(
         self,
-        source_label: str = "网易云音乐",
-        db_path: Path | None = None,
+        source_label: str = "系统媒体",
         cache_dir: Path | None = None,
-        cover_size: tuple[int, int] = (112, 112),
+        cover_size: tuple[int, int] = (164, 164),
     ) -> None:
         self.source_label = source_label
-        self.db_path = db_path if db_path is not None else DEFAULT_NETEASE_DB_PATH
         self.cache_dir = cache_dir if cache_dir is not None else (Path.home() / ".cache" / "turing-screen")
         self.cover_size = cover_size
         self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._cover_cache: OrderedDict[str, Image.Image] = OrderedDict()
-        self._cover_url_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
-        self._miss_db_stamp: OrderedDict[tuple[str, str], tuple[tuple[int, int], ...]] = OrderedDict()
 
     def _reset_process_locked(self) -> None:
         proc = self._proc
@@ -546,64 +612,30 @@ class MacOsMediaCollector:
         with self._proc_lock:
             self._reset_process_locked()
 
-    def _get_cached_artwork(self, url: str) -> Image.Image | None:
-        if not url:
+    def _resolve_artwork(self, artwork_id: str, artwork_b64: str | None) -> Image.Image | None:
+        if not artwork_id:
             return None
-        cached = self._cover_cache.get(url)
+        cached = self._cover_cache.get(artwork_id)
         if cached is not None:
-            self._cover_cache.move_to_end(url)
+            self._cover_cache.move_to_end(artwork_id)
             return cached
+        if not artwork_b64:
+            return None
         try:
-            resp = httpx.get(url, timeout=4.0)
-            resp.raise_for_status()
-            img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+            raw = base64.b64decode(artwork_b64, validate=True)
+            if not raw:
+                return None
+            img = Image.open(io.BytesIO(raw)).convert("RGB")
             fitted = ImageOps.fit(img, self.cover_size, method=Image.Resampling.LANCZOS)
-            self._cover_cache[url] = fitted
+            self._cover_cache[artwork_id] = fitted
             while len(self._cover_cache) > 20:
                 self._cover_cache.popitem(last=False)
             return fitted
         except Exception:
             return None
 
-    def _db_stamp(self) -> tuple[tuple[int, int], ...]:
-        if self.db_path is None:
-            return ()
-        parts: list[tuple[int, int]] = []
-        for path in (self.db_path, Path(f"{self.db_path}-wal")):
-            try:
-                st = path.stat()
-                parts.append((st.st_mtime_ns, st.st_size))
-            except OSError:
-                parts.append((0, 0))
-        return tuple(parts)
-
-    def _resolve_cover_url(self, title: str, artist: str, *, is_playing: bool) -> str:
-        track_key = (title, artist)
-        cached_url = self._cover_url_cache.get(track_key)
-        if cached_url is not None:
-            self._cover_url_cache.move_to_end(track_key)
-            return cached_url
-
-        cur_stamp = self._db_stamp()
-        miss_stamp = self._miss_db_stamp.get(track_key)
-        if miss_stamp is not None and (not is_playing or miss_stamp == cur_stamp):
-            return ""
-
-        url = lookup_netease_cover_url(self.db_path, title, artist)
-        if url:
-            self._cover_url_cache[track_key] = url
-            while len(self._cover_url_cache) > 64:
-                self._cover_url_cache.popitem(last=False)
-            self._miss_db_stamp.pop(track_key, None)
-            return url
-
-        self._miss_db_stamp[track_key] = cur_stamp
-        while len(self._miss_db_stamp) > 32:
-            self._miss_db_stamp.popitem(last=False)
-        return ""
-
     def poll(self) -> MediaPlaybackState:
-        """Query macOS MediaRemote once via persistent /usr/bin/swift worker and attach artwork."""
+        """Query macOS MediaRemote once via persistent worker and attach cached system artwork."""
         line = ""
         with self._proc_lock:
             proc = self._ensure_process_locked()
@@ -624,10 +656,21 @@ class MacOsMediaCollector:
                 self._reset_process_locked()
                 return MediaPlaybackState(source=self.source_label)
 
-        state = parse_mediaremote_json(line, source_label=self.source_label)
-        if state.title:
-            cover_url = self._resolve_cover_url(state.title, state.artist, is_playing=state.is_playing)
-            if cover_url:
-                state.artwork_url = cover_url
-                state.artwork = self._get_cached_artwork(cover_url)
+        text = (line or "").strip()
+        if not text:
+            return MediaPlaybackState(source=self.source_label)
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return MediaPlaybackState(source=self.source_label)
+        if not isinstance(data, dict) or not data:
+            return MediaPlaybackState(source=self.source_label)
+
+        state = _state_from_mediaremote_dict(data, source_label=self.source_label)
+        if state.title and state.artwork_id:
+            b64_val = data.get("artwork_b64")
+            state.artwork = self._resolve_artwork(
+                state.artwork_id,
+                b64_val if isinstance(b64_val, str) else None,
+            )
         return state

@@ -1,10 +1,10 @@
-"""Tests for macOS MediaRemote JSON parsing and NetEase local SQLite cover lookup."""
+"""Tests for macOS MediaRemote JSON parsing, dynamic source, and system artwork caching."""
 
 from __future__ import annotations
 
+import base64
+import io
 import json
-import os
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,153 +13,169 @@ from PIL import Image
 from turing_screen.collectors import media_macos
 from turing_screen.collectors.media_macos import (
     MacOsMediaCollector,
-    lookup_netease_cover_url,
     parse_mediaremote_json,
 )
+from turing_screen.renderer.engine import PageRenderer
+
+
+def _encode_png_b64(color: tuple[int, int, int], size: tuple[int, int] = (24, 16)) -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def test_parse_mediaremote_json_and_elapsed():
     raw = json.dumps(
         {
             "is_playing": True,
+            "source": "Music",
             "title": "Mana, the Girl from Kanagawa",
             "artist": "Funky DL",
             "album": "Le Emporium de Jazz",
             "duration": 257.16,
             "elapsed": 40.0,
+            "artwork_hash": "abc12345",
         }
     )
-    st = parse_mediaremote_json(raw, source_label="网易云音乐", now_ts=1000.0)
+    st = parse_mediaremote_json(raw, source_label="系统媒体", now_ts=1000.0)
     assert st.is_playing is True
+    assert st.source == "Music"
     assert st.title == "Mana, the Girl from Kanagawa"
     assert st.artist == "Funky DL"
+    assert st.artwork_id == "abc12345"
     assert st.current_elapsed_sec(now_ts=1025.5) == 65.5
     assert st.current_elapsed_sec(now_ts=1500.0) == 257.16
 
-    paused = parse_mediaremote_json('{"is_playing": false, "title": "Song", "elapsed": 12.0, "duration": 100.0}', now_ts=100.0)
+    # Missing or blank source falls back to source_label
+    paused = parse_mediaremote_json(
+        '{"is_playing": false, "source": "", "title": "Song", "elapsed": 12.0, "duration": 100.0}',
+        source_label="系统媒体",
+        now_ts=100.0,
+    )
     assert paused.is_playing is False
+    assert paused.source == "系统媒体"
+    assert paused.artwork_id == ""
     assert paused.current_elapsed_sec(now_ts=150.0) == 12.0
+
+    # artwork_hash is cleared when title is empty
+    no_title = parse_mediaremote_json(
+        '{"is_playing": true, "title": "", "artwork_hash": "orphan"}',
+        source_label="系统媒体",
+    )
+    assert no_title.is_playing is False
+    assert no_title.artwork_id == ""
 
     empty = parse_mediaremote_json("{}")
     assert empty.is_playing is False
     assert empty.title == ""
+    assert empty.source == "系统媒体"
 
-
-def test_lookup_netease_cover_url_read_only(tmp_path: Path):
-    db_file = tmp_path / "sqlite_storage.sqlite3"
-    conn = sqlite3.connect(db_file)
-    conn.execute("CREATE TABLE historyTracks (playtime INTEGER, id TEXT, jsonStr TEXT)")
-    conn.execute("CREATE TABLE dbTrack (id TEXT, jsonStr TEXT)")
-    track_json = json.dumps(
-        {
-            "id": "123",
-            "name": "Mana, the Girl from Kanagawa",
-            "artists": [{"name": "Funky DL"}],
-            "album": {"name": "Le Emporium", "picUrl": "https://p4.music.126.net/abc/cover.jpg"},
-        }
+    # Non-finite duration/elapsed (e.g. livestreams emitting inf/NaN) are sanitized safely
+    non_finite = parse_mediaremote_json(
+        '{"is_playing": true, "title": "Live Stream", "duration": Infinity, "elapsed": NaN}',
+        source_label="系统媒体",
+        now_ts=100.0,
     )
-    conn.execute("INSERT INTO historyTracks VALUES (?, ?, ?)", (1797152254620, "123", track_json))
-    conn.commit()
-    conn.close()
-
-    url = lookup_netease_cover_url(db_file, "Mana, the Girl from Kanagawa", "Funky DL")
-    assert url == "https://p4.music.126.net/abc/cover.jpg?param=180y180"
-    assert lookup_netease_cover_url(db_file, "Nonexistent Track") == ""
-    assert lookup_netease_cover_url(tmp_path / "missing.sqlite3", "Any") == ""
+    assert non_finite.duration_sec == 0.0
+    assert non_finite.elapsed_sec == 0.0
+    assert non_finite.current_elapsed_sec(now_ts=105.0) == 5.0
+    assert PageRenderer._format_mmss(float("inf")) == "--:--"
+    assert PageRenderer._format_mmss(float("nan")) == "--:--"
 
 
-def test_media_collector_caches_cover_url_and_skips_redundant_sqlite_lookups(tmp_path: Path, monkeypatch):
-    db_file = tmp_path / "sqlite_storage.sqlite3"
-    conn = sqlite3.connect(db_file)
-    conn.execute("CREATE TABLE historyTracks (playtime INTEGER, id TEXT, jsonStr TEXT)")
-    conn.execute("CREATE TABLE dbTrack (id TEXT, jsonStr TEXT)")
-    conn.execute(
-        "INSERT INTO historyTracks VALUES (?, ?, ?)",
-        (
-            1797152254620,
-            "1",
-            json.dumps(
-                {
-                    "name": "Track A",
-                    "artists": [{"name": "Artist A"}],
-                    "album": {"picUrl": "https://p4.music.126.net/track_a/cover.jpg"},
-                }
-            ),
-        ),
-    )
-    conn.commit()
-    conn.close()
-
-    collector = MacOsMediaCollector(db_path=db_file, cache_dir=tmp_path / "cache")
+def test_media_collector_decodes_and_caches_system_artwork(tmp_path: Path, monkeypatch):
+    collector = MacOsMediaCollector(cache_dir=tmp_path / "cache")
     fake_stdout = SimpleNamespace(readline=lambda: "")
     fake_stdin = SimpleNamespace(write=lambda _: None, flush=lambda: None)
     fake_proc = SimpleNamespace(stdin=fake_stdin, stdout=fake_stdout, poll=lambda: None)
     monkeypatch.setattr(collector, "_ensure_process_locked", lambda: fake_proc)
     monkeypatch.setattr(media_macos.select, "select", lambda r, w, x, t: (r, [], []))
-    monkeypatch.setattr(collector, "_get_cached_artwork", lambda url: Image.new("RGB", (4, 4), (1, 2, 3)))
 
-    sqlite_calls = 0
-    orig_lookup = lookup_netease_cover_url
+    b64_red = _encode_png_b64((220, 40, 40))
+    b64_blue = _encode_png_b64((30, 90, 230))
 
-    def _counting_lookup(path, title, artist=""):
-        nonlocal sqlite_calls
-        sqlite_calls += 1
-        return orig_lookup(path, title, artist)
-
-    monkeypatch.setattr(media_macos, "lookup_netease_cover_url", _counting_lookup)
-
-    # 1. Track A first poll hits SQLite once and caches cover_url
-    fake_stdout.readline = lambda: json.dumps({"is_playing": True, "title": "Track A", "artist": "Artist A"})
-    s1 = collector.poll()
-    assert s1.artwork_url == "https://p4.music.126.net/track_a/cover.jpg?param=180y180"
-    assert sqlite_calls == 1
-
-    # 2. Repeated polls (playing or paused) for Track A skip SQLite completely
-    collector.poll()
-    fake_stdout.readline = lambda: json.dumps({"is_playing": False, "title": "Track A", "artist": "Artist A"})
-    s2 = collector.poll()
-    assert s2.artwork_url == "https://p4.music.126.net/track_a/cover.jpg?param=180y180"
-    assert sqlite_calls == 1
-
-    # 3. Missing Track B queries SQLite once, skips repeats while DB unchanged
-    fake_stdout.readline = lambda: json.dumps({"is_playing": True, "title": "Track B", "artist": "Artist B"})
-    assert collector.poll().artwork_url == ""
-    assert sqlite_calls == 2
-    assert collector.poll().artwork_url == ""
-    assert sqlite_calls == 2
-
-    # 4. Updating DB triggers 1 fresh lookup for Track B and caches the newly written cover
-    conn = sqlite3.connect(db_file)
-    conn.execute(
-        "INSERT INTO historyTracks VALUES (?, ?, ?)",
-        (
-            1797152254999,
-            "2",
-            json.dumps(
-                {
-                    "name": "Track B",
-                    "artists": [{"name": "Artist B"}],
-                    "album": {"picUrl": "https://p4.music.126.net/track_b/cover.jpg"},
-                }
-            ),
-        ),
+    # 1. First poll with artwork_hash + artwork_b64 decodes & resizes to (164, 164) RGB
+    fake_stdout.readline = lambda: json.dumps(
+        {
+            "is_playing": True,
+            "source": "Spotify",
+            "title": "Track A",
+            "artist": "Artist A",
+            "artwork_hash": "h1",
+            "artwork_b64": b64_red,
+        }
     )
-    conn.commit()
-    conn.close()
-    os.utime(db_file, ns=(db_file.stat().st_mtime_ns + 1_000_000, db_file.stat().st_mtime_ns + 1_000_000))
+    s1 = collector.poll()
+    assert s1.source == "Spotify"
+    assert s1.artwork_id == "h1"
+    assert s1.artwork is not None
+    assert s1.artwork.size == (164, 164)
+    assert s1.artwork.mode == "RGB"
+    assert s1.artwork.getpixel((82, 82)) == (220, 40, 40)
 
+    # 2. Second poll with same artwork_hash and NO artwork_b64 reuses cached Image instance
+    fake_stdout.readline = lambda: json.dumps(
+        {
+            "is_playing": True,
+            "source": "Spotify",
+            "title": "Track A",
+            "artist": "Artist A",
+            "artwork_hash": "h1",
+        }
+    )
+    s2 = collector.poll()
+    assert s2.artwork_id == "h1"
+    assert s2.artwork is s1.artwork
+
+    # 3. Third poll with changed artwork_hash + new artwork_b64 updates artwork
+    fake_stdout.readline = lambda: json.dumps(
+        {
+            "is_playing": True,
+            "source": "Apple Music",
+            "title": "Track B",
+            "artist": "Artist B",
+            "artwork_hash": "h2",
+            "artwork_b64": b64_blue,
+        }
+    )
+    s3 = collector.poll()
+    assert s3.source == "Apple Music"
+    assert s3.artwork_id == "h2"
+    assert s3.artwork is not None
+    assert s3.artwork.getpixel((82, 82)) == (30, 90, 230)
+
+    # 4. Empty artwork_hash clears artwork
+    fake_stdout.readline = lambda: json.dumps(
+        {
+            "is_playing": False,
+            "title": "Track B",
+            "artist": "Artist B",
+            "artwork_hash": "",
+        }
+    )
     s4 = collector.poll()
-    assert s4.artwork_url == "https://p4.music.126.net/track_b/cover.jpg?param=180y180"
-    assert sqlite_calls == 3
-    assert collector.poll().artwork_url == "https://p4.music.126.net/track_b/cover.jpg?param=180y180"
-    assert sqlite_calls == 3
+    assert s4.artwork_id == ""
+    assert s4.artwork is None
+
+    # 5. Corrupt base64 does not raise and yields None artwork
+    fake_stdout.readline = lambda: json.dumps(
+        {
+            "is_playing": True,
+            "title": "Track C",
+            "artwork_hash": "bad_hash",
+            "artwork_b64": "not-valid-b64!!!",
+        }
+    )
+    s5 = collector.poll()
+    assert s5.artwork_id == "bad_hash"
+    assert s5.artwork is None
 
 
 def test_media_collector_prefers_apple_python3_helper(tmp_path: Path, monkeypatch):
     import sys
 
     monkeypatch.setattr(sys, "platform", "darwin")
-    collector = MacOsMediaCollector(db_path=tmp_path / "missing.sqlite3", cache_dir=tmp_path / "cache")
+    collector = MacOsMediaCollector(cache_dir=tmp_path / "cache")
 
     captured: dict[str, object] = {}
 

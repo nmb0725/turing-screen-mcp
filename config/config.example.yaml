@@ -53,6 +53,11 @@ ha_api:
       attribute: "memory"
       decimals: 0
 
+camera:
+  auto_overlay: true
+  duration_sec: 20.0
+  entity_id: "camera.front_door_n1"  # entity used by iPad nav bar's 门前镜头 button (/api/sd/camera/door)
+
 ai_hud:
   enabled: false
   auto_switch: true

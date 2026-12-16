@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import math
 import time
 
 from PIL import Image, ImageDraw, ImageOps
@@ -1332,6 +1333,8 @@ class PageRenderer:
 
     @staticmethod
     def _format_mmss(sec: float) -> str:
+        if not math.isfinite(sec):
+            return "--:--"
         total = max(0, int(round(sec)))
         return f"{total // 60:02d}:{total % 60:02d}"
 
@@ -1815,7 +1818,11 @@ class PageRenderer:
         if media.title:
             art_box = (26, 126, 190, 290)
             if media.artwork is not None:
-                cover = ImageOps.fit(media.artwork.convert("RGB"), (164, 164), method=Image.Resampling.LANCZOS)
+                cover = (
+                    media.artwork
+                    if (media.artwork.size == (164, 164) and media.artwork.mode == "RGB")
+                    else ImageOps.fit(media.artwork.convert("RGB"), (164, 164), method=Image.Resampling.LANCZOS)
+                )
             else:
                 cover = Image.new("RGB", (164, 164), (22, 32, 54))
                 cd = ImageDraw.Draw(cover)
@@ -1827,7 +1834,7 @@ class PageRenderer:
             draw.rounded_rectangle(art_box, radius=12, outline=parse_color("#334155"), width=1)
 
             dot_col = "#EF4444" if media.is_playing else theme.warn
-            src = media.source or "网易云音乐"
+            src = media.source or "系统媒体"
             tag_text = f"{'正在播放' if media.is_playing else '已暂停'} · {src}"
             tag_col = "#FCA5A5" if media.is_playing else "#FDE68A"
             max_right_w = float((width - 26) - 208)
@@ -1890,7 +1897,7 @@ class PageRenderer:
                 draw,
                 cx_card,
                 252,
-                "打开网易云播放后自动显示封面与曲目",
+                "播放系统媒体后自动显示封面与曲目",
                 get_font(14, bold=False),
                 parse_color(theme.text_muted),
             )
