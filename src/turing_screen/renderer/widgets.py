@@ -120,10 +120,14 @@ def get_chart_palette(name: str | None = None) -> ChartPalette:
     return CHART_PALETTES[normalize_chart_theme_name(name, strict=False)]
 
 
-def parse_color(color_str: str) -> tuple[int, int, int]:
-    """Parse hex or named color string into an RGB tuple."""
-    rgb = ImageColor.getrgb(color_str)
-    return (rgb[0], rgb[1], rgb[2])
+def parse_color(color_str: str, default: tuple[int, int, int] | str = "#38BDF8") -> tuple[int, int, int]:
+    """Parse hex or named color string into an RGB tuple, falling back on invalid input."""
+    try:
+        rgb = ImageColor.getrgb(color_str)
+    except (ValueError, TypeError, AttributeError):
+        fallback = ImageColor.getrgb(default) if isinstance(default, str) else default
+        rgb = fallback
+    return (int(rgb[0]), int(rgb[1]), int(rgb[2]))
 
 
 def boost_chart_color(color_str: str) -> tuple[int, int, int]:
