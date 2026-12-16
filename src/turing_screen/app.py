@@ -94,7 +94,6 @@ class DisplayRuntime:
         self._screen: TuringScreen | None = None
         self._render_lock = threading.RLock()
         self._hw_op_lock = threading.RLock()
-        self._hw_connect_lock = threading.RLock()
         self._present_lock = threading.Lock()
         self._present_event = threading.Event()
         self._present_idle_event = threading.Event()
@@ -149,9 +148,6 @@ class DisplayRuntime:
         self._sd_log_offset_before_sleep: int | None = None
         self._camera_fetch_lock = threading.Lock()
         self._camera_fetch_seq: int = 0
-        self._chart_fetch_lock = threading.Lock()
-        self._chart_fetch_seq: int = 0
-        self._chart_fetch_running: int = 0
         self._last_hw_connect_error: str | None = None
         self._hw_connect_fail_count: int = 0
         self._sleep_watcher: MacOsSleepWatcher | None = (
@@ -171,76 +167,69 @@ class DisplayRuntime:
         if not self.enable_hardware:
             return False
 
-        with self._hw_connect_lock:
-            target_port = self.port_override or self.config.display.port
-            if target_port.lower() in ("none", "off", "virtual"):
-                return False
+        target_port = self.port_override or self.config.display.port
+        if target_port.lower() in ("none", "off", "virtual"):
+            return False
 
+        target_transport = self.transport_override or self.config.display.transport
+        screen: TuringScreen | None = None
+        try:
+            screen = TuringScreen(
+                port=target_port,
+                orientation=self.config.display.orientation,
+                transport=target_transport,
+                to_black_patch=bool(self.config.display.to_black_patch),
+            )
+            dev = screen.initialize(
+                orientation=self.config.display.orientation,
+                brightness=(self.state.brightness if self.state.screen_on else 0),
+                mirror=self.config.display.mirror,
+                invert=self.config.display.invert,
+            )
+            if not self.state.screen_on:
+                screen.to_black()
+                screen.screen_off()
             with self._hw_op_lock:
-                if self._screen is not None:
-                    return True
-
-            target_transport = self.transport_override or self.config.display.transport
-            screen: TuringScreen | None = None
-            try:
-                screen = TuringScreen(
-                    port=target_port,
-                    orientation=self.config.display.orientation,
-                    transport=target_transport,
-                    to_black_patch=bool(self.config.display.to_black_patch),
+                self._screen = screen
+                self.state.hardware_connected = True
+                self.state.hardware_port = dev.port
+            if self._hw_connect_fail_count > 1:
+                _LOGGER.info(
+                    "Hardware connected on %s (after %d failed attempts)",
+                    dev.port,
+                    self._hw_connect_fail_count,
                 )
-                dev = screen.initialize(
-                    orientation=self.config.display.orientation,
-                    brightness=(self.state.brightness if self.state.screen_on else 0),
-                    mirror=self.config.display.mirror,
-                    invert=self.config.display.invert,
-                )
-                if not self.state.screen_on:
-                    screen.to_black()
-                    screen.screen_off()
-                with self._hw_op_lock:
-                    self._screen = screen
-                    self.state.hardware_connected = True
-                    self.state.hardware_port = dev.port
-                if self._hw_connect_fail_count > 1:
-                    _LOGGER.info(
-                        "Hardware connected on %s (after %d failed attempts)",
-                        dev.port,
-                        self._hw_connect_fail_count,
-                    )
-                else:
-                    _LOGGER.info("Hardware connected on %s", dev.port)
-                self._last_hw_connect_error = None
-                self._hw_connect_fail_count = 0
-                return True
-            except Exception as exc:
-                err_msg = str(exc)
-                self._hw_connect_fail_count += 1
-                if err_msg != self._last_hw_connect_error:
-                    _LOGGER.warning("Hardware connect failed: %s", err_msg)
-                    self._last_hw_connect_error = err_msg
-                if screen is not None:
-                    try:
-                        screen.close()
-                    except Exception:
-                        pass
-                with self._hw_op_lock:
-                    self._screen = None
-                    self.state.hardware_connected = False
-                    self.state.hardware_port = None
-                return False
+            else:
+                _LOGGER.info("Hardware connected on %s", dev.port)
+            self._last_hw_connect_error = None
+            self._hw_connect_fail_count = 0
+            return True
+        except Exception as exc:
+            err_msg = str(exc)
+            self._hw_connect_fail_count += 1
+            if err_msg != self._last_hw_connect_error:
+                _LOGGER.warning("Hardware connect failed: %s", err_msg)
+                self._last_hw_connect_error = err_msg
+            if screen is not None:
+                try:
+                    screen.close()
+                except Exception:
+                    pass
+            with self._hw_op_lock:
+                self._screen = None
+                self.state.hardware_connected = False
+                self.state.hardware_port = None
+            return False
 
     def disconnect_hardware(self) -> None:
-        with self._hw_connect_lock:
-            self._clear_pending_frame()
-            with self._hw_op_lock:
-                if self._screen is not None:
-                    try:
-                        self._screen.close()
-                    finally:
-                        self._screen = None
-                        self.state.hardware_connected = False
-                        self.state.hardware_port = None
+        self._clear_pending_frame()
+        with self._hw_op_lock:
+            if self._screen is not None:
+                try:
+                    self._screen.close()
+                finally:
+                    self._screen = None
+                    self.state.hardware_connected = False
 
     def _clear_pending_frame(self) -> None:
         with self._present_lock:
@@ -332,19 +321,11 @@ class DisplayRuntime:
         return bridge.start(wait_connect_sec=wait_connect_sec)
 
     def stop_mqtt(self) -> None:
-        bridge = self._mqtt_bridge
-        if bridge is not None:
+        if self._mqtt_bridge is not None:
             try:
-                if bridge.publish_state in self._state_listeners:
-                    self._state_listeners.remove(bridge.publish_state)
-            except Exception:
-                pass
-            try:
-                bridge.stop()
+                self._mqtt_bridge.stop()
             finally:
                 self._mqtt_bridge = None
-                if self._mqtt_bridge is None:
-                    self.state.ha_connected = False
 
     def wake_loop(self) -> None:
         """Wake the background render loop early (e.g., overlay or page change)."""
@@ -434,9 +415,6 @@ class DisplayRuntime:
                 self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
             return len(values)
         except Exception:
-            _LOGGER.warning("Home Assistant poll failed", exc_info=True)
-            if not (self._mqtt_bridge is not None and self.state.ha_connected):
-                self.state.ha_connected = False
             return 0
 
     def poll_ha_forecast_once(self) -> int:
@@ -1426,15 +1404,8 @@ class DisplayRuntime:
                 self.clear_overlay()
                 return {"ok": True, "action": "cleared", "chart_key": effective_key}
 
-        with self._chart_fetch_lock:
-            self._chart_fetch_seq += 1
-            my_seq = self._chart_fetch_seq
-
         def _load_and_show() -> None:
             if self._ha_collector is None:
-                with self._chart_fetch_lock:
-                    if my_seq != self._chart_fetch_seq:
-                        return
                 self.show_notice(
                     title="无法加载曲线",
                     body="Home Assistant REST API 未启用",
@@ -1445,9 +1416,6 @@ class DisplayRuntime:
             try:
                 entity_ids = [str(s["entity_id"]).strip() for s in specs]
                 history = self._ha_collector.fetch_history(entity_ids, hours=clamped_hours)
-                with self._chart_fetch_lock:
-                    if my_seq != self._chart_fetch_seq:
-                        return
                 end_ts = time.time()
                 start_ts = end_ts - clamped_hours * 3600.0
 
@@ -1508,9 +1476,6 @@ class DisplayRuntime:
                 if toggle:
                     footer_parts.append("再按可关闭")
 
-                with self._chart_fetch_lock:
-                    if my_seq != self._chart_fetch_seq:
-                        return
                 self.show_chart(
                     title=title,
                     series=chart_series,
@@ -1524,9 +1489,6 @@ class DisplayRuntime:
                     duration_sec=clamped_duration,
                 )
             except Exception as exc:
-                with self._chart_fetch_lock:
-                    if my_seq != self._chart_fetch_seq:
-                        return
                 self.show_notice(
                     title="历史曲线获取失败",
                     body=str(exc)[:120],
@@ -1535,19 +1497,7 @@ class DisplayRuntime:
                 )
 
         if async_fetch:
-            with self._chart_fetch_lock:
-                if self._chart_fetch_running >= 2:
-                    return {"ok": True, "action": "busy", "chart_key": effective_key}
-                self._chart_fetch_running += 1
-
-            def _worker() -> None:
-                try:
-                    _load_and_show()
-                finally:
-                    with self._chart_fetch_lock:
-                        self._chart_fetch_running = max(0, self._chart_fetch_running - 1)
-
-            threading.Thread(target=_worker, name="turing-ha-chart", daemon=True).start()
+            threading.Thread(target=_load_and_show, name="turing-ha-chart", daemon=True).start()
             return {"ok": True, "action": "loading", "chart_key": effective_key}
 
         _load_and_show()
