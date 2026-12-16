@@ -8,11 +8,28 @@ build/
 dist/
 .venv/
 venv/
+*.egg
+
+# Dependencies / large build trees
+node_modules/
+.bower_components/
+Pods/
+DerivedData/
+.build/
+*.xcuserstate
+xcuserdata/
+.next/
+.nuxt/
+.cache/
+target/
 
 # Testing / tools
 .pytest_cache/
 .coverage
 htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
 
 # Local config / runtime
 config.yaml
