@@ -152,6 +152,7 @@ class AiHudConfig:
     node_path: str = "node"
     powertools_parser_path: str = "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
     conversations_dir: str = "~/.gemini/antigravity/conversations"
+    extra_conversations_globs: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -385,6 +386,17 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
     )
 
     ai_raw = raw_data.get("ai_hud", {}) or {}
+    extra_globs_raw = ai_raw.get("extra_conversations_globs", []) or []
+    if isinstance(extra_globs_raw, str):
+        extra_conversations_globs = [extra_globs_raw.strip()] if extra_globs_raw.strip() else []
+    elif isinstance(extra_globs_raw, list):
+        extra_conversations_globs = [
+            str(item).strip()
+            for item in extra_globs_raw
+            if item is not None and str(item).strip()
+        ]
+    else:
+        extra_conversations_globs = []
     ai_hud = AiHudConfig(
         enabled=bool(ai_raw.get("enabled", False)),
         auto_switch=bool(ai_raw.get("auto_switch", True)),
@@ -410,6 +422,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
             ai_raw.get("conversations_dir", "~/.gemini/antigravity/conversations")
             or "~/.gemini/antigravity/conversations"
         ),
+        extra_conversations_globs=extra_conversations_globs,
     )
 
     camera_raw = raw_data.get("camera", {}) or {}

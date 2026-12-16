@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import logging
@@ -494,7 +495,9 @@ class AiContextCollector:
     def __init__(self, config: AiHudConfig) -> None:
         self.config = config
         self._last_conv_id: str = ""
-        self._last_stamp: tuple[int, ...] | None = None
+        self._last_conv_dir: Path | None = None
+        self._last_app_data_dir: Path | None = None
+        self._last_stamp: tuple[Any, ...] | None = None
         self._last_status: str = ""
         self._warned_reason: str = ""
         self._fail_streak: int = 0
@@ -502,6 +505,7 @@ class AiContextCollector:
         self._last_error: str = ""
         self._last_success_at: float = 0.0
         self._last_dir_mtime_ns: int = -1
+        self._last_dir_mtimes: dict[Path, int] = {}
         self._last_full_scan_at: float = 0.0
         self._full_scan_interval_sec: float = 15.0
         self._translate_cache = PowertoolsTranslateCache(
@@ -546,9 +550,35 @@ class AiContextCollector:
         delay = min(60.0, 5.0 * (2 ** (self._fail_streak - 1)))
         self._backoff_until = now_mono + delay
 
-    def _build_brain_stamp(self, conv_id: str) -> list[int]:
+    def _iter_conversation_dirs(self) -> list[Path]:
+        """Return primary conversations_dir plus any existing directories matching extra_conversations_globs."""
+        dirs: list[Path] = []
+        seen: set[str] = set()
+
+        def _add_if_new(path: Path) -> None:
+            try:
+                key = os.path.normcase(str(path.resolve()))
+            except OSError:
+                key = os.path.normcase(str(path))
+            if key not in seen:
+                seen.add(key)
+                dirs.append(path)
+
+        _add_if_new(self.conversations_dir)
+        for pattern in getattr(self.config, "extra_conversations_globs", ()) or ():
+            expanded = os.path.expanduser(str(pattern or "").strip())
+            if not expanded:
+                continue
+            for match in sorted(glob.glob(expanded)):
+                candidate = Path(match)
+                if candidate.is_dir():
+                    _add_if_new(candidate)
+        return dirs
+
+    def _build_brain_stamp(self, conv_id: str, app_data_dir: Path | None = None) -> list[int]:
         parts: list[int] = []
-        brain_dir = self.app_data_dir / "brain" / conv_id
+        base_app_dir = self.app_data_dir if app_data_dir is None else app_data_dir
+        brain_dir = base_app_dir / "brain" / conv_id
         for extra in (
             brain_dir / ".system_generated" / "logs" / "transcript.jsonl",
             brain_dir / "task.md",
@@ -565,83 +595,105 @@ class AiContextCollector:
         *,
         now_mono: float | None = None,
         force_full: bool = False,
-    ) -> tuple[str, tuple[int, ...]] | None:
-        """Level 1 mtime gate with active-session stat fast path. Returns (conversation_id, stamp) or None."""
-        conv_dir = self.conversations_dir
-        try:
-            dir_st = conv_dir.stat()
-        except OSError:
-            return None
-        if not os.path.isdir(conv_dir):
-            return None
-
+    ) -> tuple[str, Path, tuple[Any, ...]] | None:
+        """Level 1 mtime gate with active-session stat fast path. Returns (conversation_id, app_data_dir, stamp) or None."""
         now_m = time.monotonic() if now_mono is None else float(now_mono)
 
         if (
             not force_full
             and self._last_conv_id
-            and dir_st.st_mtime_ns == self._last_dir_mtime_ns
+            and self._last_conv_dir is not None
+            and self._last_app_data_dir is not None
+            and self._last_dir_mtimes
             and (now_m - self._last_full_scan_at) < self._full_scan_interval_sec
         ):
-            fast_files: list[tuple[int, int]] = []
-            for suffix in _VALID_SESSION_SUFFIXES:
-                fpath = conv_dir / f"{self._last_conv_id}{suffix}"
+            dirs_unchanged = True
+            for cdir, prev_mtime in self._last_dir_mtimes.items():
                 try:
-                    fst = fpath.stat(follow_symlinks=False)
+                    if not os.path.isdir(cdir) or cdir.stat().st_mtime_ns != prev_mtime:
+                        dirs_unchanged = False
+                        break
                 except OSError:
-                    continue
-                if not stat.S_ISREG(fst.st_mode):
-                    continue
-                fast_files.append((fst.st_mtime_ns, fst.st_size))
-            if fast_files:
-                stamp_parts: list[int] = []
-                for mtime_ns, size in sorted(fast_files):
-                    stamp_parts.extend((mtime_ns, size))
-                stamp_parts.extend(self._build_brain_stamp(self._last_conv_id))
-                return (self._last_conv_id, tuple(stamp_parts))
+                    dirs_unchanged = False
+                    break
+
+            if dirs_unchanged:
+                fast_files: list[tuple[int, int]] = []
+                for suffix in _VALID_SESSION_SUFFIXES:
+                    fpath = self._last_conv_dir / f"{self._last_conv_id}{suffix}"
+                    try:
+                        fst = fpath.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(fst.st_mode):
+                        continue
+                    fast_files.append((fst.st_mtime_ns, fst.st_size))
+                if fast_files:
+                    stamp_parts: list[Any] = [str(self._last_app_data_dir)]
+                    for mtime_ns, size in sorted(fast_files):
+                        stamp_parts.extend((mtime_ns, size))
+                    stamp_parts.extend(self._build_brain_stamp(self._last_conv_id, self._last_app_data_dir))
+                    return (self._last_conv_id, self._last_app_data_dir, tuple(stamp_parts))
 
         best_id = ""
         best_mtime_ns = -1
-        files_by_id: dict[str, list[tuple[int, int]]] = {}
+        best_cdir: Path | None = None
+        best_files_by_id: dict[str, list[tuple[int, int]]] = {}
+        dir_mtimes: dict[Path, int] = {}
 
-        try:
-            with os.scandir(conv_dir) as it:
-                for entry in it:
-                    conv_id = _extract_conversation_id(entry.name)
-                    if not conv_id:
-                        continue
-                    try:
-                        if not entry.is_file(follow_symlinks=False):
+        for conv_dir in self._iter_conversation_dirs():
+            try:
+                dir_st = conv_dir.stat()
+            except OSError:
+                continue
+            if not os.path.isdir(conv_dir):
+                continue
+            dir_mtimes[conv_dir] = dir_st.st_mtime_ns
+            files_by_id: dict[str, list[tuple[int, int]]] = {}
+            try:
+                with os.scandir(conv_dir) as it:
+                    for entry in it:
+                        conv_id = _extract_conversation_id(entry.name)
+                        if not conv_id:
                             continue
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    files_by_id.setdefault(conv_id, []).append((st.st_mtime_ns, st.st_size))
-                    if st.st_mtime_ns > best_mtime_ns:
-                        best_mtime_ns = st.st_mtime_ns
-                        best_id = conv_id
-        except OSError:
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        files_by_id.setdefault(conv_id, []).append((st.st_mtime_ns, st.st_size))
+                        if st.st_mtime_ns > best_mtime_ns:
+                            best_mtime_ns = st.st_mtime_ns
+                            best_id = conv_id
+                            best_cdir = conv_dir
+                            best_files_by_id = files_by_id
+            except OSError:
+                continue
+
+        if not best_id or best_cdir is None:
             return None
 
-        if not best_id:
-            return None
-
-        self._last_dir_mtime_ns = dir_st.st_mtime_ns
+        best_app_dir = best_cdir.parent
+        self._last_dir_mtimes = dir_mtimes
+        self._last_dir_mtime_ns = dir_mtimes.get(best_cdir, -1)
+        self._last_conv_dir = best_cdir
         self._last_full_scan_at = now_m
 
-        stamp_parts = []
-        for mtime_ns, size in sorted(files_by_id.get(best_id, [])):
+        stamp_parts = [str(best_app_dir)]
+        for mtime_ns, size in sorted(best_files_by_id.get(best_id, [])):
             stamp_parts.extend((mtime_ns, size))
-        stamp_parts.extend(self._build_brain_stamp(best_id))
-        return (best_id, tuple(stamp_parts))
+        stamp_parts.extend(self._build_brain_stamp(best_id, best_app_dir))
+        return (best_id, best_app_dir, tuple(stamp_parts))
 
-    def _invoke_parser(self, conversation_id: str) -> dict[str, Any] | None:
+    def _invoke_parser(self, conversation_id: str, app_data_dir: Path | None = None) -> dict[str, Any] | None:
         parser = self.parser_path
         if not parser.is_file():
             self._last_error = f"agy-powertools session-parser.mjs not found: {parser}"
             self._warn_once("missing_parser", self._last_error)
             return None
 
+        target_app_dir = self.app_data_dir if app_data_dir is None else app_data_dir
         cmd = [
             self.config.node_path or "node",
             "--input-type=module",
@@ -649,7 +701,7 @@ class AiContextCollector:
             _NODE_EXTRACT_SCRIPT,
             str(parser.resolve()),
             conversation_id,
-            str(self.app_data_dir.resolve()) if self.app_data_dir.exists() else "",
+            str(target_app_dir.resolve()) if target_app_dir.exists() else "",
         ]
         try:
             proc = subprocess.run(
@@ -709,16 +761,17 @@ class AiContextCollector:
         if scanned is None:
             return None
 
-        conv_id, stamp = scanned
+        conv_id, app_data_dir, stamp = scanned
         unchanged = (
             conv_id == self._last_conv_id
+            and app_data_dir == self._last_app_data_dir
             and stamp == self._last_stamp
             and self._last_status != "running"
         )
         if unchanged and not force:
             return None
 
-        payload = self._invoke_parser(conv_id)
+        payload = self._invoke_parser(conv_id, app_data_dir=app_data_dir)
         if payload is None:
             self._record_failure(now_m)
             return None
@@ -739,6 +792,7 @@ class AiContextCollector:
                 for t in state.tasks
             ]
         self._last_conv_id = conv_id
+        self._last_app_data_dir = app_data_dir
         self._last_stamp = stamp
         self._last_status = state.status
         return state

@@ -74,3 +74,5 @@ ai_hud:
   node_path: "node"
   powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
   conversations_dir: "~/.gemini/antigravity/conversations"
+  # extra_conversations_globs:
+  #   - "~/Library/Application Support/Orca/agy-sessions/*/conversations"

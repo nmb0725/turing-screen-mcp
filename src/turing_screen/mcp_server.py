@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -230,13 +231,41 @@ class HttpApiBackend:
     def __init__(self, base_url: str = "http://127.0.0.1:8765", timeout: float = 10.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._client_lock = threading.Lock()
+        self._client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None:
+                self._client = httpx.Client(
+                    base_url=self.base_url,
+                    timeout=self.timeout,
+                    limits=httpx.Limits(max_connections=6, max_keepalive_connections=3),
+                )
+            return self._client
+
+    def close(self) -> None:
+        """Close the persistent HTTP client if opened."""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def _post(self, path: str, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
         effective_timeout = self.timeout if timeout is None else timeout
-        with httpx.Client(base_url=self.base_url, timeout=effective_timeout) as client:
-            resp = client.post(path, json=payload)
-            resp.raise_for_status()
-            return resp.json()
+        resp = self._get_client().post(path, json=payload, timeout=effective_timeout)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _get(self, path: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> httpx.Response:
+        effective_timeout = self.timeout if timeout is None else timeout
+        resp = self._get_client().get(path, params=params, timeout=effective_timeout)
+        resp.raise_for_status()
+        return resp
 
     def show_notice(
         self, title: str, body: str, level: str = "info", duration_sec: float | None = None
@@ -301,10 +330,7 @@ class HttpApiBackend:
         return self._post("/api/control", {"power": on})
 
     def get_status(self) -> dict[str, Any]:
-        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-            resp = client.get("/api/status")
-            resp.raise_for_status()
-            return resp.json()
+        return self._get("/api/status").json()
 
     def show_ha_chart(
         self,
@@ -360,27 +386,20 @@ class HttpApiBackend:
 
     def set_chart_theme(self, theme: str) -> dict[str, Any]:
         if theme.strip().lower() == "toggle":
-            with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-                resp = client.get("/api/sd/chart_theme/toggle")
-                resp.raise_for_status()
-                return {"chart_theme": resp.json()["chart_theme"]}
+            resp = self._get("/api/sd/chart_theme/toggle")
+            return {"chart_theme": resp.json()["chart_theme"]}
         data = self._post("/api/control", {"chart_theme": theme})
         return {"chart_theme": data["chart_theme"]}
 
     def show_ai_trends(self, duration_sec: float = 30.0, toggle: bool = True) -> dict[str, Any]:
-        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-            resp = client.get(
-                "/api/sd/ai/trends",
-                params={"duration_sec": duration_sec, "toggle": str(toggle).lower()},
-            )
-            resp.raise_for_status()
-            return resp.json()
+        resp = self._get(
+            "/api/sd/ai/trends",
+            params={"duration_sec": duration_sec, "toggle": str(toggle).lower()},
+        )
+        return resp.json()
 
     def get_preview_png(self) -> bytes:
-        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
-            resp = client.get("/api/frame.png")
-            resp.raise_for_status()
-            return resp.content
+        return self._get("/api/frame.png").content
 
 
 def create_mcp_server(backend: ScreenBackend, name: str = "turing-screen") -> MCPServer:

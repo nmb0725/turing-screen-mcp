@@ -148,6 +148,8 @@ class DisplayRuntime:
         self._sd_log_offset_before_sleep: int | None = None
         self._camera_fetch_lock = threading.Lock()
         self._camera_fetch_seq: int = 0
+        self._chart_fetch_lock = threading.Lock()
+        self._chart_fetch_seq: int = 0
         self._last_hw_connect_error: str | None = None
         self._hw_connect_fail_count: int = 0
         self._sleep_watcher: MacOsSleepWatcher | None = (
@@ -172,54 +174,58 @@ class DisplayRuntime:
             return False
 
         target_transport = self.transport_override or self.config.display.transport
-        screen: TuringScreen | None = None
-        try:
-            screen = TuringScreen(
-                port=target_port,
-                orientation=self.config.display.orientation,
-                transport=target_transport,
-                to_black_patch=bool(self.config.display.to_black_patch),
-            )
-            dev = screen.initialize(
-                orientation=self.config.display.orientation,
-                brightness=(self.state.brightness if self.state.screen_on else 0),
-                mirror=self.config.display.mirror,
-                invert=self.config.display.invert,
-            )
-            if not self.state.screen_on:
-                screen.to_black()
-                screen.screen_off()
-            with self._hw_op_lock:
+        with self._hw_op_lock:
+            if self._screen is not None:
+                if self._screen.is_connected:
+                    return True
+                self.disconnect_hardware()
+
+            screen: TuringScreen | None = None
+            try:
+                screen = TuringScreen(
+                    port=target_port,
+                    orientation=self.config.display.orientation,
+                    transport=target_transport,
+                    to_black_patch=bool(self.config.display.to_black_patch),
+                )
+                dev = screen.initialize(
+                    orientation=self.config.display.orientation,
+                    brightness=(self.state.brightness if self.state.screen_on else 0),
+                    mirror=self.config.display.mirror,
+                    invert=self.config.display.invert,
+                )
+                if not self.state.screen_on:
+                    screen.to_black()
+                    screen.screen_off()
                 self._screen = screen
                 self.state.hardware_connected = True
                 self.state.hardware_port = dev.port
-            if self._hw_connect_fail_count > 1:
-                _LOGGER.info(
-                    "Hardware connected on %s (after %d failed attempts)",
-                    dev.port,
-                    self._hw_connect_fail_count,
-                )
-            else:
-                _LOGGER.info("Hardware connected on %s", dev.port)
-            self._last_hw_connect_error = None
-            self._hw_connect_fail_count = 0
-            return True
-        except Exception as exc:
-            err_msg = str(exc)
-            self._hw_connect_fail_count += 1
-            if err_msg != self._last_hw_connect_error:
-                _LOGGER.warning("Hardware connect failed: %s", err_msg)
-                self._last_hw_connect_error = err_msg
-            if screen is not None:
-                try:
-                    screen.close()
-                except Exception:
-                    pass
-            with self._hw_op_lock:
+                if self._hw_connect_fail_count > 1:
+                    _LOGGER.info(
+                        "Hardware connected on %s (after %d failed attempts)",
+                        dev.port,
+                        self._hw_connect_fail_count,
+                    )
+                else:
+                    _LOGGER.info("Hardware connected on %s", dev.port)
+                self._last_hw_connect_error = None
+                self._hw_connect_fail_count = 0
+                return True
+            except Exception as exc:
+                err_msg = str(exc)
+                self._hw_connect_fail_count += 1
+                if err_msg != self._last_hw_connect_error:
+                    _LOGGER.warning("Hardware connect failed: %s", err_msg)
+                    self._last_hw_connect_error = err_msg
+                if screen is not None:
+                    try:
+                        screen.close()
+                    except Exception:
+                        pass
                 self._screen = None
                 self.state.hardware_connected = False
                 self.state.hardware_port = None
-            return False
+                return False
 
     def disconnect_hardware(self) -> None:
         self._clear_pending_frame()
@@ -230,6 +236,7 @@ class DisplayRuntime:
                 finally:
                     self._screen = None
                     self.state.hardware_connected = False
+                    self.state.hardware_port = None
 
     def _clear_pending_frame(self) -> None:
         with self._present_lock:
@@ -300,6 +307,9 @@ class DisplayRuntime:
     def add_state_listener(self, callback: Callable[[], None]) -> None:
         self._state_listeners.append(callback)
 
+    def remove_state_listener(self, callback: Callable[[], None]) -> None:
+        self._state_listeners = [cb for cb in self._state_listeners if cb != callback]
+
     def _notify_state_listeners(self) -> None:
         for cb in list(self._state_listeners):
             try:
@@ -322,8 +332,10 @@ class DisplayRuntime:
 
     def stop_mqtt(self) -> None:
         if self._mqtt_bridge is not None:
+            bridge = self._mqtt_bridge
+            self.remove_state_listener(bridge.publish_state)
             try:
-                self._mqtt_bridge.stop()
+                bridge.stop()
             finally:
                 self._mqtt_bridge = None
 
@@ -414,7 +426,10 @@ class DisplayRuntime:
             if render:
                 self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
             return len(values)
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning("HA REST poll failed: %s", exc)
+            if self._mqtt_bridge is None or not self._mqtt_bridge._client.is_connected():
+                self.state.ha_connected = False
             return 0
 
     def poll_ha_forecast_once(self) -> int:
@@ -1216,9 +1231,9 @@ class DisplayRuntime:
         self.state.screen_on = bool(on)
         if not self.state.screen_on:
             self._clear_pending_frame()
-        elif self.enable_hardware and self._screen is None and not self._host_sleeping:
-            self.connect_hardware()
         with self._hw_op_lock:
+            if self.state.screen_on and self.enable_hardware and self._screen is None and not self._host_sleeping:
+                self.connect_hardware()
             if self._screen is not None:
                 try:
                     if self.state.screen_on:
@@ -1401,11 +1416,20 @@ class DisplayRuntime:
         if toggle:
             active = self.state.get_active_overlay()
             if isinstance(active, ChartOverlay) and active.chart_key == effective_key:
+                with self._chart_fetch_lock:
+                    self._chart_fetch_seq += 1
                 self.clear_overlay()
                 return {"ok": True, "action": "cleared", "chart_key": effective_key}
 
+        with self._chart_fetch_lock:
+            self._chart_fetch_seq += 1
+            my_seq = self._chart_fetch_seq
+
         def _load_and_show() -> None:
             if self._ha_collector is None:
+                with self._chart_fetch_lock:
+                    if my_seq != self._chart_fetch_seq:
+                        return
                 self.show_notice(
                     title="无法加载曲线",
                     body="Home Assistant REST API 未启用",
@@ -1476,6 +1500,9 @@ class DisplayRuntime:
                 if toggle:
                     footer_parts.append("再按可关闭")
 
+                with self._chart_fetch_lock:
+                    if my_seq != self._chart_fetch_seq:
+                        return
                 self.show_chart(
                     title=title,
                     series=chart_series,
@@ -1489,6 +1516,9 @@ class DisplayRuntime:
                     duration_sec=clamped_duration,
                 )
             except Exception as exc:
+                with self._chart_fetch_lock:
+                    if my_seq != self._chart_fetch_seq:
+                        return
                 self.show_notice(
                     title="历史曲线获取失败",
                     body=str(exc)[:120],

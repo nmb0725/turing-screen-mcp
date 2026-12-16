@@ -170,42 +170,62 @@ class TuringScreen:
             )
 
         try:
-            if dev.is_kernel_driver_active(USB_CDC_DATA_INTERFACE):
-                dev.detach_kernel_driver(USB_CDC_DATA_INTERFACE)
-        except (usb.core.USBError, NotImplementedError):
-            # macOS denies detaching AppleUSBCDC without root, but claiming interface 1 works anyway.
-            pass
+            try:
+                dev.get_active_configuration()
+            except usb.core.USBError:
+                dev.set_configuration()
 
-        usb.util.claim_interface(dev, USB_CDC_DATA_INTERFACE)
+            try:
+                if dev.is_kernel_driver_active(USB_CDC_DATA_INTERFACE):
+                    dev.detach_kernel_driver(USB_CDC_DATA_INTERFACE)
+            except (usb.core.USBError, NotImplementedError):
+                # macOS denies detaching AppleUSBCDC without root, but claiming interface 1 works anyway.
+                pass
 
-        out_ep = USB_BULK_OUT_ENDPOINT
-        try:
-            cfg = dev.get_active_configuration()
-            intf = cfg[(USB_CDC_DATA_INTERFACE, 0)]
-            ep_desc = usb.util.find_descriptor(
-                intf,
-                custom_match=lambda e: (
-                    usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
-                ),
-            )
-            if ep_desc is not None:
-                out_ep = int(ep_desc.bEndpointAddress)
-        except Exception:
+            usb.util.claim_interface(dev, USB_CDC_DATA_INTERFACE)
+
             out_ep = USB_BULK_OUT_ENDPOINT
+            try:
+                cfg = dev.get_active_configuration()
+                intf = cfg[(USB_CDC_DATA_INTERFACE, 0)]
+                ep_desc = usb.util.find_descriptor(
+                    intf,
+                    custom_match=lambda e: (
+                        usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                    ),
+                )
+                if ep_desc is not None:
+                    out_ep = int(ep_desc.bEndpointAddress)
+            except Exception:
+                out_ep = USB_BULK_OUT_ENDPOINT
 
-        try:
-            dev.clear_halt(out_ep)
-        except Exception:
-            pass
+            try:
+                dev.clear_halt(out_ep)
+            except Exception:
+                pass
 
-        serial_no = "USB35INCHIPSV2"
-        try:
-            if getattr(dev, "iSerialNumber", 0):
-                fetched = usb.util.get_string(dev, dev.iSerialNumber)
-                if fetched:
-                    serial_no = fetched
+            serial_no = "USB35INCHIPSV2"
+            try:
+                if getattr(dev, "iSerialNumber", 0):
+                    fetched = usb.util.get_string(dev, dev.iSerialNumber)
+                    if fetched:
+                        serial_no = fetched
+            except Exception:
+                pass
         except Exception:
-            pass
+            try:
+                usb.util.release_interface(dev, USB_CDC_DATA_INTERFACE)
+            except Exception:
+                pass
+            try:
+                dev.attach_kernel_driver(USB_CDC_DATA_INTERFACE)
+            except Exception:
+                pass
+            try:
+                usb.util.dispose_resources(dev)
+            except Exception:
+                pass
+            raise
 
         self._usb_dev = dev
         self._usb_out_ep = out_ep

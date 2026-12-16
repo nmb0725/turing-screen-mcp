@@ -1206,3 +1206,82 @@ def test_collector_fast_path_avoids_full_scandir(tmp_path, monkeypatch):
     # After 15s full-scan interval passes, os.scandir runs again to discover other conversations
     assert collector.poll(now_mono=26.0) is None
     assert scandir_calls == 2
+
+
+def test_multi_source_extra_conversations_globs_picks_latest(tmp_path, monkeypatch):
+    desktop_app = tmp_path / "antigravity"
+    desktop_conv = desktop_app / "conversations"
+    desktop_conv.mkdir(parents=True)
+    desktop_db = desktop_conv / "conv-desktop.db"
+    desktop_db.write_bytes(b"v1")
+    os.utime(desktop_db, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+
+    orca_pane = tmp_path / "orca" / "agy-sessions" / "dd48112711842f9109a2e15366729ea2"
+    orca_conv = orca_pane / "conversations"
+    orca_conv.mkdir(parents=True)
+    orca_db = orca_conv / "bc5a5a81-03f6-451b-b4ab-5b5bfab5fc8e.pb"
+    orca_db.write_bytes(b"v2")
+    os.utime(orca_db, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+
+    parser_file = tmp_path / "session-parser.mjs"
+    parser_file.write_text("export function parseSessionData() { return {}; }", encoding="utf-8")
+
+    cfg = load_config(DEFAULT_CONFIG_PATH).ai_hud
+    cfg.enabled = True
+    cfg.conversations_dir = str(desktop_conv)
+    cfg.extra_conversations_globs = [str(tmp_path / "orca" / "agy-sessions" / "*" / "conversations")]
+    cfg.powertools_parser_path = str(parser_file)
+    collector = AiContextCollector(cfg)
+
+    seen_cmds: list[list[str]] = []
+    orca_payload = {
+        "conversationId": "bc5a5a81-03f6-451b-b4ab-5b5bfab5fc8e",
+        "modelName": "",
+        "latestResponseModel": "",
+        "workspace": None,
+        "workspaceDetails": None,
+        "contextWindow": {
+            "usedTokens": 272284,
+            "maxTokens": None,
+            "usedPercent": None,
+            "categories": [
+                {"key": "messages", "label": "Chat Messages", "tokens": 272284, "percent": 0, "tone": "used"}
+            ],
+        },
+        "telemetry": {"cacheHitPercent": 74.7, "toolCount": 6, "turnCount": 3},
+        "contextHistory": [40000, 120000, 272284],
+        "progress": {
+            "status": "complete",
+            "tasks": [{"title": "Step 1", "status": "complete"}],
+            "completed": 1,
+            "total": 1,
+            "percent": 100,
+            "stale": True,
+            "recentActivity": [{"label": "read_file", "detail": "a.py", "status": "complete"}],
+        },
+    }
+
+    def _fake_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(orca_payload), stderr="")
+
+    monkeypatch.setattr("turing_screen.collectors.ai_context.subprocess.run", _fake_run)
+    res = collector.poll(now_mono=10.0)
+    assert res is not None
+    assert res.conversation_id == "bc5a5a81-03f6-451b-b4ab-5b5bfab5fc8e"
+    assert res.max_tokens == 0
+    assert res.used_percent is None
+    assert res.repo_label == "Antigravity"
+    assert res.cache_hit_percent == 74.7
+    assert res.completed == 1 and res.total == 1
+    assert seen_cmds[-1][-2] == "bc5a5a81-03f6-451b-b4ab-5b5bfab5fc8e"
+    assert seen_cmds[-1][-1] == str(orca_pane.resolve())
+
+    # If desktop conversation gets newer, collector switches back and passes desktop app_dir
+    os.utime(desktop_db, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+    os.utime(desktop_conv, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+    orca_payload = _sample_payload(status="complete")
+    res2 = collector.poll(now_mono=12.0)
+    assert res2 is not None
+    assert seen_cmds[-1][-2] == "conv-desktop"
+    assert seen_cmds[-1][-1] == str(desktop_app.resolve())

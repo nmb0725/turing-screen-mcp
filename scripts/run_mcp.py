@@ -44,6 +44,8 @@ def main() -> int:
     try:
         server.run(transport=args.transport)
     finally:
+        if hasattr(backend, "close"):
+            backend.close()
         if runtime is not None:
             runtime.stop()
     return 0
