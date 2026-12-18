@@ -3484,7 +3484,6 @@ class PageRenderer:
         subagent_w: float,
         status_solid: bool = False,
         max_pills: int = 3,
-        subagent_avail_w: float | None = None,
     ) -> tuple[bool, bool, bool, bool]:
         """Select at most max_pills header pills (source badge excluded).
 
@@ -3507,11 +3506,10 @@ class PageRenderer:
             if len(kept) >= max_pills and not (key == "status" and status_solid):
                 continue
             need = w + 6.0
-            limit_w = subagent_avail_w if (key == "subagent" and subagent_avail_w is not None) else avail_w
             if key == "status" and status_solid:
                 kept.add(key)
                 used += need
-            elif used + need <= limit_w:
+            elif used + need <= avail_w:
                 kept.add(key)
                 used += need
         return (
@@ -3565,15 +3563,8 @@ class PageRenderer:
         pill_w = (text_size(draw, pill_text, get_font(13, bold=True))[0] + 26) if pill_text else 0
         subagent_w = (int(text_size(draw, subagent_pill, get_font(12, bold=True))[0] + 24)) if subagent_pill else 0
 
-        f_repo = get_font(14, bold=True)
-        raw_repo = repo_label or source_badge
-        if width < 400 and " · " in raw_repo:
-            raw_repo = raw_repo.split(" · ")[0].strip() or raw_repo
-        raw_repo_w = text_size(draw, raw_repo, f_repo)[0]
-
         min_repo_reserve = 48.0
         avail_after_repo = max(0.0, right_bound - cx - min_repo_reserve)
-        subagent_repo_reserve = min(max(min_repo_reserve, float(raw_repo_w)), 108.0)
         keep_status, keep_warn, keep_model, keep_subagent = self._select_header_pills(
             avail_after_repo,
             status_w=float(status_w),
@@ -3582,7 +3573,6 @@ class PageRenderer:
             subagent_w=float(subagent_w),
             status_solid=status_pill_solid,
             max_pills=3,
-            subagent_avail_w=max(0.0, right_bound - cx - subagent_repo_reserve),
         )
         used_pills = (
             (status_w + 6.0 if keep_status else 0.0)
@@ -3591,6 +3581,10 @@ class PageRenderer:
             + (subagent_w + 6.0 if keep_subagent else 0.0)
         )
 
+        f_repo = get_font(14, bold=True)
+        raw_repo = repo_label or source_badge
+        if width < 400 and " · " in raw_repo:
+            raw_repo = raw_repo.split(" · ")[0].strip() or raw_repo
         max_repo_w = max(24.0, right_bound - cx - used_pills)
         if width < 400:
             repo_fit = _truncate_middle_to_width(draw, raw_repo, f_repo, max_repo_w)

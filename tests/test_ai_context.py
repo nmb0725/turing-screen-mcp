@@ -1691,14 +1691,3 @@ def test_v1_1_danger_badge_and_ai_trends_q7_scaling_and_insufficient_data():
     assert PageRenderer._select_header_pills(
         30.0, status_w=60, warn_w=70, model_w=75, subagent_w=65, status_solid=False, max_pills=3
     ) == (False, False, False, False)
-    # Tighter subagent_avail_w (~12-char repo protection) drops subagent even when avail_w could fit all 3
-    assert PageRenderer._select_header_pills(
-        300.0,
-        status_w=0,
-        warn_w=80,
-        model_w=80,
-        subagent_w=75,
-        status_solid=False,
-        max_pills=3,
-        subagent_avail_w=200.0,
-    ) == (False, True, True, False)
