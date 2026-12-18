@@ -57,6 +57,7 @@ class NoticeOverlay:
     right_value: str = ""
     right_label: str = ""
     bar_ratio: float | None = None
+    show_progress_bar: bool = True
     notice_key: str = ""
 
 
@@ -243,6 +244,237 @@ class AiContextState:
 
 
 @dataclass(slots=True)
+class DshJobItem:
+    """Background or bash job tracked inside a DSH session."""
+
+    job_id: str
+    kind: str = "bash"
+    label: str = ""
+    status: str = "running"  # running | completed | failed | killed
+    exit_code: int | None = None
+    detail: str = ""
+    started_at_ms: int | None = None
+    finished_at_ms: int | None = None
+    duration_ms: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "label": self.label,
+            "status": self.status,
+            "exit_code": self.exit_code,
+            "detail": self.detail,
+            "started_at_ms": self.started_at_ms,
+            "finished_at_ms": self.finished_at_ms,
+            "duration_ms": self.duration_ms,
+        }
+
+
+@dataclass(slots=True)
+class DshWaitingInfo:
+    """Structured pending human interaction in DSH (approval / question / plan review)."""
+
+    kind: str  # approval | question | plan_review
+    tool_name: str = ""
+    reason: str = ""
+    call_id: str = ""
+    since_ms: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "tool_name": self.tool_name,
+            "reason": self.reason,
+            "call_id": self.call_id,
+            "since_ms": self.since_ms,
+        }
+
+
+@dataclass(slots=True)
+class DshContextState:
+    """Standalone snapshot of an active DeepSeek Harness (DSH) session."""
+
+    # Identity
+    session_id: str = ""
+    cwd: str = ""
+    repo_name: str = ""
+    git_branch: str = ""
+    repo_label: str = ""
+    title: str = ""
+    is_bot: bool = False
+    bot_name: str = ""
+    bot_turn_origin: str = ""
+    delegation_depth: int = 0
+
+    # Model & routing
+    provider: str = ""
+    model: str = ""
+    model_badge: str = ""
+    reasoning_effort: str = ""
+    is_local_model: bool = False
+
+    # Safety & mode
+    permission_preset: str = ""
+    sandbox_mode: str = ""
+    approval_policy: str = ""
+    plan_mode_active: bool = False
+    goal_active: bool = False
+    goal_title: str = ""
+    goal_round: int = 0
+
+    # Context & cache
+    used_tokens: int = 0
+    max_tokens: int = 0
+    used_percent: float | None = None
+    categories: list[AiContextCategory] = field(default_factory=list)
+    cache_hit_percent: float | None = None
+    latest_cache_hit_percent: float | None = None
+    total_cache_read_tokens: int = 0
+    total_uncached_input_tokens: int = 0
+    total_output_tokens: int = 0
+    context_history: list[int] = field(default_factory=list)
+    compaction_count: int = 0
+    is_compacting: bool = False
+
+    # Timing & throughput
+    turn_count: int = 0
+    step_count: int = 0
+    current_step: int = 0
+    tool_count: int = 0
+    llm_ms: float = 0.0
+    last_step_llm_ms: float | None = None
+    tool_ms: float = 0.0
+    ttft_ms_total: float = 0.0
+    ttft_steps: int = 0
+    avg_ttft_ms: float | None = None
+    decode_ms: float = 0.0
+    decode_tokens: int = 0
+    latest_tps: float | None = None
+    avg_tps: float | None = None
+    reasoning_ms: float = 0.0
+    text_ms: float = 0.0
+    thinking_ratio_percent: float | None = None
+    elapsed_ms: float | None = None
+    phase_elapsed_ms: float | None = None
+    silent_ms: float | None = None
+
+    # Execution state
+    status: str = "idle"
+    phase: str = ""
+    phase_detail: str = ""
+    waiting: DshWaitingInfo | None = None
+    retry_count: int = 0
+    retry_reason: str = ""
+    tasks: list[AiTaskItem] = field(default_factory=list)
+    completed: int = 0
+    total: int = 0
+    percent: float | None = None
+    active_jobs: list[DshJobItem] = field(default_factory=list)
+    recent_jobs: list[DshJobItem] = field(default_factory=list)
+    recent_activity: list[AiActivityItem] = field(default_factory=list)
+    active_subagents: int = 0
+    concurrent_running_sessions: int = 0
+    concurrent_bot_sessions: int = 0
+    last_event_seq: int = -1
+    last_event_time_ms: int = 0
+    updated_at: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "session_id": self.session_id,
+            "cwd": self.cwd,
+            "repo_name": self.repo_name,
+            "git_branch": self.git_branch,
+            "repo_label": self.repo_label,
+            "title": self.title,
+            "is_bot": self.is_bot,
+            "bot_name": self.bot_name,
+            "bot_turn_origin": self.bot_turn_origin,
+            "delegation_depth": self.delegation_depth,
+            "provider": self.provider,
+            "model": self.model,
+            "model_badge": self.model_badge,
+            "reasoning_effort": self.reasoning_effort,
+            "is_local_model": self.is_local_model,
+            "permission_preset": self.permission_preset,
+            "sandbox_mode": self.sandbox_mode,
+            "approval_policy": self.approval_policy,
+            "plan_mode_active": self.plan_mode_active,
+            "goal_active": self.goal_active,
+            "goal_title": self.goal_title,
+            "goal_round": self.goal_round,
+            "used_tokens": self.used_tokens,
+            "max_tokens": self.max_tokens,
+            "used_percent": self.used_percent,
+            "categories": [
+                {
+                    "label": c.label,
+                    "tokens": c.tokens,
+                    "percent": c.percent,
+                    "color": c.color,
+                }
+                for c in self.categories
+            ],
+            "cache_hit_percent": self.cache_hit_percent,
+            "latest_cache_hit_percent": self.latest_cache_hit_percent,
+            "total_cache_read_tokens": self.total_cache_read_tokens,
+            "total_uncached_input_tokens": self.total_uncached_input_tokens,
+            "total_output_tokens": self.total_output_tokens,
+            "context_history": list(self.context_history),
+            "compaction_count": self.compaction_count,
+            "is_compacting": self.is_compacting,
+            "turn_count": self.turn_count,
+            "step_count": self.step_count,
+            "current_step": self.current_step,
+            "tool_count": self.tool_count,
+            "llm_ms": self.llm_ms,
+            "last_step_llm_ms": self.last_step_llm_ms,
+            "tool_ms": self.tool_ms,
+            "ttft_ms_total": self.ttft_ms_total,
+            "ttft_steps": self.ttft_steps,
+            "avg_ttft_ms": self.avg_ttft_ms,
+            "decode_ms": self.decode_ms,
+            "decode_tokens": self.decode_tokens,
+            "latest_tps": self.latest_tps,
+            "avg_tps": self.avg_tps,
+            "reasoning_ms": self.reasoning_ms,
+            "text_ms": self.text_ms,
+            "thinking_ratio_percent": self.thinking_ratio_percent,
+            "elapsed_ms": self.elapsed_ms,
+            "phase_elapsed_ms": self.phase_elapsed_ms,
+            "silent_ms": self.silent_ms,
+            "status": self.status,
+            "phase": self.phase,
+            "phase_detail": self.phase_detail,
+            "waiting": self.waiting.to_dict() if self.waiting is not None else None,
+            "retry_count": self.retry_count,
+            "retry_reason": self.retry_reason,
+            "tasks": [{"title": t.title, "status": t.status} for t in self.tasks],
+            "completed": self.completed,
+            "total": self.total,
+            "percent": self.percent,
+            "active_jobs": [j.to_dict() for j in self.active_jobs],
+            "recent_jobs": [j.to_dict() for j in self.recent_jobs],
+            "recent_activity": [
+                {
+                    "label": a.label,
+                    "detail": a.detail,
+                    "status": a.status,
+                    "duration_ms": a.duration_ms,
+                }
+                for a in self.recent_activity
+            ],
+            "active_subagents": self.active_subagents,
+            "concurrent_running_sessions": self.concurrent_running_sessions,
+            "concurrent_bot_sessions": self.concurrent_bot_sessions,
+            "last_event_seq": self.last_event_seq,
+            "last_event_time_ms": self.last_event_time_ms,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(slots=True)
 class AiTrendsOverlay:
     """Temporary on-demand session health & context growth curve overlay (Demo 8)."""
 
@@ -255,6 +487,29 @@ class AiTrendsOverlay:
     thinking_percent: float | None = None
     context_history: list[int] = field(default_factory=list)
     max_tokens: int = 0
+    auto_triggered: bool = False
+    expires_at: float | None = None
+
+
+@dataclass(slots=True)
+class DshTrendsOverlay:
+    """Temporary on-demand DSH session health, LLM-vs-tool split, and context curve overlay (D4)."""
+
+    repo_label: str = ""
+    model_badge: str = ""
+    is_local_model: bool = False
+    turns_steps_badge: str = ""
+    compaction_count: int = 0
+    elapsed_text: str = "00:00"
+    latest_tps: float | None = None
+    avg_ttft_sec: float | None = None
+    cache_hit_percent: float | None = None
+    thinking_percent: float | None = None
+    llm_ms: float = 0.0
+    tool_ms: float = 0.0
+    context_history: list[int] = field(default_factory=list)
+    max_tokens: int = 0
+    auto_triggered: bool = False
     expires_at: float | None = None
 
 
@@ -265,7 +520,9 @@ class PageReturnSnapshot:
     page_id: str
     media_auto_suppressed: bool = False
     ai_auto_suppressed: bool = False
-    overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | None = None
+    dsh_auto_suppressed: bool = False
+    overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | DshTrendsOverlay | None = None
+    expires_at_mono: float | None = None
 
 
 class AppState:
@@ -301,7 +558,7 @@ class AppState:
         self.brightness = max(0, min(100, int(brightness)))
         self.screen_on = bool(screen_on)
         self.chart_theme = str(chart_theme or "phosphor")
-        self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | None = None
+        self.overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | DshTrendsOverlay | None = None
         self.return_snapshot: PageReturnSnapshot | None = None
         self.return_target_page_id: str | None = None
         self.weather_forecast: list[WeatherForecastDay] = []
@@ -316,6 +573,12 @@ class AppState:
         self.ai_last_updated_at: float = 0.0
         self.ai_collector_ok: bool = True
         self.ai_last_error: str = ""
+        self.dsh_context: DshContextState = DshContextState()
+        self.dsh_auto_active: bool = False
+        self.dsh_auto_suppressed: bool = False
+        self.dsh_last_updated_at: float = 0.0
+        self.dsh_collector_ok: bool = True
+        self.dsh_last_error: str = ""
 
         self.last_present_stats: PresentStats | None = None
         self.hardware_connected: bool = False
@@ -437,6 +700,7 @@ class AppState:
         right_value: str = "",
         right_label: str = "",
         bar_ratio: float | None = None,
+        show_progress_bar: bool = True,
         notice_key: str = "",
     ) -> None:
         with self._lock:
@@ -456,6 +720,7 @@ class AppState:
                 right_value=right_value,
                 right_label=right_label,
                 bar_ratio=bar_ratio,
+                show_progress_bar=show_progress_bar,
                 notice_key=notice_key,
             )
 
@@ -541,15 +806,29 @@ class AppState:
             self.return_snapshot = None
             self.return_target_page_id = None
 
-    def capture_return_snapshot(self, target_page_id: str) -> None:
+    def capture_return_snapshot(
+        self,
+        target_page_id: str,
+        *,
+        ttl_sec: float | None = None,
+        now_mono: float | None = None,
+    ) -> None:
         with self._lock:
+            exp: float | None = None
+            if ttl_sec is not None and ttl_sec > 0:
+                now_m = time.monotonic() if now_mono is None else float(now_mono)
+                exp = now_m + float(ttl_sec)
             if self.return_snapshot is None:
                 self.return_snapshot = PageReturnSnapshot(
                     page_id=self.active_page_id,
                     media_auto_suppressed=self.media_auto_suppressed,
                     ai_auto_suppressed=self.ai_auto_suppressed,
+                    dsh_auto_suppressed=self.dsh_auto_suppressed,
                     overlay=self.get_active_overlay(),
+                    expires_at_mono=exp,
                 )
+            else:
+                self.return_snapshot.expires_at_mono = exp
             self.return_target_page_id = target_page_id
 
     def restore_return_snapshot(self, now_ts: float | None = None) -> str | None:
@@ -566,6 +845,7 @@ class AppState:
             self.last_page_switch_at = time.monotonic()
             self.media_auto_suppressed = snap.media_auto_suppressed
             self.ai_auto_suppressed = snap.ai_auto_suppressed
+            self.dsh_auto_suppressed = snap.dsh_auto_suppressed
             ov = snap.overlay
             now = time.time() if now_ts is None else now_ts
             if ov is not None and (ov.expires_at is None or now < ov.expires_at):
@@ -574,9 +854,17 @@ class AppState:
                 self.overlay = None
             return self.active_page_id
 
+    def get_peek_remaining_sec(self, now_mono: float | None = None) -> float | None:
+        with self._lock:
+            snap = self.return_snapshot
+            if snap is None or snap.expires_at_mono is None:
+                return None
+            now_m = time.monotonic() if now_mono is None else float(now_mono)
+            return max(0.0, snap.expires_at_mono - now_m)
+
     def get_active_overlay(
         self, now_ts: float | None = None
-    ) -> NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | None:
+    ) -> NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | DshTrendsOverlay | None:
         with self._lock:
             if self.overlay is None:
                 return None
@@ -647,6 +935,25 @@ class AppState:
         with self._lock:
             return self.ai_context
 
+    def clear_ai_context(self) -> None:
+        with self._lock:
+            self.ai_context = AiContextState()
+            self.ai_last_updated_at = 0.0
+
+    def set_dsh_context(self, dsh_context: DshContextState, updated_at: float | None = None) -> None:
+        with self._lock:
+            self.dsh_context = dsh_context
+            self.dsh_last_updated_at = time.monotonic() if updated_at is None else float(updated_at)
+
+    def get_dsh_context(self) -> DshContextState:
+        with self._lock:
+            return self.dsh_context
+
+    def clear_dsh_context(self) -> None:
+        with self._lock:
+            self.dsh_context = DshContextState()
+            self.dsh_last_updated_at = 0.0
+
     def show_ai_trends(
         self,
         model_badge: str = "",
@@ -658,6 +965,7 @@ class AppState:
         thinking_percent: float | None = None,
         context_history: list[int] | None = None,
         max_tokens: int = 0,
+        auto_triggered: bool = False,
         duration_sec: float | None = 30.0,
     ) -> None:
         with self._lock:
@@ -674,6 +982,50 @@ class AppState:
                 thinking_percent=thinking_percent,
                 context_history=list(context_history or []),
                 max_tokens=int(max_tokens),
+                auto_triggered=bool(auto_triggered),
+                expires_at=exp,
+            )
+
+    def show_dsh_trends(
+        self,
+        *,
+        repo_label: str = "",
+        model_badge: str = "",
+        is_local_model: bool = False,
+        turns_steps_badge: str = "",
+        compaction_count: int = 0,
+        elapsed_text: str = "00:00",
+        latest_tps: float | None = None,
+        avg_ttft_sec: float | None = None,
+        cache_hit_percent: float | None = None,
+        thinking_percent: float | None = None,
+        llm_ms: float = 0.0,
+        tool_ms: float = 0.0,
+        context_history: list[int] | None = None,
+        max_tokens: int = 0,
+        auto_triggered: bool = False,
+        duration_sec: float | None = 30.0,
+    ) -> None:
+        with self._lock:
+            self.return_snapshot = None
+            self.return_target_page_id = None
+            exp = None if duration_sec is None or duration_sec <= 0 else time.time() + float(duration_sec)
+            self.overlay = DshTrendsOverlay(
+                repo_label=repo_label,
+                model_badge=model_badge,
+                is_local_model=bool(is_local_model),
+                turns_steps_badge=turns_steps_badge,
+                compaction_count=int(compaction_count),
+                elapsed_text=elapsed_text,
+                latest_tps=latest_tps,
+                avg_ttft_sec=avg_ttft_sec,
+                cache_hit_percent=cache_hit_percent,
+                thinking_percent=thinking_percent,
+                llm_ms=float(llm_ms),
+                tool_ms=float(tool_ms),
+                context_history=list(context_history or []),
+                max_tokens=int(max_tokens),
+                auto_triggered=bool(auto_triggered),
                 expires_at=exp,
             )
 
@@ -692,6 +1044,8 @@ class AppState:
                 overlay_type = "chart"
             elif isinstance(overlay, AiTrendsOverlay):
                 overlay_type = "ai_trends"
+            elif isinstance(overlay, DshTrendsOverlay):
+                overlay_type = "dsh_trends"
             return {
                 "active_page_id": self.active_page_id,
                 "page_ids": list(self.page_ids),
@@ -716,6 +1070,16 @@ class AppState:
                 "ai_model": self.ai_context.model_badge,
                 "ai_collector_ok": self.ai_collector_ok,
                 "ai_last_error": self.ai_last_error,
+                "dsh_auto_active": self.dsh_auto_active,
+                "dsh_auto_suppressed": self.dsh_auto_suppressed,
+                "dsh_status": self.dsh_context.status,
+                "dsh_phase": self.dsh_context.phase,
+                "dsh_session_id": self.dsh_context.session_id,
+                "dsh_repo": self.dsh_context.repo_label,
+                "dsh_model": self.dsh_context.model_badge,
+                "dsh_used_percent": round(self.dsh_context.used_percent, 1) if self.dsh_context.used_percent is not None else None,
+                "dsh_collector_ok": self.dsh_collector_ok,
+                "dsh_last_error": self.dsh_last_error,
                 "recent_events_count": len(self.recent_events),
                 "forecast_days": len(self.weather_forecast),
                 "sensors": {k: v.value for k, v in self.sensors.items()},

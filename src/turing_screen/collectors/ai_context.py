@@ -25,10 +25,10 @@ from ..state import (
 _LOGGER = logging.getLogger(__name__)
 
 _BUCKET_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("对话消息", "#34D399", ("chat messages", "messages", "输入上下文", "input")),
+    ("对话消息", "#7DD3FC", ("chat messages", "messages", "输入上下文", "input")),
     ("工具与 MCP", "#A78BFA", ("tools", "mcp tools")),
-    ("系统与规则", "#38BDF8", ("system prompt", "rules")),
-    ("技能与插件", "#FBBF24", ("skills", "subagents", "plugins")),
+    ("系统与规则", "#7C93C9", ("system prompt", "rules")),
+    ("技能与插件", "#C4B5FD", ("skills", "subagents", "plugins")),
 )
 
 _NODE_EXTRACT_SCRIPT = """

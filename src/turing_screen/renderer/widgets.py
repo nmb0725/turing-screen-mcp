@@ -120,6 +120,10 @@ def get_chart_palette(name: str | None = None) -> ChartPalette:
     return CHART_PALETTES[normalize_chart_theme_name(name, strict=False)]
 
 
+DATA_COLORS_DARK: tuple[str, ...] = ("#38BDF8", "#A78BFA", "#2DD4BF", "#7C93C9")
+DATA_COLORS_LIGHT: tuple[str, ...] = ("#0369A1", "#6D28D9", "#0F766E", "#435585")
+
+
 def parse_color(color_str: str, default: tuple[int, int, int] = (56, 189, 248)) -> tuple[int, int, int]:
     """Parse hex or named color string into an RGB tuple, falling back on invalid input."""
     text = str(color_str or "").strip()
@@ -130,6 +134,11 @@ def parse_color(color_str: str, default: tuple[int, int, int] = (56, 189, 248)) 
         return (rgb[0], rgb[1], rgb[2])
     except ValueError:
         return default
+
+
+_INVERTED_DATA_COLOR_MAP: dict[tuple[int, int, int], tuple[int, int, int]] = {
+    parse_color(d): parse_color(lt) for d, lt in zip(DATA_COLORS_DARK, DATA_COLORS_LIGHT)
+}
 
 
 def boost_chart_color(color_str: str) -> tuple[int, int, int]:
@@ -146,8 +155,14 @@ def resolve_chart_series_color(
     idx: int = 0,
     series_count: int = 2,
 ) -> tuple[int, int, int]:
-    """Return the exact RGB tuple for a series color without forced palette remapping."""
-    return parse_color(color_str)
+    """Resolve series RGB; adapt dark D1-D4 tokens for light inverted backgrounds (>=4.5:1)."""
+    if not str(color_str or "").strip():
+        seq = DATA_COLORS_LIGHT if palette.name == "inverted" else DATA_COLORS_DARK
+        return parse_color(seq[idx % len(seq)])
+    rgb = parse_color(color_str)
+    if palette.name == "inverted" and rgb in _INVERTED_DATA_COLOR_MAP:
+        return _INVERTED_DATA_COLOR_MAP[rgb]
+    return rgb
 
 
 def text_size(draw: ImageDraw.ImageDraw, text: str, font: FontType) -> tuple[int, int]:
@@ -310,7 +325,7 @@ def draw_ring_gauge(
 
     font_title = get_font(12, bold=True)
     font_val = get_font(20, bold=True)
-    font_sub = get_font(11, bold=False)
+    font_sub = get_font(13, bold=False)
 
     draw_centered_text(draw, cx, cy - radius - 14, title, font_title, parse_color(theme.text_muted))
     draw_centered_text(draw, cx, cy, value_text, font_val, parse_color(theme.text_primary))
@@ -401,13 +416,19 @@ def draw_mini_music_bar(
     width: int = 480,
     y0: int = 274,
     y1: int = 310,
-    accent_hex: str = "#EF4444",
+    accent_hex: str = "#F472B6",
+    badge_bg_hex: str = "",
 ) -> None:
-    """Draw a compact 36px bottom music bar matching Screen 3 (now_playing) red accent."""
+    """Draw a compact 36px bottom music bar using neutral card base, rose-pink media accent, and high-contrast bars."""
     accent_rgb = parse_color(accent_hex)
-    draw_card(draw, (10, y0, width - 10, y1), theme, accent_color=accent_rgb, radius=10)
-    draw.rounded_rectangle((22, y0 + 6, 42, y0 + 24), radius=5, fill=accent_rgb)
-    icon_fg = (255, 255, 255)
+    draw_card(draw, (10, y0, width - 10, y1), theme, accent_color=None, radius=10)
+    if str(badge_bg_hex or "").strip():
+        badge_fill = parse_color(badge_bg_hex)
+        icon_fg = accent_rgb
+    else:
+        badge_fill = accent_rgb
+        icon_fg = parse_color(theme.bg)
+    draw.rounded_rectangle((22, y0 + 6, 42, y0 + 24), radius=5, fill=badge_fill)
     draw.rectangle((26, y0 + 14, 28, y0 + 21), fill=icon_fg)
     draw.rectangle((31, y0 + 9, 33, y0 + 21), fill=icon_fg)
     draw.rectangle((36, y0 + 12, 38, y0 + 21), fill=icon_fg)
@@ -433,11 +454,11 @@ def draw_mini_music_bar(
         fit_art = _truncate_widget_text(draw, art_suffix, f_art, rem_w)
         draw_text_exact(draw, 50 + ftw, y0 + 15, fit_art, f_art, parse_color("#CBD5E1"), anchor="lm")
 
-    pb_x0, pb_y0, pb_x1, pb_y1 = 22, y0 + 28, width - 20, y0 + 32
-    draw.rounded_rectangle((pb_x0, pb_y0, pb_x1, pb_y1), radius=2, fill=parse_color(theme.track_bg))
+    pb_x0, pb_y0, pb_x1, pb_y1 = 22, y0 + 29, width - 20, y0 + 31
+    draw.rounded_rectangle((pb_x0, pb_y0, pb_x1, pb_y1), radius=1, fill=parse_color(theme.track_bg))
     if progress_ratio > 0:
         pb_fill_x1 = int(pb_x0 + (pb_x1 - pb_x0) * max(0.02, min(1.0, progress_ratio)))
-        draw.rounded_rectangle((pb_x0, pb_y0, pb_fill_x1, pb_y1), radius=2, fill=accent_rgb)
+        draw.rounded_rectangle((pb_x0, pb_y0, pb_fill_x1, pb_y1), radius=1, fill=accent_rgb)
 
 
 def draw_sparkline(
@@ -448,15 +469,33 @@ def draw_sparkline(
     theme: ThemeConfig,
     max_val: float = 100.0,
     line_width: int = 2,
+    *,
+    min_val: float = 0.0,
+    y_labels: tuple[str, str] | tuple[str, str, str] | None = None,
+    markers: list[int] | None = None,
+    last_dot_radius: int = 0,
 ) -> None:
-    """Draw a compact line chart inside box with subtle guide lines."""
+    """Draw a compact line chart inside box with optional 2/3 Y labels, compaction markers, and tip dot."""
     x0, y0, x1, y1 = box
-    w = max(1, x1 - x0)
+    plot_x0 = x0
+    if y_labels is not None and len(y_labels) >= 2:
+        f_yl = get_font(11, bold=True)
+        lw = max(text_size(draw, lbl, f_yl)[0] for lbl in y_labels)
+        if lw + 18 < (x1 - x0):
+            draw_text_exact(draw, x0, y0 + 1, y_labels[0], f_yl, parse_color(theme.text_muted), anchor="lt")
+            if len(y_labels) >= 3:
+                draw_text_exact(draw, x0, (y0 + y1) // 2, y_labels[1], f_yl, parse_color(theme.text_muted), anchor="lm")
+                draw_text_exact(draw, x0, y1 - 1, y_labels[2], f_yl, parse_color(theme.text_muted), anchor="lb")
+            else:
+                draw_text_exact(draw, x0, y1 - 1, y_labels[1], f_yl, parse_color(theme.text_muted), anchor="lb")
+            plot_x0 = x0 + lw + 6
+
+    w = max(1, x1 - plot_x0)
     h = max(1, y1 - y0)
 
     mid_y = y0 + h // 2
-    draw.line((x0, mid_y, x1, mid_y), fill=parse_color(theme.track_bg), width=1)
-    draw.line((x0, y1, x1, y1), fill=parse_color(theme.track_bg), width=1)
+    draw.line((plot_x0, mid_y, x1, mid_y), fill=parse_color(theme.track_bg), width=1)
+    draw.line((plot_x0, y1, x1, y1), fill=parse_color(theme.track_bg), width=1)
 
     if not values:
         return
@@ -464,16 +503,34 @@ def draw_sparkline(
     if len(pts_src) == 1:
         pts_src = [pts_src[0], pts_src[0]]
 
-    hi = max(max_val, max(pts_src), 1.0)
-    coords: list[tuple[float, float]] = []
+    lo = float(min_val)
+    hi = max(float(max_val), max(float(v) for v in pts_src), lo + 1e-6)
+    span = max(1e-6, hi - lo)
     n = len(pts_src)
+
+    if markers:
+        marker_col = (165, 180, 252)
+        for m_idx in markers:
+            if 0 <= m_idx < n:
+                mx = int(round(plot_x0 + (w * m_idx / (n - 1))))
+                cy = y0
+                while cy < y1:
+                    ny = min(y1, cy + 3)
+                    draw.line((mx, cy, mx, ny), fill=marker_col, width=1)
+                    cy += 6
+
+    coords: list[tuple[float, float]] = []
     for idx, val in enumerate(pts_src):
-        px = x0 + (w * idx / (n - 1))
-        ratio = max(0.0, min(1.0, float(val) / hi))
+        px = plot_x0 + (w * idx / (n - 1))
+        ratio = max(0.0, min(1.0, (float(val) - lo) / span))
         py = y1 - ratio * h
         coords.append((px, py))
 
     draw.line(coords, fill=color, width=max(1, int(line_width)))
+    if last_dot_radius > 0 and coords:
+        lx, ly = coords[-1]
+        r = int(last_dot_radius)
+        draw.ellipse((lx - r, ly - r, lx + r, ly + r), fill=color)
 
 
 def _format_series_value(value: float, decimals: int) -> str:
@@ -805,6 +862,9 @@ def draw_dual_axis_time_chart(
     draw_text_exact(draw, px1, py1 + 15, right_lbl, font_xtick, _col(xtick_rgb), anchor="rm")
 
 
+_NO_LINE_START_PUNCT = frozenset("。，、；：？！）」』】》〉…—·,.!?;:)]}")
+
+
 def wrap_text(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -812,7 +872,7 @@ def wrap_text(
     max_width: int,
     max_lines: int = 5,
 ) -> list[str]:
-    """Wrap mixed CJK/Latin text cleanly within max_width pixels."""
+    """Wrap mixed CJK/Latin text cleanly within max_width pixels without orphan line-start punctuation."""
     lines: list[str] = []
     for raw_para in (text or "").splitlines() or [""]:
         cur = ""
@@ -822,8 +882,15 @@ def wrap_text(
             if cw <= max_width or not cur:
                 cur = candidate
             else:
-                lines.append(cur)
-                cur = ch.lstrip() if ch == " " else ch
+                if ch == " ":
+                    lines.append(cur)
+                    cur = ""
+                elif ch in _NO_LINE_START_PUNCT and len(cur) > 1:
+                    lines.append(cur[:-1])
+                    cur = cur[-1] + ch
+                else:
+                    lines.append(cur)
+                    cur = ch
                 if len(lines) >= max_lines:
                     break
         if len(lines) >= max_lines:
@@ -836,7 +903,7 @@ def wrap_text(
         lines = lines[:max_lines]
     if lines and len(lines) == max_lines:
         last = lines[-1]
-        while last and text_size(draw, last + "...", font)[0] > max_width and len(raw_para := text) > 0:
+        while last and text_size(draw, last + "…", font)[0] > max_width and len(raw_para := text) > 0:
             if sum(len(l) for l in lines) >= len(raw_para.replace("\n", "")):
                 break
             last = last[:-1]

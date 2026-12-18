@@ -101,8 +101,15 @@ def test_settings_api_persists_and_applies_live(tmp_path):
         "media_return_delay_sec": 15,
         "camera_auto_overlay": True,
         "camera_overlay_duration_sec": 20,
+        "ai_hud_enabled": True,
         "ai_hud_auto_switch": True,
         "ai_hud_idle_return_sec": 90,
+        "ai_hud_auto_show_trends": True,
+        "ai_hud_auto_trends_duration_sec": 10,
+        "dsh_hud_enabled": False,
+        "dsh_hud_auto_switch": True,
+        "dsh_hud_idle_return_sec": 20,
+        "dsh_hud_bot_mode": "deprioritize",
         "notice_duration_sec": 10,
     }
 
@@ -119,6 +126,8 @@ def test_settings_api_persists_and_applies_live(tmp_path):
             "camera_overlay_duration_sec": 35,
             "ai_hud_auto_switch": False,
             "ai_hud_idle_return_sec": 120,
+            "ai_hud_auto_show_trends": False,
+            "ai_hud_auto_trends_duration_sec": 15,
             "notice_duration_sec": 18,
         },
     )
@@ -128,6 +137,8 @@ def test_settings_api_persists_and_applies_live(tmp_path):
     assert saved["to_black_patch"] is False
     assert saved["media_auto_switch"] is False
     assert saved["camera_overlay_duration_sec"] == 35
+    assert saved["ai_hud_auto_show_trends"] is False
+    assert saved["ai_hud_auto_trends_duration_sec"] == 15
     assert saved["notice_duration_sec"] == 18
 
     # Live runtime config + current brightness applied
@@ -138,6 +149,8 @@ def test_settings_api_persists_and_applies_live(tmp_path):
     assert runtime.config.media.return_delay_sec == 25.0
     assert runtime.config.camera.duration_sec == 35.0
     assert runtime.config.ai_hud.idle_return_sec == 120.0
+    assert runtime.config.ai_hud.auto_show_trends is False
+    assert runtime.config.ai_hud.auto_trends_duration_sec == 15.0
     assert runtime.config.notice.duration_sec == 18.0
     assert runtime.state.brightness == 42
 
@@ -154,10 +167,32 @@ def test_settings_api_persists_and_applies_live(tmp_path):
     assert reloaded.camera.duration_sec == 35.0
     assert reloaded.ai_hud.auto_switch is False
     assert reloaded.ai_hud.idle_return_sec == 120.0
+    assert reloaded.ai_hud.auto_show_trends is False
+    assert reloaded.ai_hud.auto_trends_duration_sec == 15.0
     assert reloaded.notice.duration_sec == 18.0
 
     # iPad page toggle takes effect immediately
     assert client.get("/ipad").status_code == 404
+
+    resp_toggle = client.post(
+        "/api/settings",
+        json={"ai_hud_enabled": False, "dsh_hud_enabled": True, "dsh_hud_bot_mode": "ignore"},
+    )
+    assert resp_toggle.status_code == 200
+    assert resp_toggle.json()["settings"]["ai_hud_enabled"] is False
+    assert resp_toggle.json()["settings"]["dsh_hud_enabled"] is True
+    assert resp_toggle.json()["settings"]["dsh_hud_bot_mode"] == "ignore"
+    reloaded_toggles = load_config(cfg_path)
+    assert reloaded_toggles.ai_hud.enabled is False
+    assert reloaded_toggles.dsh_hud.enabled is True
+    assert reloaded_toggles.dsh_hud.bot_mode == "ignore"
+    assert client.post(
+        "/api/settings",
+        json={"ai_hud_enabled": True, "dsh_hud_enabled": False, "dsh_hud_bot_mode": "deprioritize"},
+    ).status_code == 200
+    assert load_config(cfg_path).ai_hud.enabled is True
+    assert load_config(cfg_path).dsh_hud.bot_mode == "deprioritize"
+    assert client.post("/api/settings", json={"dsh_hud_bot_mode": "invalid"}).status_code == 422
 
     # Notice default duration comes from config
     runtime.show_notice("提醒", "测试内容")

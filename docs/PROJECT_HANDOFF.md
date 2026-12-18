@@ -1,8 +1,8 @@
 # 图灵 3.5 寸副屏跨平台驱动与智能桌面信息牌 —— 项目进度与技术方案文档
 
-> 文档更新日期：2026-12-15  
+> 文档更新日期：2026-12-17  
 > 适用对象：后续在 **Mac mini (macOS)** 上继续开发、调试与部署（开发者本人或 AI 编程助手可直接据此上下文无缝接续）  
-> 相关设计规范：[UI 设计风格规范 (UI_STYLE_GUIDE.md)](UI_STYLE_GUIDE.md) ｜ [AI HUD 设计规格 (AI_HUD_DESIGN.md)](AI_HUD_DESIGN.md)
+> 相关设计规范：[UI 设计风格规范 (UI_STYLE_GUIDE.md)](UI_STYLE_GUIDE.md) ｜ [AI HUD 设计规格 (AI_HUD_DESIGN.md)](AI_HUD_DESIGN.md) ｜ [DSH HUD 设计规格 (DSH_HUD_DESIGN.md)](DSH_HUD_DESIGN.md)
 
 ---
 
@@ -79,7 +79,12 @@
 - [x] **iPad 导航条新增快捷功能（2026-12-16）**：
   - `/ipad` 底部控制条（点按屏幕呼出）新增「门前镜头」与「极简夜钟」两个快捷按钮：`data-action="camera"` 调 `GET /api/sd/camera/door`（读取 `config.camera.entity_id`，默认 `camera.front_door_n1`，异步抓拍 `20s` 插播、再按关闭），`data-page="night_clock"` 调 `GET /api/sd/page/night_clock`；当前页面与按钮高亮联动（`active_page_id` 驱动 `.hud-btn-active`）；
   - 新增 `GET /api/sd/camera/door`（`camera.entity_id` 未配置返回 404）与 `GET /api/sd/page/prev`，`TuringScreen` 运行态新增 `prev_page()`；`CameraConfig` 增加 `entity_id` 字段；
-  - 全量 **105 passed**（新增 `test_kiosk_nav_buttons_camera_door_and_prev_page`）。
+  - 当时全量 **105 passed**（新增 `test_kiosk_nav_buttons_camera_door_and_prev_page`）。
+- [x] **DSH 独立 HUD、双 HUD 视觉对齐与 6 层全局优先级金字塔（2026-12-17）**：
+  - 新增零 Token 本地 DSH 采集器 `src/turing_screen/collectors/dsh_context.py`（直读 `~/.dsh/sessions` 多帧 `.jsonl.zstd`、支持 `D1–D4` 视图、靛蓝-青绿双色族、`D1` 推理期活跃思考行 + 耗时微比例条、`sanitize_dsh_title` 清洗标签）；同步完成 AGY V3 视觉对齐（`天蓝-紫` 4 桶、统一 `AGY`/`DSH` 实心来源角标与中性胶囊、`wrap_text` 中文避头尾、曲线自适应 Y 轴缩放、HUD 底部迷你音乐条柔玫红 `#F472B6` 去红冲突）。
+  - 修复 DSH 空闲停表并统一 AGY/DSH 结束流转（共享 `ai_hud.idle_return_sec` 默认 `20s`、`ai_hud.auto_show_trends` 默认开 + `10s` 自动趋势图 → `20s` 柱状复盘页 → 自动退回主页，支持跨轮询快回合触发）。
+  - 落地 **6 层全局优先级金字塔**（`L0 显式插播 > L1 AGY > L2 DSH 非 Bot > L3 主人触发的 DSH Bot > L4 音乐页 > L5 桌面主页`）：按轮次正文识别并仅放行 `owner_dispatch` / `owner_chat` 两类 Bot 进入 L3，过滤定时自动任务（匹配 `orca automations list --json`）/共享聊天/系统唤醒/外部 Bot；AGY 运行期间不让位且屏蔽 `dsh:*` 遮罩（仅亮 `DSH 等待中` 胶囊），AGY 播完 `10s` 趋势图后立即切给运行中 DSH 非 Bot；降权 Bot 跑完立即退场不留 D2 与趋势图。
+  - `/settings` 将 `AGY 会话监控`、`DSH 会话监控`（含 `dsh_hud_bot_mode` 下拉：`仅主任务 Bot` / `忽略全部 Bot` / `显示全部 Bot`）与 `任务结束自动显示趋势图` 作为 `AI HUD 自动插屏（总开关）` 的缩进子项持久化回 `config.yaml`；全量单测增至 **129 passed**。
 
 ### 已落地开机自启选项
 - [x] **菜单栏一键「开机自动启动」**：在 `Turing Screen.app` 菜单栏直接勾选写入/移除 `~/Library/LaunchAgents/com.turing.screen.launcher.plist`（另保留 [deploy/com.turing.screen.plist.example](deploy/com.turing.screen.plist.example) 供纯无界面 `launchd` 部署参考）
@@ -136,6 +141,7 @@ flowchart TD
 | [config/config.example.yaml](../config/config.example.yaml) | 完整配置模板（复制为被 `.gitignore` 忽略的 `config.yaml` 填入 HA 令牌与 MQTT 凭据） |
 | [docs/protocol.md](protocol.md) | 逆向及官方核验后的完整串口协议手册 |
 | [docs/PROJECT_HANDOFF.md](PROJECT_HANDOFF.md) | 项目进度、系统架构、硬件坑汇总与 Mac mini 迁移开发指南 |
+| [docs/DSH_HUD_DESIGN.md](DSH_HUD_DESIGN.md) | DSH 独立 HUD 设计、6 层全局优先级金字塔与 Bot 按轮次过滤规范 |
 | [src/turing_screen/protocol.py](../src/turing_screen/protocol.py) | `Command` / `Orientation` 枚举、6B/16B 帧编码、反相亮度换算、`RGB565 LE` 像素编码 |
 | [src/turing_screen/discovery.py](../src/turing_screen/discovery.py) | 跨平台串口扫描（优先匹配 `VID=0x1A86, PID=0x5722` 及 `USB35INCHIPSV2` 标记） |
 | [src/turing_screen/framebuffer.py](../src/turing_screen/framebuffer.py) | 16×16 瓦片 `DirtyRectTracker`，行列合并脏矩形 |
@@ -144,6 +150,7 @@ flowchart TD
 | [src/turing_screen/collectors/system.py](../src/turing_screen/collectors/system.py) | 跨平台本机系统采集器（macOS `vm_stat` / Windows `psutil` / Linux `MemAvailable` 自适应内存口径与磁盘/网络速率） |
 | [src/turing_screen/collectors/ha_rest.py](../src/turing_screen/collectors/ha_rest.py) | Home Assistant `/api/states`、`/api/history/period` 与 `/api/camera_proxy` 直连采集器（属性提取、缩放、中文天气、历史曲线、摄像头抓拍） |
 | [src/turing_screen/collectors/ai_context.py](../src/turing_screen/collectors/ai_context.py) | 零 Token Antigravity 会话健康采集器（两级 mtime 门控、UTF-8 编码、分类分桶与失败健康状态） |
+| [src/turing_screen/collectors/dsh_context.py](../src/turing_screen/collectors/dsh_context.py) | 零 Token DeepSeek Harness 会话采集器（多帧 `.jsonl.zstd` 增量解码、Bot 轮次来源分类与同源仲裁） |
 | [src/turing_screen/collectors/media_macos.py](../src/turing_screen/collectors/media_macos.py) | macOS `MediaRemote` 系统媒体播放状态、应用来源与封面采集器 |
 | [src/turing_screen/collectors/sleep_macos.py](../src/turing_screen/collectors/sleep_macos.py) | macOS `NSWorkspace` + `CGDisplayIsAsleep` 息屏/睡眠/唤醒监听模块 |
 | [src/turing_screen/collectors/streamdeck_recovery.py](../src/turing_screen/collectors/streamdeck_recovery.py) | 读取 Elgato Stream Deck 日志判断失联/固件预热失败/HID 监听崩溃，执行 USB reset 或重启应用 |
@@ -151,7 +158,7 @@ flowchart TD
 | [src/turing_screen/integrations/mqtt_ha.py](../src/turing_screen/integrations/mqtt_ha.py) | HA MQTT Discovery 自动注册（`light`/`select`/`button`）与通知/卡片/曲线/摄像头/图片主题订阅 |
 | [src/turing_screen/renderer/](../src/turing_screen/renderer/) | `fonts.py`、`config.py`、`widgets.py`、`engine.py`（`desk_home`/`event_feed`/`now_playing`/`night_clock` 及兼容页面、动态卡片、图片与双 Y 轴曲线插播） |
 | [src/turing_screen/app.py](../src/turing_screen/app.py) | `DisplayRuntime` 主运行时（采集、HA/MQTT 联动、历史曲线与摄像头抓拍插播、PNG 预览缓存与 USB 自动重连） |
-| [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/settings` 设置页、`/ipad` Kiosk 页面、`/api/*` 与 `/api/sd/*` 接口、内嵌 `/mcp` 端点 |
+| [src/turing_screen/preview.py](../src/turing_screen/preview.py) | FastAPI 浏览器虚拟屏预览、`/settings` 设置页（含 AGY/DSH/趋势图/Bot 策略子项）、`/ipad` Kiosk 页面、`/api/*`（含 `/api/dsh/state`）与 `/api/sd/*`（含 `/api/sd/dsh/trends`）、内嵌 `/mcp` 端点 |
 | [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py) | 14 个 `screen_*` MCP 工具定义（支持 `LocalRuntimeBackend` 与 `HttpApiBackend`） |
 | [scripts/selftest.py](../scripts/selftest.py) | 硬件自检脚本（彩条、边框、亮度、息屏、脏矩形基准测试） |
 | [scripts/run_preview.py](../scripts/run_preview.py) | 主守护进程入口（Web 控制台 + HTTP API + `/mcp` + `--smoke-test`，默认抑制访问刷屏、`--verbose` 恢复） |

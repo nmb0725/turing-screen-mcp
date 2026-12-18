@@ -36,3 +36,7 @@ config.yaml
 *.log
 .DS_Store
 Thumbs.db
+
+# Local mockup render output (not committed)
+/docs/images/mockups/
+/turing-ui-mockups-*.zip

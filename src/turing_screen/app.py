@@ -15,6 +15,7 @@ from typing import Callable
 from PIL import Image
 
 from .collectors.ai_context import AiContextCollector
+from .collectors.dsh_context import DshContextCollector
 from .collectors.ha_rest import (
     HaRestCollector,
     _parse_iso_timestamp,
@@ -41,6 +42,8 @@ from .state import (
     CardItem,
     ChartOverlay,
     ChartSeries,
+    DshContextState,
+    DshTrendsOverlay,
     HomeEvent,
     ImageOverlay,
     MediaPlaybackState,
@@ -63,6 +66,7 @@ class DisplayRuntime:
         enable_ha_api: bool = True,
         enable_media: bool = True,
         enable_ai_hud: bool = True,
+        enable_dsh_hud: bool = True,
         enable_sleep_sync: bool | None = None,
         reconnect_interval_sec: float = 5.0,
     ) -> None:
@@ -74,6 +78,7 @@ class DisplayRuntime:
         self.enable_ha_api = enable_ha_api
         self.enable_media = enable_media
         self.enable_ai_hud = enable_ai_hud
+        self.enable_dsh_hud = enable_dsh_hud
         self.enable_sleep_sync = bool(enable_hardware) if enable_sleep_sync is None else bool(enable_sleep_sync)
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
 
@@ -115,6 +120,9 @@ class DisplayRuntime:
         self._thread: threading.Thread | None = None
         self._media_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
+        self._ai_lifecycle_lock = threading.Lock()
+        self._dsh_thread: threading.Thread | None = None
+        self._dsh_lifecycle_lock = threading.Lock()
         self._last_reconnect_attempt: float = 0.0
         self._last_ha_poll: float = 0.0
         self._last_forecast_poll: float = 0.0
@@ -124,8 +132,17 @@ class DisplayRuntime:
         self._last_ai_status: str = ""
         self._last_ai_phase: str = ""
         self._last_ai_phase_detail: str = ""
+        self._last_ai_turn_count: int = 0
         self._last_ai_retry_count: int = 0
         self._last_ai_silent_alert_key: tuple[str, int] | None = None
+        self._ai_idle_start_at: float = 0.0
+        self._last_dsh_session_id: str = ""
+        self._last_dsh_status: str = ""
+        self._last_dsh_phase: str = ""
+        self._last_dsh_turn_count: int = 0
+        self._last_dsh_waiting_sig: tuple[str, str, str, str] | None = None
+        self._last_dsh_retry_count: int = 0
+        self._dsh_idle_start_at: float = 0.0
         self._ha_collector: HaRestCollector | None = (
             HaRestCollector(self.config.ha_api)
             if (self.enable_ha_api and self.config.ha_api.enabled and self.config.ha_api.token)
@@ -139,6 +156,11 @@ class DisplayRuntime:
         self._ai_collector: AiContextCollector | None = (
             AiContextCollector(self.config.ai_hud)
             if (self.enable_ai_hud and self.config.ai_hud.enabled)
+            else None
+        )
+        self._dsh_collector: DshContextCollector | None = (
+            DshContextCollector(self.config.dsh_hud)
+            if (self.enable_dsh_hud and self.config.dsh_hud.enabled)
             else None
         )
         self._host_sleeping: bool = False
@@ -159,6 +181,7 @@ class DisplayRuntime:
         )
         self._mqtt_bridge = None
         self._state_listeners: list[Callable[[], None]] = []
+        self.desk_home_peek_timeout_sec: float = 30.0
 
         # Seed initial metrics and initial virtual frame so preview works immediately.
         self.state.update_system(self.collector.collect())
@@ -544,7 +567,84 @@ class DisplayRuntime:
         if isinstance(active, NoticeOverlay) and active.notice_key == notice_key:
             self.state.clear_overlay()
 
-    def _handle_ai_alerts(self, ctx: AiContextState) -> None:
+    def _clear_notice_by_prefix(self, prefix: str) -> None:
+        active = self.state.get_active_overlay()
+        if isinstance(active, NoticeOverlay) and (active.notice_key or "").startswith(prefix):
+            self.state.clear_overlay()
+
+    def _clear_auto_trends_if_type(self, overlay_cls: type) -> None:
+        active = self.state.get_active_overlay()
+        if isinstance(active, overlay_cls) and getattr(active, "auto_triggered", False):
+            self.state.clear_overlay()
+
+    def _ai_idle_base_time(self) -> float:
+        return self._ai_idle_start_at if self._ai_idle_start_at > 0 else self.state.ai_last_updated_at
+
+    def _dsh_idle_base_time(self) -> float:
+        return self._dsh_idle_start_at if self._dsh_idle_start_at > 0 else self.state.dsh_last_updated_at
+
+    def _show_ai_trends_from_context(
+        self,
+        ai: AiContextState,
+        *,
+        duration_sec: float,
+        auto_triggered: bool = False,
+    ) -> None:
+        clamped_duration = max(3.0, min(300.0, float(duration_sec)))
+        avg_ttft_sec = round(ai.avg_ttft_ms / 1000.0, 1) if ai.avg_ttft_ms is not None else None
+        elapsed_text = PageRenderer._format_elapsed_mmss(ai.elapsed_ms)
+        self.state.show_ai_trends(
+            model_badge=ai.model_badge,
+            request_count=ai.request_count,
+            elapsed_text=elapsed_text,
+            latest_tps=ai.latest_tps,
+            avg_ttft_sec=avg_ttft_sec,
+            cache_hit_percent=ai.cache_hit_percent,
+            thinking_percent=ai.thinking_ratio_percent,
+            context_history=ai.context_history,
+            max_tokens=ai.max_tokens,
+            auto_triggered=auto_triggered,
+            duration_sec=clamped_duration,
+        )
+
+    def _show_dsh_trends_from_context(
+        self,
+        dsh: DshContextState,
+        *,
+        duration_sec: float,
+        auto_triggered: bool = False,
+    ) -> None:
+        clamped_duration = max(3.0, min(300.0, float(duration_sec)))
+        avg_ttft_sec = round(dsh.avg_ttft_ms / 1000.0, 1) if dsh.avg_ttft_ms is not None else None
+        total_ms = dsh.llm_ms + dsh.tool_ms
+        elapsed_text = (
+            PageRenderer._format_duration_short(total_ms)
+            if total_ms > 0
+            else PageRenderer._format_elapsed_mmss(dsh.elapsed_ms)
+        )
+        tps = dsh.latest_tps if (dsh.latest_tps and dsh.latest_tps > 0) else dsh.avg_tps
+        turns_steps = f"{dsh.step_count} 步" if dsh.step_count > 0 else f"{dsh.turn_count} 轮"
+        self.state.show_dsh_trends(
+            repo_label=dsh.repo_label,
+            model_badge=dsh.model_badge,
+            is_local_model=dsh.is_local_model,
+            turns_steps_badge=turns_steps,
+            compaction_count=dsh.compaction_count,
+            elapsed_text=elapsed_text,
+            latest_tps=tps,
+            avg_ttft_sec=avg_ttft_sec,
+            cache_hit_percent=dsh.cache_hit_percent,
+            thinking_percent=dsh.thinking_ratio_percent,
+            llm_ms=dsh.llm_ms,
+            tool_ms=dsh.tool_ms,
+            context_history=dsh.context_history,
+            max_tokens=dsh.max_tokens,
+            auto_triggered=auto_triggered,
+            duration_sec=clamped_duration,
+        )
+
+    def _handle_ai_alerts(self, ctx: AiContextState, now_mono: float | None = None) -> None:
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
         ai_cfg = self.config.ai_hud
         repo_short = (ctx.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
         meta_parts = [f"项目: {ctx.repo_label}" if ctx.repo_label else "", ctx.model_badge]
@@ -574,7 +674,7 @@ class DisplayRuntime:
                     right_value=f"{wait_sec}s",
                     right_label="已等待",
                     meta_text=meta_txt,
-                    bar_ratio=0.45,
+                    show_progress_bar=False,
                     notice_key="ai:waiting",
                 )
         elif self._last_ai_phase == "waiting" and not is_waiting:
@@ -606,7 +706,7 @@ class DisplayRuntime:
                     right_value=f"{silent_sec}s",
                     right_label="静默",
                     meta_text=" · ".join(p for p in retry_meta_parts if p),
-                    bar_ratio=0.78,
+                    show_progress_bar=False,
                     notice_key="ai:retrying",
                 )
         else:
@@ -636,59 +736,96 @@ class DisplayRuntime:
                     right_value=f"{silent_sec}s",
                     right_label="静默",
                     meta_text=meta_txt,
-                    bar_ratio=0.85,
+                    show_progress_bar=False,
                     notice_key="ai:silent",
                 )
 
-        # 3. Long task completion feedback (5s green notice; avoid preempting user overlays)
-        if (
-            ai_cfg.alert_on_task_done
-            and ctx.conversation_id
+        if ctx.status == "running":
+            self._ai_idle_start_at = 0.0
+            self._clear_auto_trends_if_type(AiTrendsOverlay)
+            self._clear_auto_trends_if_type(DshTrendsOverlay)
+            self._clear_notice_by_prefix("dsh:")
+            self._last_dsh_waiting_sig = None
+            self._last_dsh_retry_count = 0
+
+        # 3. Task completion: 10s trends -> 20s bar summary (or legacy 5s task_done notice when auto_show_trends=False)
+        fast_turn_done = (
+            bool(ctx.conversation_id)
             and self._last_ai_conv_id == ctx.conversation_id
-            and self._last_ai_status == "running"
             and ctx.status == "complete"
-            and ctx.elapsed_ms is not None
-            and ctx.elapsed_ms >= ai_cfg.long_task_notify_sec * 1000.0
-        ):
+            and ctx.turn_count > self._last_ai_turn_count > 0
+        )
+        finished_run = (
+            bool(ctx.conversation_id)
+            and self._last_ai_conv_id == ctx.conversation_id
+            and (
+                (self._last_ai_status == "running" and ctx.status != "running")
+                or fast_turn_done
+            )
+        )
+        if finished_run and ctx.status == "complete":
             active_ov = self.state.get_active_overlay()
             has_user_overlay = active_ov is not None and not (
-                isinstance(active_ov, NoticeOverlay) and (active_ov.notice_key or "").startswith("ai:")
+                (isinstance(active_ov, NoticeOverlay) and (
+                    (active_ov.notice_key or "").startswith("ai:")
+                    or (active_ov.notice_key or "") == "dsh:task_done"
+                ))
+                or (isinstance(active_ov, (AiTrendsOverlay, DshTrendsOverlay)) and active_ov.auto_triggered)
             )
-            if not has_user_overlay:
-                dur_txt = PageRenderer._format_duration_short(ctx.elapsed_ms)
-                used_str = PageRenderer._format_tokens_short(ctx.used_tokens)
-                max_str = PageRenderer._format_tokens_short(ctx.max_tokens) if ctx.max_tokens > 0 else "--"
-                step_part = f"共完成 {ctx.completed}/{ctx.total} 步 · " if ctx.total > 0 else ""
-                if ctx.used_percent is not None:
-                    ctx_line = f"当前上下文占用 {ctx.used_percent:.1f}% ({used_str} / {max_str})"
+            if ai_cfg.auto_show_trends:
+                if ai_cfg.enabled and ai_cfg.auto_switch and not self.state.ai_auto_suppressed and not has_user_overlay:
+                    trends_dur = max(3.0, min(300.0, float(ai_cfg.auto_trends_duration_sec)))
+                    self._show_ai_trends_from_context(ctx, duration_sec=trends_dur, auto_triggered=True)
+                    self._ai_idle_start_at = now_m + trends_dur
                 else:
-                    ctx_line = f"当前已用上下文 {used_str} (容量未知)"
-                body = f"{step_part}耗时 {dur_txt} · 调用工具 {ctx.tool_count} 次\n{ctx_line}"
-                self.state.show_notice(
-                    title=ctx.task_title or "本轮 AI 任务已完成",
-                    body=body,
-                    level="ok",
-                    duration_sec=5.0,
-                    source_badge="任务完成",
-                    sub_tag=repo_short,
-                    right_value="5s",
-                    right_label="后恢复",
-                    meta_text=f"来源: parseSessionData · {ctx.model_badge}".strip(" ·"),
-                    notice_key="ai:task_done",
-                )
+                    self._ai_idle_start_at = now_m
+            else:
+                self._ai_idle_start_at = now_m
+                if (
+                    ai_cfg.alert_on_task_done
+                    and ctx.elapsed_ms is not None
+                    and ctx.elapsed_ms >= ai_cfg.long_task_notify_sec * 1000.0
+                    and not has_user_overlay
+                ):
+                    dur_txt = PageRenderer._format_duration_short(ctx.elapsed_ms)
+                    used_str = PageRenderer._format_tokens_short(ctx.used_tokens)
+                    max_str = PageRenderer._format_tokens_short(ctx.max_tokens) if ctx.max_tokens > 0 else "--"
+                    step_part = f"共完成 {ctx.completed}/{ctx.total} 步 · " if ctx.total > 0 else ""
+                    if ctx.used_percent is not None:
+                        ctx_line = f"当前上下文占用 {ctx.used_percent:.1f}% ({used_str} / {max_str})"
+                    else:
+                        ctx_line = f"当前已用上下文 {used_str} (容量未知)"
+                    body = f"{step_part}耗时 {dur_txt} · 调用工具 {ctx.tool_count} 次\n{ctx_line}"
+                    self.state.show_notice(
+                        title=ctx.task_title or "本轮 AI 任务已完成",
+                        body=body,
+                        level="ok",
+                        duration_sec=5.0,
+                        source_badge="任务完成",
+                        sub_tag=repo_short,
+                        right_value="5s",
+                        right_label="后恢复",
+                        meta_text=f"来源: parseSessionData · {ctx.model_badge}".strip(" ·"),
+                        notice_key="ai:task_done",
+                    )
+        elif finished_run:
+            self._ai_idle_start_at = now_m
 
         self._last_ai_conv_id = ctx.conversation_id
         self._last_ai_status = ctx.status
         self._last_ai_phase = ctx.phase
         self._last_ai_phase_detail = ctx.phase_detail
+        self._last_ai_turn_count = int(ctx.turn_count)
 
     def poll_ai_context_once(self, now_mono: float | None = None, *, force: bool = False) -> bool:
         """Poll local Antigravity session context and drive AI HUD state + alerts."""
-        if self._ai_collector is None:
+        if not self.config.ai_hud.enabled or self._ai_collector is None:
             return False
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         prev_ctx = self.state.get_ai_context()
         prev_auto = self.state.ai_auto_active
+        prev_suppressed = self.state.ai_auto_suppressed
+        prev_overlay = self.state.get_active_overlay()
 
         try:
             ctx = self._ai_collector.poll(force=force, now_mono=now_m)
@@ -714,30 +851,81 @@ class DisplayRuntime:
                 cur = self.state.get_ai_context()
                 degraded = True
             idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
+            idle_base = self._ai_idle_base_time()
             if (
                 self.state.ai_auto_active
                 and cur.status != "running"
-                and self.state.ai_last_updated_at > 0
-                and (now_m - self.state.ai_last_updated_at) >= idle_sec
+                and idle_base > 0
+                and (now_m - idle_base) >= idle_sec
             ):
                 self.state.ai_auto_active = False
                 self.state.ai_auto_suppressed = False
+                self._ai_idle_start_at = 0.0
+                self._clear_auto_trends_if_type(AiTrendsOverlay)
                 return True
             return degraded
 
-        self.state.set_ai_context(ctx, updated_at=now_m)
+        meaningful_change = (
+            ctx.status == "running"
+            or ctx.conversation_id != prev_ctx.conversation_id
+            or ctx.status != prev_ctx.status
+            or ctx.turn_count != prev_ctx.turn_count
+            or ctx.request_count != prev_ctx.request_count
+            or ctx.used_tokens != prev_ctx.used_tokens
+        )
+        upd_at = now_m if meaningful_change else (self.state.ai_last_updated_at or now_m)
+        self.state.set_ai_context(ctx, updated_at=upd_at)
         auto_enabled = bool(self.config.ai_hud.auto_switch)
         # Cold-start / unchanged complete sessions must not pop the HUD: only a
         # running session can activate takeover, while an already-active HUD
-        # keeps its normal 90s idle tail after finishing.
-        next_auto = auto_enabled and (ctx.status == "running" or prev_auto)
+        # keeps its idle tail after finishing.
+        next_auto = auto_enabled and (
+            ctx.status == "running"
+            or prev_auto
+            or (
+                bool(ctx.conversation_id)
+                and self._last_ai_conv_id == ctx.conversation_id
+                and ctx.status == "complete"
+                and ctx.turn_count > self._last_ai_turn_count > 0
+            )
+        )
         self.state.ai_auto_active = next_auto
         if not auto_enabled:
             self.state.ai_auto_suppressed = False
-        self._handle_ai_alerts(ctx)
+        elif self.state.ai_auto_suppressed and ctx.status == "running":
+            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
+            on_desk_home = active_page is not None and active_page.type == "desk_home"
+            new_conv = (
+                bool(ctx.conversation_id)
+                and bool(prev_ctx.conversation_id)
+                and ctx.conversation_id != prev_ctx.conversation_id
+            )
+            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
+            reentered_running = prev_ctx.status not in ("running", "stale")
+            if on_desk_home and (reentered_running or new_conv or new_turn):
+                self.state.ai_auto_suppressed = False
+                snap = self.state.return_snapshot
+                if snap is not None and not snap.media_auto_suppressed:
+                    self.state.media_auto_suppressed = False
+                self.state.clear_return_snapshot()
+        self._handle_ai_alerts(ctx, now_mono=now_m)
+
+        idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
+        idle_base = self._ai_idle_base_time()
+        if (
+            self.state.ai_auto_active
+            and ctx.status != "running"
+            and idle_base > 0
+            and (now_m - idle_base) >= idle_sec
+        ):
+            self.state.ai_auto_active = False
+            self.state.ai_auto_suppressed = False
+            self._ai_idle_start_at = 0.0
+            self._clear_auto_trends_if_type(AiTrendsOverlay)
 
         return (
-            next_auto != prev_auto
+            self.state.ai_auto_active != prev_auto
+            or self.state.ai_auto_suppressed != prev_suppressed
             or ctx.conversation_id != prev_ctx.conversation_id
             or ctx.status != prev_ctx.status
             or ctx.phase != prev_ctx.phase
@@ -745,10 +933,478 @@ class DisplayRuntime:
             or ctx.used_tokens != prev_ctx.used_tokens
             or ctx.completed != prev_ctx.completed
             or ctx.total != prev_ctx.total
+            or ctx.turn_count != prev_ctx.turn_count
             or ctx.recent_activity != prev_ctx.recent_activity
             or ctx.retry_count != prev_ctx.retry_count
             or ctx.active_subagents != prev_ctx.active_subagents
+            or (self.state.get_active_overlay() is not prev_overlay)
         )
+
+    def _is_agy_blocking_dsh_overlays(self) -> bool:
+        """Return True while AGY is actively running or showing an AGY overlay/trends card."""
+        ai_cfg = self.config.ai_hud
+        if (
+            ai_cfg.enabled
+            and ai_cfg.auto_switch
+            and self.state.ai_auto_active
+            and not self.state.ai_auto_suppressed
+            and self.state.get_ai_context().status == "running"
+        ):
+            return True
+        active_ov = self.state.get_active_overlay()
+        if isinstance(active_ov, AiTrendsOverlay):
+            return True
+        if isinstance(active_ov, NoticeOverlay) and (active_ov.notice_key or "").startswith("ai:"):
+            return True
+        return False
+
+    def _handle_dsh_alerts(self, ctx: DshContextState, now_mono: float | None = None) -> None:
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        dsh_cfg = self.config.dsh_hud
+        ai_cfg = self.config.ai_hud
+        if not (dsh_cfg.enabled and ai_cfg.auto_switch and dsh_cfg.auto_switch):
+            self._clear_notice_by_prefix("dsh:")
+            self._clear_auto_trends_if_type(DshTrendsOverlay)
+            self._dsh_idle_start_at = 0.0
+            self._last_dsh_session_id = ctx.session_id
+            self._last_dsh_status = ctx.status
+            self._last_dsh_phase = ctx.phase
+            self._last_dsh_turn_count = 0
+            self._last_dsh_waiting_sig = None
+            self._last_dsh_retry_count = 0
+            return
+
+        bot_mode = str(dsh_cfg.bot_mode or "deprioritize").strip().lower()
+        is_demoted_bot = bool(ctx.is_bot and bot_mode != "include")
+        agy_blocking = self._is_agy_blocking_dsh_overlays()
+
+        repo_short = (ctx.repo_label or "DSH").split(" · ")[0].strip() or "DSH"
+        meta_parts = [ctx.repo_label, ctx.model_badge, ctx.sandbox_mode]
+        meta_txt = " · ".join(p for p in meta_parts if p)
+
+        # 1. Waiting human decision alert (suppressed for demoted bots and while AGY is running/active)
+        is_waiting = ctx.status == "running" and ctx.phase == "waiting" and ctx.waiting is not None
+        wait_sig = (
+            (ctx.session_id, ctx.waiting.kind, ctx.waiting.tool_name, ctx.waiting.reason)
+            if (is_waiting and ctx.waiting is not None)
+            else None
+        )
+        if is_demoted_bot or agy_blocking:
+            self._clear_ai_notice_if_matching("dsh:waiting")
+            wait_sig = None
+        elif is_waiting and ctx.waiting is not None and dsh_cfg.alert_on_waiting:
+            if wait_sig != self._last_dsh_waiting_sig:
+                wait_sec = int(max(0.0, (ctx.phase_elapsed_ms or 0.0) / 1000.0))
+                w_kind = ctx.waiting.kind
+                w_tool = ctx.waiting.tool_name or "工具调用"
+                w_reason = ctx.waiting.reason
+                if w_kind == "question":
+                    level, sub_tag = "warn", "等你回答"
+                    title = "需要你的确认"
+                    body = w_reason or "DSH 正在等待你回答问题后继续执行。"
+                elif w_kind == "plan_review":
+                    level, sub_tag = "plan", "计划评审"
+                    title = "等待评审实施计划"
+                    body = w_reason or "DSH 已提交实施计划，等待你在端内审阅并批准执行。"
+                else:
+                    level, sub_tag = "warn", "权限审批"
+                    title = f"等待批准: {w_tool}"
+                    body = w_reason or "DSH 执行已暂停，等待你在端内点击允许或拒绝。"
+                self.state.show_notice(
+                    title=title,
+                    body=body,
+                    level=level,
+                    duration_sec=120.0,
+                    source_badge="DSH",
+                    sub_tag=sub_tag,
+                    right_value=f"{wait_sec}s",
+                    right_label="已等待",
+                    meta_text=meta_txt,
+                    show_progress_bar=False,
+                    notice_key="dsh:waiting",
+                )
+        elif self._last_dsh_phase == "waiting" and not is_waiting:
+            self._clear_ai_notice_if_matching("dsh:waiting")
+        self._last_dsh_waiting_sig = wait_sig
+
+        # 2. Retrying alert (suppressed for demoted bots and while AGY is running/active)
+        is_retrying = ctx.status == "running" and ctx.phase == "retrying"
+        if is_demoted_bot or agy_blocking:
+            self._clear_ai_notice_if_matching("dsh:retrying")
+            self._last_dsh_retry_count = 0
+        elif is_retrying and dsh_cfg.alert_on_retrying:
+            retry_n = max(1, ctx.retry_count)
+            if (
+                self._last_dsh_phase != "retrying"
+                or retry_n > self._last_dsh_retry_count
+                or ctx.session_id != self._last_dsh_session_id
+            ):
+                self._last_dsh_retry_count = retry_n
+                silent_sec = int(max(0.0, (ctx.silent_ms or ctx.phase_elapsed_ms or 0.0) / 1000.0))
+                retry_meta = " · ".join(p for p in [f"项目: {repo_short}", f"已重试 {retry_n} 次", ctx.model_badge] if p)
+                self.state.show_notice(
+                    title=ctx.retry_reason or "上游请求异常重试中",
+                    body="模型请求遇到临时异常或限流，DSH 正在自动退避重试，无需手动干预。",
+                    level="alert",
+                    duration_sec=60.0,
+                    source_badge=f"重试 #{retry_n}",
+                    sub_tag="异常监控",
+                    right_value=f"{silent_sec}s",
+                    right_label="静默",
+                    meta_text=retry_meta,
+                    show_progress_bar=False,
+                    notice_key="dsh:retrying",
+                )
+        else:
+            if self._last_dsh_phase == "retrying" and not is_retrying:
+                self._clear_ai_notice_if_matching("dsh:retrying")
+            self._last_dsh_retry_count = 0
+
+        if ctx.status == "running" and not is_demoted_bot:
+            self._dsh_idle_start_at = 0.0
+            self._clear_auto_trends_if_type(DshTrendsOverlay)
+
+        # 3. Task completion: 10s D4 trends -> 20s D2 bar summary (skipped for demoted bots & when AGY is active)
+        fast_turn_done = (
+            bool(ctx.session_id)
+            and self._last_dsh_session_id == ctx.session_id
+            and ctx.status == "complete"
+            and ctx.turn_count > self._last_dsh_turn_count > 0
+        )
+        finished_run = (
+            bool(ctx.session_id)
+            and self._last_dsh_session_id == ctx.session_id
+            and (
+                (self._last_dsh_status == "running" and ctx.status != "running")
+                or fast_turn_done
+            )
+        )
+        if is_demoted_bot:
+            self._dsh_idle_start_at = 0.0
+        elif finished_run and ctx.status == "complete":
+            if agy_blocking:
+                self._dsh_idle_start_at = now_m
+            else:
+                active_ov = self.state.get_active_overlay()
+                has_user_overlay = active_ov is not None and not (
+                    (isinstance(active_ov, NoticeOverlay) and (
+                        (active_ov.notice_key or "").startswith("dsh:")
+                        or (active_ov.notice_key or "") == "ai:task_done"
+                    ))
+                    or (isinstance(active_ov, (AiTrendsOverlay, DshTrendsOverlay)) and active_ov.auto_triggered)
+                )
+                if ai_cfg.auto_show_trends:
+                    if not self.state.dsh_auto_suppressed and not has_user_overlay:
+                        trends_dur = max(3.0, min(300.0, float(ai_cfg.auto_trends_duration_sec)))
+                        self._show_dsh_trends_from_context(ctx, duration_sec=trends_dur, auto_triggered=True)
+                        self._dsh_idle_start_at = now_m + trends_dur
+                    else:
+                        self._dsh_idle_start_at = now_m
+                else:
+                    self._dsh_idle_start_at = now_m
+                    if (
+                        dsh_cfg.alert_on_task_done
+                        and ctx.elapsed_ms is not None
+                        and ctx.elapsed_ms >= dsh_cfg.long_task_notify_sec * 1000.0
+                        and not has_user_overlay
+                    ):
+                        dur_txt = PageRenderer._format_duration_short(ctx.elapsed_ms)
+                        used_str = PageRenderer._format_tokens_short(ctx.used_tokens)
+                        max_str = PageRenderer._format_tokens_short(ctx.max_tokens) if ctx.max_tokens > 0 else "--"
+                        step_part = f"完成 {ctx.completed}/{ctx.total} 步 · " if ctx.total > 0 else f"{ctx.step_count} 步 · "
+                        split_part = ""
+                        if ctx.llm_ms + ctx.tool_ms > 0:
+                            split_part = (
+                                f"模型 {PageRenderer._format_duration_short(ctx.llm_ms)}"
+                                f" · 工具 {PageRenderer._format_duration_short(ctx.tool_ms)}"
+                            )
+                        if ctx.used_percent is not None:
+                            ctx_line = f"上下文 {ctx.used_percent:.1f}% ({used_str} / {max_str})"
+                        else:
+                            ctx_line = f"已用上下文 {used_str}"
+                        second_line = f"{split_part} · {ctx_line}".strip(" ·")
+                        body = f"{step_part}耗时 {dur_txt} · 调用工具 {ctx.tool_count} 次\n{second_line}"
+                        self.state.show_notice(
+                            title=ctx.title or "本轮 DSH 任务已完成",
+                            body=body,
+                            level="ok",
+                            duration_sec=5.0,
+                            source_badge="DSH 完成",
+                            sub_tag=repo_short,
+                            right_value="5s",
+                            right_label="后恢复",
+                            meta_text=f"DSH · {ctx.model_badge}".strip(" ·"),
+                            notice_key="dsh:task_done",
+                        )
+        elif finished_run:
+            self._dsh_idle_start_at = now_m
+
+        self._last_dsh_session_id = ctx.session_id
+        self._last_dsh_status = ctx.status
+        self._last_dsh_phase = ctx.phase
+        self._last_dsh_turn_count = int(ctx.turn_count)
+
+    def poll_dsh_context_once(self, now_mono: float | None = None, *, force: bool = False) -> bool:
+        """Poll local DeepSeek Harness (DSH) session logs independently from AGY."""
+        if not self.config.dsh_hud.enabled or self._dsh_collector is None:
+            return False
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        prev_ctx = self.state.get_dsh_context()
+        prev_auto = self.state.dsh_auto_active
+        prev_suppressed = self.state.dsh_auto_suppressed
+        prev_overlay = self.state.get_active_overlay()
+
+        bot_mode = str(self.config.dsh_hud.bot_mode or "deprioritize").strip().lower()
+        prev_was_demoted_bot = bool(prev_ctx.is_bot and bot_mode != "include")
+        nonbot_hold_sec = 0.0
+        if (
+            bool(prev_ctx.session_id)
+            and not prev_ctx.is_bot
+            and (prev_ctx.status == "running" or (prev_auto and not prev_suppressed))
+        ):
+            trends_s = float(self.config.ai_hud.auto_trends_duration_sec) if self.config.ai_hud.auto_show_trends else 0.0
+            nonbot_hold_sec = max(5.0, trends_s + float(self.config.ai_hud.idle_return_sec))
+
+        try:
+            ctx = self._dsh_collector.poll(
+                force=force,
+                now_mono=now_m,
+                nonbot_review_hold_sec=nonbot_hold_sec,
+            )
+        except Exception as exc:
+            _LOGGER.warning("DSH collector poll failed unexpectedly: %s", exc)
+            ctx = None
+
+        raw_streak = getattr(self._dsh_collector, "fail_streak", 0)
+        fail_streak = raw_streak if isinstance(raw_streak, int) else 0
+        raw_err = getattr(self._dsh_collector, "last_error", "")
+        last_err = raw_err if isinstance(raw_err, str) else ""
+        self.state.dsh_collector_ok = fail_streak < 3
+        self.state.dsh_last_error = last_err if fail_streak > 0 else ""
+
+        if ctx is None:
+            cur = prev_ctx
+            degraded = False
+            if fail_streak >= 3 and cur.status == "running":
+                self.state.set_dsh_context(
+                    replace(cur, status="stale"),
+                    updated_at=self.state.dsh_last_updated_at or now_m,
+                )
+                cur = self.state.get_dsh_context()
+                degraded = True
+            if self.state.dsh_auto_active and cur.status != "running" and prev_was_demoted_bot:
+                self.state.dsh_auto_active = False
+                self.state.dsh_auto_suppressed = False
+                self._dsh_idle_start_at = 0.0
+                self._clear_auto_trends_if_type(DshTrendsOverlay)
+                return True
+            idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
+            idle_base = self._dsh_idle_base_time()
+            if (
+                self.state.dsh_auto_active
+                and cur.status != "running"
+                and idle_base > 0
+                and (now_m - idle_base) >= idle_sec
+            ):
+                self.state.dsh_auto_active = False
+                self.state.dsh_auto_suppressed = False
+                self._dsh_idle_start_at = 0.0
+                self._clear_auto_trends_if_type(DshTrendsOverlay)
+                return True
+            return degraded
+
+        meaningful_change = (
+            ctx.status == "running"
+            or ctx.session_id != prev_ctx.session_id
+            or ctx.status != prev_ctx.status
+            or ctx.last_event_seq != prev_ctx.last_event_seq
+            or ctx.last_event_time_ms != prev_ctx.last_event_time_ms
+            or ctx.turn_count != prev_ctx.turn_count
+            or ctx.step_count != prev_ctx.step_count
+        )
+        upd_at = now_m if meaningful_change else (self.state.dsh_last_updated_at or now_m)
+        self.state.set_dsh_context(ctx, updated_at=upd_at)
+        auto_enabled = bool(self.config.ai_hud.auto_switch and self.config.dsh_hud.auto_switch)
+        is_demoted_bot = bool(ctx.is_bot and bot_mode != "include")
+        if ctx.status != "running" and (is_demoted_bot or prev_was_demoted_bot):
+            next_auto = False
+            self.state.dsh_auto_suppressed = False
+            self._dsh_idle_start_at = 0.0
+        else:
+            fast_turn_ok = (
+                (not is_demoted_bot)
+                and bool(ctx.session_id)
+                and self._last_dsh_session_id == ctx.session_id
+                and ctx.status == "complete"
+                and ctx.turn_count > self._last_dsh_turn_count > 0
+            )
+            next_auto = auto_enabled and (
+                ctx.status == "running"
+                or prev_auto
+                or fast_turn_ok
+            )
+        self.state.dsh_auto_active = next_auto
+        if not auto_enabled:
+            self.state.dsh_auto_suppressed = False
+        elif self.state.dsh_auto_suppressed and ctx.status == "running":
+            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
+            on_desk_home = active_page is not None and active_page.type == "desk_home"
+            new_sess = (
+                bool(ctx.session_id)
+                and bool(prev_ctx.session_id)
+                and ctx.session_id != prev_ctx.session_id
+            )
+            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
+            reentered_running = prev_ctx.status not in ("running", "stale")
+            if on_desk_home and (reentered_running or new_sess or new_turn):
+                self.state.dsh_auto_suppressed = False
+                snap = self.state.return_snapshot
+                if snap is not None and not snap.media_auto_suppressed:
+                    self.state.media_auto_suppressed = False
+                self.state.clear_return_snapshot()
+        self._handle_dsh_alerts(ctx, now_mono=now_m)
+
+        idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
+        idle_base = self._dsh_idle_base_time()
+        if (
+            self.state.dsh_auto_active
+            and ctx.status != "running"
+            and idle_base > 0
+            and (now_m - idle_base) >= idle_sec
+        ):
+            self.state.dsh_auto_active = False
+            self.state.dsh_auto_suppressed = False
+            self._dsh_idle_start_at = 0.0
+            self._clear_auto_trends_if_type(DshTrendsOverlay)
+
+        return (
+            self.state.dsh_auto_active != prev_auto
+            or self.state.dsh_auto_suppressed != prev_suppressed
+            or ctx.session_id != prev_ctx.session_id
+            or ctx.status != prev_ctx.status
+            or ctx.phase != prev_ctx.phase
+            or ctx.phase_detail != prev_ctx.phase_detail
+            or ctx.used_tokens != prev_ctx.used_tokens
+            or ctx.step_count != prev_ctx.step_count
+            or ctx.tool_count != prev_ctx.tool_count
+            or ctx.turn_count != prev_ctx.turn_count
+            or ctx.retry_count != prev_ctx.retry_count
+            or ctx.waiting != prev_ctx.waiting
+            or ctx.active_jobs != prev_ctx.active_jobs
+            or (self.state.get_active_overlay() is not prev_overlay)
+        )
+
+    def set_ai_hud_enabled(self, enabled: bool) -> None:
+        """Enable or disable AGY session collection independently without touching DSH."""
+        target_enabled = bool(enabled)
+        with self._ai_lifecycle_lock:
+            self.config.ai_hud.enabled = target_enabled
+            if not target_enabled:
+                self.state.clear_ai_context()
+                self.state.ai_auto_active = False
+                self.state.ai_auto_suppressed = False
+                self.state.ai_collector_ok = True
+                self.state.ai_last_error = ""
+                self._clear_notice_by_prefix("ai:")
+                self._clear_auto_trends_if_type(AiTrendsOverlay)
+                self._ai_idle_start_at = 0.0
+                self._last_ai_conv_id = ""
+                self._last_ai_status = ""
+                self._last_ai_phase = ""
+                self._last_ai_phase_detail = ""
+                self._last_ai_turn_count = 0
+                self._last_ai_retry_count = 0
+                self._last_ai_silent_alert_key = None
+            elif self.enable_ai_hud:
+                if self._ai_collector is None:
+                    self._ai_collector = AiContextCollector(self.config.ai_hud)
+                try:
+                    self.poll_ai_context_once(force=True)
+                except Exception as exc:
+                    _LOGGER.warning("Initial AGY poll on enable failed: %s", exc)
+                runtime_alive = self._thread is not None and self._thread.is_alive()
+                ai_alive = self._ai_thread is not None and self._ai_thread.is_alive()
+                if runtime_alive and not ai_alive:
+                    self._ai_thread = threading.Thread(
+                        target=self._ai_context_loop, name="turing-ai-loop", daemon=True
+                    )
+                    self._ai_thread.start()
+        if self.state.screen_on:
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        self.wake_loop()
+
+    def set_dsh_hud_enabled(self, enabled: bool) -> None:
+        """Enable or disable DSH session collection at runtime without touching AGY HUD."""
+        target_enabled = bool(enabled)
+        with self._dsh_lifecycle_lock:
+            self.config.dsh_hud.enabled = target_enabled
+            if not target_enabled:
+                self.state.clear_dsh_context()
+                self.state.dsh_auto_active = False
+                self.state.dsh_auto_suppressed = False
+                self.state.dsh_collector_ok = True
+                self.state.dsh_last_error = ""
+                self._clear_notice_by_prefix("dsh:")
+                self._clear_auto_trends_if_type(DshTrendsOverlay)
+                self._dsh_idle_start_at = 0.0
+                self._last_dsh_session_id = ""
+                self._last_dsh_status = ""
+                self._last_dsh_phase = ""
+                self._last_dsh_turn_count = 0
+                self._last_dsh_waiting_sig = None
+                self._last_dsh_retry_count = 0
+            elif self.enable_dsh_hud:
+                if self._dsh_collector is None:
+                    self._dsh_collector = DshContextCollector(self.config.dsh_hud)
+                try:
+                    self.poll_dsh_context_once(force=True)
+                except Exception as exc:
+                    _LOGGER.warning("Initial DSH poll on enable failed: %s", exc)
+                runtime_alive = self._thread is not None and self._thread.is_alive()
+                dsh_alive = self._dsh_thread is not None and self._dsh_thread.is_alive()
+                if runtime_alive and not dsh_alive:
+                    self._dsh_thread = threading.Thread(
+                        target=self._dsh_context_loop, name="turing-dsh-loop", daemon=True
+                    )
+                    self._dsh_thread.start()
+        if self.state.screen_on:
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        self.wake_loop()
+
+    def set_dsh_bot_mode(self, mode: str) -> None:
+        """Update DSH Bot handling mode (`deprioritize`, `ignore`, `include`) live at runtime."""
+        norm = str(mode or "deprioritize").strip().lower()
+        if norm not in ("deprioritize", "ignore", "include"):
+            norm = "deprioritize"
+        with self._dsh_lifecycle_lock:
+            self.config.dsh_hud.bot_mode = norm
+            if self._dsh_collector is not None:
+                self._dsh_collector._last_poll_sig = None
+            cur = self.state.get_dsh_context()
+            if norm == "ignore" and cur.is_bot:
+                self.state.clear_dsh_context()
+                self.state.dsh_auto_active = False
+                self.state.dsh_auto_suppressed = False
+                self._clear_notice_by_prefix("dsh:")
+                self._clear_auto_trends_if_type(DshTrendsOverlay)
+                self._dsh_idle_start_at = 0.0
+                self._last_dsh_session_id = ""
+                self._last_dsh_status = ""
+                self._last_dsh_phase = ""
+                self._last_dsh_turn_count = 0
+                self._last_dsh_waiting_sig = None
+                self._last_dsh_retry_count = 0
+            if self.config.dsh_hud.enabled and self.enable_dsh_hud and self._dsh_collector is not None:
+                try:
+                    self.poll_dsh_context_once(force=True)
+                except Exception as exc:
+                    _LOGGER.warning("DSH poll after bot_mode change failed: %s", exc)
+        if self.state.screen_on:
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        self.wake_loop()
 
     def start(self) -> None:
         """Connect hardware (best-effort), start MQTT & HA polling, and start render loop."""
@@ -768,6 +1424,7 @@ class DisplayRuntime:
         self.poll_ha_events_once()
         self.poll_media_once()
         self.poll_ai_context_once()
+        self.poll_dsh_context_once()
         self._present_thread = threading.Thread(
             target=self._present_loop, name="turing-hw-presenter", daemon=True
         )
@@ -778,9 +1435,18 @@ class DisplayRuntime:
         if self._media_collector is not None:
             self._media_thread = threading.Thread(target=self._media_loop, name="turing-media-loop", daemon=True)
             self._media_thread.start()
-        if self._ai_collector is not None:
-            self._ai_thread = threading.Thread(target=self._ai_context_loop, name="turing-ai-loop", daemon=True)
-            self._ai_thread.start()
+        if self._ai_collector is not None and self.config.ai_hud.enabled:
+            with self._ai_lifecycle_lock:
+                if self._ai_thread is None or not self._ai_thread.is_alive():
+                    self._ai_thread = threading.Thread(target=self._ai_context_loop, name="turing-ai-loop", daemon=True)
+                    self._ai_thread.start()
+        if self._dsh_collector is not None and self.config.dsh_hud.enabled:
+            with self._dsh_lifecycle_lock:
+                if self._dsh_thread is None or not self._dsh_thread.is_alive():
+                    self._dsh_thread = threading.Thread(
+                        target=self._dsh_context_loop, name="turing-dsh-loop", daemon=True
+                    )
+                    self._dsh_thread.start()
         if self._sleep_watcher is not None:
             self._sleep_watcher.start()
 
@@ -801,11 +1467,14 @@ class DisplayRuntime:
             self._media_thread.join(timeout=2.0)
         if self._ai_thread is not None and self._ai_thread.is_alive():
             self._ai_thread.join(timeout=2.0)
+        if self._dsh_thread is not None and self._dsh_thread.is_alive():
+            self._dsh_thread.join(timeout=2.0)
         if self._present_thread is not None and self._present_thread.is_alive():
             self._present_thread.join(timeout=3.0)
         self._thread = None
         self._media_thread = None
         self._ai_thread = None
+        self._dsh_thread = None
         self._present_thread = None
         if self._media_collector is not None and hasattr(self._media_collector, "close"):
             try:
@@ -831,18 +1500,36 @@ class DisplayRuntime:
             self._stop_event.wait(interval)
 
     def _ai_context_loop(self) -> None:
-        active_interval = max(0.5, float(self.config.ai_hud.poll_interval_sec))
         while not self._stop_event.is_set():
+            with self._ai_lifecycle_lock:
+                if not self.config.ai_hud.enabled or self._ai_collector is None:
+                    self._ai_thread = None
+                    return
             if not self.state.screen_on:
                 self._power_on_event.wait(timeout=30.0)
                 continue
             if self.poll_ai_context_once():
                 self.wake_loop()
+            active_interval = max(0.5, float(self.config.ai_hud.poll_interval_sec))
             sleep_sec = (
                 active_interval
                 if self.state.get_ai_context().status == "running"
-                else max(active_interval, 10.0)
+                else max(active_interval, 3.0)
             )
+            self._stop_event.wait(sleep_sec)
+
+    def _dsh_context_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._dsh_lifecycle_lock:
+                if not self.config.dsh_hud.enabled or self._dsh_collector is None:
+                    self._dsh_thread = None
+                    return
+            if not self.state.screen_on:
+                self._power_on_event.wait(timeout=30.0)
+                continue
+            if self.poll_dsh_context_once():
+                self.wake_loop()
+            sleep_sec = max(0.5, float(self.config.dsh_hud.poll_interval_sec))
             self._stop_event.wait(sleep_sec)
 
     def _run_loop(self) -> None:
@@ -872,13 +1559,29 @@ class DisplayRuntime:
                         self.state.media_auto_suppressed = False
             if self.state.ai_auto_active:
                 ai_ctx = self.state.get_ai_context()
+                ai_base = self._ai_idle_base_time()
                 if (
                     ai_ctx.status != "running"
-                    and self.state.ai_last_updated_at > 0
-                    and (t0 - self.state.ai_last_updated_at) >= self.config.ai_hud.idle_return_sec
+                    and ai_base > 0
+                    and (t0 - ai_base) >= self.config.ai_hud.idle_return_sec
                 ):
                     self.state.ai_auto_active = False
                     self.state.ai_auto_suppressed = False
+                    self._ai_idle_start_at = 0.0
+                    self._clear_auto_trends_if_type(AiTrendsOverlay)
+            if self.state.dsh_auto_active:
+                dsh_ctx = self.state.get_dsh_context()
+                dsh_base = self._dsh_idle_base_time()
+                if (
+                    dsh_ctx.status != "running"
+                    and dsh_base > 0
+                    and (t0 - dsh_base) >= self.config.ai_hud.idle_return_sec
+                ):
+                    self.state.dsh_auto_active = False
+                    self.state.dsh_auto_suppressed = False
+                    self._dsh_idle_start_at = 0.0
+                    self._clear_auto_trends_if_type(DshTrendsOverlay)
+            self.maybe_expire_peek(now_mono=t0)
             if self.state.screen_on:
                 try:
                     self.render_once(
@@ -900,19 +1603,13 @@ class DisplayRuntime:
             else:
                 media = self.state.get_media()
                 active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
-                showing_ai_hud = (
-                    active_page.type == "ai_hud"
-                    or (
-                        active_page.type == "desk_home"
-                        and self.config.ai_hud.enabled
-                        and self.config.ai_hud.auto_switch
-                        and self.state.ai_auto_active
-                        and not self.state.ai_auto_suppressed
-                    )
-                )
+                hud_src = self.renderer._resolve_active_hud_source(self.state) if active_page.type == "desk_home" else None
+                showing_ai_hud = active_page.type == "ai_hud" or hud_src == "agy"
+                showing_dsh_hud = active_page.type == "dsh_hud" or hud_src == "dsh"
                 showing_playing_music = media.is_playing and (
                     active_page.type == "now_playing"
                     or showing_ai_hud
+                    or showing_dsh_hud
                     or (
                         active_page.type == "desk_home"
                         and self.state.media_auto_active
@@ -926,6 +1623,9 @@ class DisplayRuntime:
                 if showing_ai_hud and self.state.get_ai_context().status == "running":
                     ai_wait = max(0.2, float(self.config.ai_hud.poll_interval_sec) - elapsed)
                     wait = min(wait, ai_wait)
+                if showing_dsh_hud and self.state.get_dsh_context().status == "running":
+                    dsh_wait = max(0.2, float(self.config.dsh_hud.poll_interval_sec) - elapsed)
+                    wait = min(wait, dsh_wait)
             if self.state.media_auto_active:
                 media = self.state.get_media()
                 if not media.is_playing and media.stopped_at is not None:
@@ -933,12 +1633,25 @@ class DisplayRuntime:
                     wait = min(wait, max(0.05, rem_media + 0.05))
             if self.state.ai_auto_active:
                 ai_ctx = self.state.get_ai_context()
-                if ai_ctx.status != "running" and self.state.ai_last_updated_at > 0:
+                ai_base = self._ai_idle_base_time()
+                if ai_ctx.status != "running" and ai_base > 0:
                     rem_ai = max(
                         0.0,
-                        self.config.ai_hud.idle_return_sec - (time.monotonic() - self.state.ai_last_updated_at),
+                        self.config.ai_hud.idle_return_sec - (time.monotonic() - ai_base),
                     )
                     wait = min(wait, max(0.05, rem_ai + 0.05))
+            if self.state.dsh_auto_active:
+                dsh_ctx = self.state.get_dsh_context()
+                dsh_base = self._dsh_idle_base_time()
+                if dsh_ctx.status != "running" and dsh_base > 0:
+                    rem_dsh = max(
+                        0.0,
+                        self.config.ai_hud.idle_return_sec - (time.monotonic() - dsh_base),
+                    )
+                    wait = min(wait, max(0.05, rem_dsh + 0.05))
+            rem_peek = self.state.get_peek_remaining_sec()
+            if rem_peek is not None:
+                wait = min(wait, max(0.05, rem_peek + 0.05))
             if not self.state.screen_on:
                 wait = max(wait, 30.0)
             self._wake_event.wait(timeout=wait)
@@ -950,12 +1663,7 @@ class DisplayRuntime:
             return False
         active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
         if active_page.type == "desk_home":
-            if (
-                self.config.ai_hud.enabled
-                and self.config.ai_hud.auto_switch
-                and self.state.ai_auto_active
-                and not self.state.ai_auto_suppressed
-            ):
+            if self.renderer._resolve_active_hud_source(self.state) is not None:
                 return False
             if self.state.media_auto_active and not self.state.media_auto_suppressed and self.config.media.auto_switch:
                 return False
@@ -1038,10 +1746,18 @@ class DisplayRuntime:
 
     def _sync_ai_suppression_for_page(self, page_id: str) -> None:
         page_cfg = self.renderer._pages_by_id.get(page_id)
-        if page_cfg is not None and page_cfg.type in ("desk_home", "ai_hud"):
+        if page_cfg is not None and page_cfg.type == "desk_home":
             self.state.ai_auto_suppressed = False
+            self.state.dsh_auto_suppressed = False
+        elif page_cfg is not None and page_cfg.type == "ai_hud":
+            self.state.ai_auto_suppressed = False
+            self.state.dsh_auto_suppressed = True
+        elif page_cfg is not None and page_cfg.type == "dsh_hud":
+            self.state.ai_auto_suppressed = True
+            self.state.dsh_auto_suppressed = False
         else:
             self.state.ai_auto_suppressed = True
+            self.state.dsh_auto_suppressed = True
 
     def _is_cleanly_showing_page(self, page_id: str) -> bool:
         if self.state.get_active_overlay() is not None:
@@ -1050,18 +1766,13 @@ class DisplayRuntime:
             return False
         page_cfg = self.renderer._pages_by_id.get(page_id)
         if page_cfg is not None and page_cfg.type == "desk_home":
-            ai_covers = (
-                self.config.ai_hud.enabled
-                and self.config.ai_hud.auto_switch
-                and self.state.ai_auto_active
-                and not self.state.ai_auto_suppressed
-            )
+            hud_covers = self.renderer._resolve_active_hud_source(self.state) is not None
             media_covers = (
                 self.config.media.auto_switch
                 and self.state.media_auto_active
                 and not self.state.media_auto_suppressed
             )
-            if ai_covers or media_covers:
+            if hud_covers or media_covers:
                 return False
         return True
 
@@ -1080,6 +1791,7 @@ class DisplayRuntime:
         res = self.state.next_page()
         self.state.clear_overlay()
         self.state.clear_return_snapshot()
+        self.state.media_auto_suppressed = False
         self._sync_ai_suppression_for_page(res)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
@@ -1096,7 +1808,24 @@ class DisplayRuntime:
             idx = 0
         return self.set_page(ids[(idx - 1) % len(ids)])
 
-    def toggle_page(self, page_a: str = "desk_home", page_b: str = "event_feed") -> str:
+    def maybe_expire_peek(self, now_mono: float | None = None) -> bool:
+        """Auto-restore an expired temporary desk_home peek snapshot."""
+        rem = self.state.get_peek_remaining_sec(now_mono=now_mono)
+        if rem is None or rem > 0.0:
+            return False
+        restored = self.state.restore_return_snapshot()
+        if restored is None:
+            return False
+        self._notify_state_listeners()
+        return True
+
+    def toggle_page(
+        self,
+        page_a: str = "desk_home",
+        page_b: str = "event_feed",
+        *,
+        now_mono: float | None = None,
+    ) -> str:
         """Peek into page_b and restore the exact prior view (including unexpired overlay / music / AI HUD) on second press."""
         if page_a not in self.state.page_ids:
             raise ValueError(f"Unknown page id: {page_a}")
@@ -1104,6 +1833,8 @@ class DisplayRuntime:
             raise ValueError(f"Unknown page id: {page_b}")
 
         target = page_b
+        target_cfg = self.renderer._pages_by_id.get(target)
+        current_cfg = self.renderer._pages_by_id.get(self.state.active_page_id)
         cleanly_on_target = self._is_cleanly_showing_page(target)
 
         # Second press on the active peek target -> restore original snapshot (1A: expired overlays drop naturally)
@@ -1119,16 +1850,25 @@ class DisplayRuntime:
             self.wake_loop()
             return res
 
+        # Returning to desk_home from another page resets cleanly to automatic mode without locking
+        if (
+            target_cfg is not None
+            and target_cfg.type == "desk_home"
+            and (current_cfg is None or current_cfg.type != "desk_home")
+        ):
+            return self.set_page(target)
+
         # Not cleanly showing target -> capture initial snapshot (2A: single-layer) and peek into target
         if not cleanly_on_target:
-            self.state.capture_return_snapshot(target)
+            ttl = self.desk_home_peek_timeout_sec if (target_cfg is not None and target_cfg.type == "desk_home") else None
+            self.state.capture_return_snapshot(target, ttl_sec=ttl, now_mono=now_mono)
             self.state.clear_overlay()
             res = self.state.set_page(target)
-            target_cfg = self.renderer._pages_by_id.get(target)
             if target_cfg is not None and target_cfg.type == "desk_home":
                 # Force raw desk_home view by temporarily suppressing auto-takeovers
                 self.state.media_auto_suppressed = True
                 self.state.ai_auto_suppressed = True
+                self.state.dsh_auto_suppressed = True
             else:
                 self.state.media_auto_suppressed = False
                 self._sync_ai_suppression_for_page(res)
@@ -1355,7 +2095,13 @@ class DisplayRuntime:
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
 
-    def clear_overlay(self) -> None:
+    def clear_overlay(self, *, now_mono: float | None = None) -> None:
+        active = self.state.get_active_overlay()
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        if isinstance(active, AiTrendsOverlay) and active.auto_triggered and self._ai_idle_start_at > 0:
+            self._ai_idle_start_at = min(self._ai_idle_start_at, now_m)
+        elif isinstance(active, DshTrendsOverlay) and active.auto_triggered and self._dsh_idle_start_at > 0:
+            self._dsh_idle_start_at = min(self._dsh_idle_start_at, now_m)
         self.state.clear_overlay()
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
@@ -1443,7 +2189,7 @@ class DisplayRuntime:
                 end_ts = time.time()
                 start_ts = end_ts - clamped_hours * 3600.0
 
-                default_colors = ("#FBBF24", "#38BDF8", "#34D399")
+                default_colors = ("#38BDF8", "#2DD4BF", "#A78BFA")
                 chart_series: list[ChartSeries] = []
                 for idx, spec in enumerate(specs):
                     eid = str(spec["entity_id"]).strip()
@@ -1703,20 +2449,7 @@ class DisplayRuntime:
                 pass
 
         ai = self.state.get_ai_context()
-        avg_ttft_sec = round(ai.avg_ttft_ms / 1000.0, 1) if ai.avg_ttft_ms is not None else None
-        elapsed_text = PageRenderer._format_elapsed_mmss(ai.elapsed_ms)
-        self.state.show_ai_trends(
-            model_badge=ai.model_badge,
-            request_count=ai.request_count,
-            elapsed_text=elapsed_text,
-            latest_tps=ai.latest_tps,
-            avg_ttft_sec=avg_ttft_sec,
-            cache_hit_percent=ai.cache_hit_percent,
-            thinking_percent=ai.thinking_ratio_percent,
-            context_history=ai.context_history,
-            max_tokens=ai.max_tokens,
-            duration_sec=clamped_duration,
-        )
+        self._show_ai_trends_from_context(ai, duration_sec=clamped_duration, auto_triggered=False)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
         return {
@@ -1726,13 +2459,38 @@ class DisplayRuntime:
             "turns": len(ai.context_history),
         }
 
+    def show_dsh_trends(self, duration_sec: float = 30.0, toggle: bool = True) -> dict[str, object]:
+        """Display DSH D4 session health, LLM-vs-tool split, and context growth overlay; repeat call toggles off."""
+        clamped_duration = max(3.0, min(300.0, float(duration_sec)))
+        if toggle and isinstance(self.state.get_active_overlay(), DshTrendsOverlay):
+            self.clear_overlay()
+            return {"ok": True, "action": "cleared"}
+
+        if self._dsh_collector is not None and self.config.dsh_hud.enabled:
+            try:
+                self.poll_dsh_context_once(force=True)
+            except Exception:
+                pass
+
+        dsh = self.state.get_dsh_context()
+        self._show_dsh_trends_from_context(dsh, duration_sec=clamped_duration, auto_triggered=False)
+        self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self.wake_loop()
+        return {
+            "ok": True,
+            "action": "shown",
+            "step_count": dsh.step_count,
+            "turns": len(dsh.context_history),
+        }
+
     def cycle_ai_view(self, duration_sec: float = 30.0) -> dict[str, object]:
-        """Cycle AI views: AI HUD (A1/A2) -> AI Trends (Demo 8) -> desk_home/now_playing -> AI HUD."""
+        """Cycle AI views: AI/DSH HUD -> Trends Overlay -> desk_home/now_playing -> AI/DSH HUD."""
         active_ov = self.state.get_active_overlay()
-        if isinstance(active_ov, AiTrendsOverlay):
+        if isinstance(active_ov, (AiTrendsOverlay, DshTrendsOverlay)):
             self.state.clear_overlay()
             self.state.clear_return_snapshot()
             self.state.ai_auto_suppressed = True
+            self.state.dsh_auto_suppressed = True
             self.state.media_auto_suppressed = False
             if "desk_home" in self.state.page_ids:
                 self.state.set_page("desk_home")
@@ -1745,19 +2503,25 @@ class DisplayRuntime:
                 "view": view,
                 "active_page_id": self.state.active_page_id,
                 "ai_auto_suppressed": True,
+                "dsh_auto_suppressed": True,
             }
 
         active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
-        showing_ai_hud = active_ov is None and (
-            active_page.type == "ai_hud"
-            or (
-                active_page.type == "desk_home"
-                and self.config.ai_hud.enabled
-                and self.config.ai_hud.auto_switch
-                and self.state.ai_auto_active
-                and not self.state.ai_auto_suppressed
-            )
+        hud_src = (
+            self.renderer._resolve_active_hud_source(self.state)
+            if (active_ov is None and active_page.type == "desk_home")
+            else None
         )
+        showing_dsh_hud = active_ov is None and (active_page.type == "dsh_hud" or hud_src == "dsh")
+        showing_ai_hud = active_ov is None and (active_page.type == "ai_hud" or hud_src == "agy")
+        if showing_dsh_hud:
+            res = self.show_dsh_trends(duration_sec=duration_sec, toggle=False)
+            return {
+                "ok": True,
+                "view": "dsh_trends",
+                "step_count": res.get("step_count", 0),
+                "turns": res.get("turns", 0),
+            }
         if showing_ai_hud:
             res = self.show_ai_trends(duration_sec=duration_sec, toggle=False)
             return {
@@ -1769,6 +2533,35 @@ class DisplayRuntime:
 
         self.state.clear_overlay()
         self.state.clear_return_snapshot()
+        use_dsh = bool(self.config.dsh_hud.enabled and not self.config.ai_hud.enabled)
+        if use_dsh:
+            if self._dsh_collector is not None:
+                try:
+                    self.poll_dsh_context_once(force=True)
+                except Exception:
+                    pass
+            self.state.dsh_auto_suppressed = False
+            self.state.dsh_auto_active = True
+            self._dsh_idle_start_at = 0.0
+            self.state.dsh_last_updated_at = time.monotonic()
+            if active_page.type != "dsh_hud":
+                if self.config.ai_hud.auto_switch and self.config.dsh_hud.auto_switch and "desk_home" in self.state.page_ids:
+                    self.state.set_page("desk_home")
+                else:
+                    dsh_page = next((p.id for p in self.config.pages if p.type == "dsh_hud"), None)
+                    if dsh_page is not None:
+                        self.state.set_page(dsh_page)
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+            self._notify_state_listeners()
+            self.wake_loop()
+            return {
+                "ok": True,
+                "view": "dsh_hud",
+                "active_page_id": self.state.active_page_id,
+                "dsh_auto_active": True,
+                "dsh_auto_suppressed": False,
+            }
+
         if self._ai_collector is not None:
             try:
                 self.poll_ai_context_once(force=True)
@@ -1776,6 +2569,7 @@ class DisplayRuntime:
                 pass
         self.state.ai_auto_suppressed = False
         self.state.ai_auto_active = True
+        self._ai_idle_start_at = 0.0
         self.state.ai_last_updated_at = time.monotonic()
 
         if active_page.type != "ai_hud":

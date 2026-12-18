@@ -24,7 +24,7 @@ Cross-platform Python driver (`macOS` / `Windows` / `Linux`), Home Assistant sma
 - **Interactive Overlays (Charts, Camera Snapshots, Dynamic Cards)**: Up to 3-series dual-Y-axis history charts preserving exact caller colors (`phosphor`, `inverted`, and `dark` palettes), live camera snapshots (with optional event-triggered auto-overlay, `camera.auto_overlay`), AI-rendered KPI cards, and full-screen alerts with repeat-press toggle-off.
 - **Native MCP Server (`/mcp` & `stdio`)**: Built-in Streamable HTTP MCP endpoint at `http://127.0.0.1:8765/mcp` exposing **14 `screen_*` tools** (including `screen_get_preview` returning screenshots so multimodal AI agents can visually verify the display, and `screen_show_ai_trends` for AI session health curves).
 - **Stream Deck Silent Control (`/api/sd/*`)**: Background HTTP GET endpoints designed for Elgato Stream Deck's native Website action (`openInBrowser: false`) for instant, windowless page toggling, brightness, chart theme switching, and overlays — plus best-effort USB auto-recovery when a power-cycled Stream Deck hangs (manual fallback: `scripts/reset_streamdeck_usb.py`).
-- **Web Settings Console (`/settings`)**: Browser UI to adjust brightness, iPad kiosk on/off, Stream Deck auto-wake, fast `TO_BLACK` patch, media & camera auto-overlay, AI HUD auto-switch, and notice/media durations — changes persist back to `config.yaml` via `/api/settings`.
+- **Web Settings Console (`/settings`)**: Browser UI to adjust brightness, iPad kiosk on/off, Stream Deck auto-wake, fast `TO_BLACK` patch, media & camera auto-overlay, AI HUD auto-switch (with independent AGY / DSH toggles, DSH Bot mode selector `deprioritize` / `ignore` / `include`, and post-task auto-trends toggle/duration), and notice/media durations — changes persist back to `config.yaml` via `/api/settings`.
 - **Platform-Adaptive System Metrics**: Consistent cross-platform CPU% (`psutil.cpu_percent`) and OS-aware memory sampling (macOS `vm_stat` matching Activity Monitor, Windows `psutil` matching Task Manager, Linux/Raspberry Pi `MemAvailable` excluding reclaimable cache).
 - **Optional macOS Desktop Enhancements**: Display/system sleep sync (full-frame pure-black clear before backlight off), `MediaRemote` system media playback & cover art auto-switch, and a native Swift menu-bar launcher (`/Applications/Turing Screen.app`).
 
@@ -122,6 +122,7 @@ Copy [config/config.example.yaml](config/config.example.yaml) to `config.yaml` (
 - Optional per-entity `label:` overrides take priority over HA's `friendly_name`.
 - Customize page order, weather bindings, and default theme (`phosphor`, `inverted`, `dark`) in `config.yaml` or [config/default_pages.yaml](config/default_pages.yaml).
 - **Optional Zero-Token AI HUD (`ai_hud.enabled: true`)**: Monitors local Antigravity session status, context breakdown, and waiting/retry alerts with zero LLM tokens. Requires Node.js (`ai_hud.node_path`, e.g., `"node"` or full binary path on macOS/Windows/Linux) and the `agy-powertools` plugin's `session-parser.mjs` (`ai_hud.powertools_parser_path`).
+- **Optional Zero-Token DSH HUD (`dsh_hud.enabled: true`)**: Incrementally decodes `~/.dsh/sessions/*.jsonl.zstd` with zero tokens (`D1–D4` views, Indigo-Teal palette), shares `ai_hud.idle_return_sec` (`20s`) & `10s` post-task auto-trends -> `20s` bar summary lifecycle, and enforces the 6-layer priority hierarchy (`AGY > DSH non-bot > owner/main-task DSH Bot` while hiding cron automations, shared teammate chats, and external bots under default `bot_mode: "deprioritize"`). See [docs/DSH_HUD_DESIGN.md](docs/DSH_HUD_DESIGN.md).
 
 ---
 
@@ -169,7 +170,7 @@ Bind Elgato Stream Deck's built-in **Website** action with **GET request in back
 - **Power & Brightness**: `GET .../api/sd/power/{on|off|toggle}` and `GET .../api/sd/brightness/{up|down|0..100}`
 - **Chart Theme Toggle**: `GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
 - **Charts & Cameras**: `GET .../api/sd/chart/ha?entity_id=...&hours=24`, `GET .../api/sd/camera/ha?entity_id=...`, `GET .../api/sd/camera/door` (one-tap front-door snapshot using `camera.entity_id`, repeat to close)
-- **AI HUD Cycle & Trends**: `GET .../api/sd/ai/cycle`, `GET .../api/sd/ai/trends?duration_sec=30&toggle=true`
+- **AI & DSH HUD Cycle / Trends**: `GET .../api/sd/ai/cycle`, `GET .../api/sd/ai/trends?duration_sec=30&toggle=true`, `GET .../api/sd/dsh/trends?duration_sec=30&toggle=true`, `GET .../api/dsh/state`
 - **Overlays**: `GET .../api/sd/notify?title=...&body=...&level=warn&duration_sec=15`, `GET .../api/sd/card/status`, `GET .../api/sd/overlay/clear`
 
 ### 3. HTTP JSON & MQTT Notifications

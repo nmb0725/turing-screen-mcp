@@ -6,7 +6,7 @@ from datetime import datetime
 import math
 import time
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from ..state import (
     AiContextState,
@@ -15,6 +15,8 @@ from ..state import (
     AppState,
     CardOverlay,
     ChartOverlay,
+    DshContextState,
+    DshTrendsOverlay,
     ImageOverlay,
     NoticeOverlay,
 )
@@ -115,12 +117,138 @@ def _truncate_text_to_width(draw: ImageDraw.ImageDraw, text: str, font, max_widt
     return best or ell
 
 
+def _truncate_middle_to_width(draw: ImageDraw.ImageDraw, text: str, font, max_width: float) -> str:
+    """Truncate text cleanly with a middle ellipsis so prefixes and suffixes stay recognizable."""
+    raw = str(text or "")
+    if max_width <= 0 or not raw:
+        return ""
+    if text_size(draw, raw, font)[0] <= max_width:
+        return raw
+    ell = "…"
+    if text_size(draw, ell, font)[0] >= max_width:
+        return ell
+    best = ell
+    lo, hi = 1, max(1, len(raw) - 1)
+    while lo <= hi:
+        keep = (lo + hi) // 2
+        left_n = (keep + 1) // 2
+        right_n = keep // 2
+        cand = raw[:left_n] + ell + (raw[-right_n:] if right_n > 0 else "")
+        if text_size(draw, cand, font)[0] <= max_width:
+            best = cand
+            lo = keep + 1
+        else:
+            hi = keep - 1
+    return best
+
+
 class PageRenderer:
     """Renders active dashboard pages or temporary overlays into 480x320 / 320x480 RGB images."""
+
+    _DSH_BRAND = "#7C8CFF"
+    _DSH_BRAND_SOFT = "#A5B4FC"
+    _DSH_TOOL_TIME = "#2DD4BF"
+    _DSH_OK = "#34D399"
+    _DSH_WARN = "#FBBF24"
+    _DSH_DANGER = "#F87171"
+    _DSH_COMPLETE_ICON = "#64748B"
+    _DSH_COMPLETE_TEXT = "#94A3B8"
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._pages_by_id: dict[str, PageConfig] = {p.id: p for p in config.pages}
+        self._hud_last_source: str | None = None
+        self._hud_source_switched_at: float = 0.0
+        self._hud_hold_sec: float = 6.0
+
+    def _resolve_active_hud_source(self, state: AppState) -> str | None:
+        """Select active HUD source enforcing AGY > DSH non-bot > L3 Bot (with review tie hysteresis)."""
+        if not self.config.ai_hud.auto_switch:
+            self._hud_last_source = None
+            return None
+        agy_ready = bool(self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed)
+        dsh_ready = bool(
+            self.config.dsh_hud.enabled
+            and self.config.dsh_hud.auto_switch
+            and state.dsh_auto_active
+            and not state.dsh_auto_suppressed
+        )
+        if not agy_ready and not dsh_ready:
+            self._hud_last_source = None
+            return None
+
+        now_m = time.monotonic()
+        if dsh_ready and not agy_ready:
+            target = "dsh"
+        elif agy_ready and not dsh_ready:
+            target = "agy"
+        else:
+            ai = state.get_ai_context()
+            dsh = state.get_dsh_context()
+            bot_mode = str(getattr(self.config.dsh_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
+            dsh_is_demoted_bot = bool(dsh.is_bot and bot_mode != "include")
+
+            a_st = (ai.status or "").lower()
+            a_ph = (ai.phase or "").lower()
+            if a_st == "running" and a_ph == "waiting":
+                a_tier = 6
+            elif a_st == "running":
+                a_tier = 5
+            else:
+                a_tier = 2
+
+            d_st = (dsh.status or "").lower()
+            d_ph = (dsh.phase or "").lower()
+            if dsh_is_demoted_bot:
+                d_tier = 1 if d_st == "running" else 0
+            else:
+                if d_st == "running" and d_ph == "waiting":
+                    d_tier = 4
+                elif d_st == "running":
+                    d_tier = 3
+                else:
+                    d_tier = 2
+
+            if a_tier != d_tier:
+                target = "agy" if a_tier > d_tier else "dsh"
+            else:
+                a_upd = float(state.ai_last_updated_at or 0.0)
+                d_upd = float(state.dsh_last_updated_at or 0.0)
+                natural = "agy" if a_upd >= d_upd else "dsh"
+                if (
+                    self._hud_last_source in ("agy", "dsh")
+                    and (now_m - self._hud_source_switched_at) < self._hud_hold_sec
+                ):
+                    target = self._hud_last_source
+                else:
+                    target = natural
+
+        if target != self._hud_last_source:
+            self._hud_last_source = target
+            self._hud_source_switched_at = now_m
+        return target
+
+    def _other_hud_waiting_label(self, state: AppState, active_source: str) -> str | None:
+        """Return a short cue when the non-displayed primary HUD source is concurrently waiting for input."""
+        if not self.config.ai_hud.auto_switch:
+            return None
+        if active_source == "dsh" and self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed:
+            ai = state.get_ai_context()
+            if ai.status == "running" and ai.phase == "waiting":
+                return "AGY 等待中"
+        if (
+            active_source == "agy"
+            and self.config.dsh_hud.enabled
+            and self.config.dsh_hud.auto_switch
+            and state.dsh_auto_active
+            and not state.dsh_auto_suppressed
+        ):
+            dsh = state.get_dsh_context()
+            bot_mode = str(getattr(self.config.dsh_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
+            dsh_is_demoted_bot = bool(dsh.is_bot and bot_mode != "include")
+            if not dsh_is_demoted_bot and dsh.status == "running" and dsh.phase == "waiting":
+                return "DSH 等待中"
+        return None
 
     def render(self, state: AppState, now: datetime | None = None) -> Image.Image:
         dt = now or datetime.now()
@@ -142,21 +270,23 @@ class PageRenderer:
             )
         if isinstance(overlay, AiTrendsOverlay):
             return self._render_ai_trends_overlay(overlay, width, height)
+        if isinstance(overlay, DshTrendsOverlay):
+            return self._render_dsh_trends_overlay(overlay, width, height)
 
         page = self._pages_by_id.get(state.active_page_id) or self.config.pages[0]
         if page.type == "desk_home":
-            if (
-                self.config.ai_hud.enabled
-                and self.config.ai_hud.auto_switch
-                and state.ai_auto_active
-                and not state.ai_auto_suppressed
-            ):
+            hud_src = self._resolve_active_hud_source(state)
+            if hud_src == "dsh":
+                return self._render_dsh_hud_page(page, state, dt, width, height)
+            if hud_src == "agy":
                 return self._render_ai_hud_page(page, state, dt, width, height)
             if state.media_auto_active and not state.media_auto_suppressed and self.config.media.auto_switch:
                 return self._render_now_playing_page(page, state, dt, width, height)
             return self._render_desk_home_page(page, state, dt, width, height)
         if page.type == "ai_hud":
             return self._render_ai_hud_page(page, state, dt, width, height)
+        if page.type == "dsh_hud":
+            return self._render_dsh_hud_page(page, state, dt, width, height)
         if page.type == "event_feed":
             return self._render_event_feed_page(page, state, dt, width, height)
         if page.type == "now_playing":
@@ -229,7 +359,7 @@ class PageRenderer:
         # Bottom-left sparkline card
         draw_card(draw, (12, 204, 256, 308), theme)
         font_sm = get_font(12, bold=True)
-        font_xs = get_font(11, bold=False)
+        font_xs = get_font(13, bold=False)
         draw.text((22, 212), "CPU 趋势", font=font_sm, fill=parse_color(theme.text_muted))
         cur_txt = f"{m.cpu_percent:.1f}%"
         cw, _ = text_size(draw, cur_txt, font_sm)
@@ -352,14 +482,14 @@ class PageRenderer:
         pc1_cpu = state.get_sensor_str("pc1_cpu", "--")
         pc1_gpu = state.get_sensor_str("pc1_gpu", "--")
         pc1_mem = state.get_sensor_str("pc1_mem", "--")
-        font_sub = get_font(11, bold=False)
+        font_sub = get_font(13, bold=False)
         font_big = get_font(19, bold=True)
         for col_x, lbl, val in ((258, "CPU", pc1_cpu), (328, "GPU", pc1_gpu), (398, "MEM", pc1_mem)):
-            draw.text((col_x, 172), lbl, font=font_sub, fill=parse_color(theme.text_muted))
+            draw.text((col_x, 170), lbl, font=font_sub, fill=parse_color(theme.text_muted))
             draw.text((col_x, 187), f"{val}%", font=font_big, fill=parse_color(theme.text_primary))
         pi_temp = state.get_sensor_str("pi_temp", "--")
         pi_disk = state.get_sensor_str("pi_disk", "--")
-        draw.text((258, 216), f"树莓派 {pi_temp}°C · 磁盘 {pi_disk}", font=get_font(11, bold=False), fill=parse_color(theme.text_muted))
+        draw.text((258, 216), f"树莓派 {pi_temp}°C · 磁盘 {pi_disk}", font=get_font(13, bold=False), fill=parse_color(theme.text_muted))
 
         # Bottom row: 3 key home/appliance status cards
         washer_raw = state.get_sensor_str("washer_left", "--")
@@ -497,15 +627,20 @@ class PageRenderer:
         height: int,
     ) -> Image.Image:
         # Ultra-low-glare pure black night clock (Option 1: extra-large numerals + single-line outdoor weather)
+        theme = self.config.theme
         img = Image.new("RGB", (width, height), (0, 0, 0))
         draw = ImageDraw.Draw(img)
 
+        night_primary_rgb = parse_color(theme.night_primary)
+        night_muted_rgb = (100, 116, 139)
+        night_sep_rgb = (64, 78, 96)
+
         hhmm = dt.strftime("%H:%M")
-        draw_centered_text(draw, width / 2, 92, hhmm, get_font(124, bold=True), (175, 192, 214))
+        draw_centered_text(draw, width / 2, 92, hhmm, get_font(124, bold=True), night_primary_rgb)
 
         weekday = _WEEKDAYS_ZH[dt.weekday()]
         date_txt = f"{dt.month}月{dt.day}日  {weekday}"
-        draw_centered_text(draw, width / 2, 184, date_txt, get_font(20, bold=False), (110, 128, 150))
+        draw_centered_text(draw, width / 2, 184, date_txt, get_font(20, bold=False), night_muted_rgb)
 
         w_desc = state.get_sensor_str(page.weather.desc_key, "--")
         w_temp = state.get_sensor_str(page.weather.temp_key, "--")
@@ -514,11 +649,11 @@ class PageRenderer:
         hum_txt = f"湿度 {w_hum}%" if w_hum != "--" else "湿度 --"
 
         segments = [
-            (w_desc, parse_color("#60A5FA"), True),
-            ("  ·  ", (75, 92, 112), False),
-            (temp_txt, (185, 205, 225), True),
-            ("  ·  ", (75, 92, 112), False),
-            (hum_txt, (115, 145, 175), False),
+            (w_desc, parse_color("#5E87B8"), True),
+            ("  ·  ", night_sep_rgb, False),
+            (temp_txt, night_primary_rgb, True),
+            ("  ·  ", night_sep_rgb, False),
+            (hum_txt, night_muted_rgb, False),
         ]
         f_sz = 22
         while True:
@@ -756,27 +891,48 @@ class PageRenderer:
         level = (overlay.level or "info").lower()
         if level in ("alert", "error", "danger"):
             accent = parse_color(theme.danger)
+            tag_bg = parse_color(theme.danger_bg)
             default_pill = "异常告警"
         elif level in ("warn", "warning"):
             accent = parse_color(theme.warn)
+            tag_bg = parse_color(theme.warn_bg)
             default_pill = "等待确认"
+        elif level == "plan":
+            accent = parse_color(self._DSH_BRAND)
+            tag_bg = parse_color(theme.ai_bg)
+            default_pill = "计划评审"
         elif level in ("ok", "success"):
             accent = parse_color(theme.ok)
+            tag_bg = parse_color(theme.ok_bg)
             default_pill = "任务完成"
         else:
             accent = parse_color(theme.accent)
+            tag_bg = parse_color(theme.info_bg)
             default_pill = "Antigravity"
 
         draw_card(draw, (10, 10, width - 10, height - 10), theme, accent_color=accent, radius=12)
 
         pill_txt = overlay.source_badge or default_pill
+        badge_up = pill_txt.strip().upper()
+        if badge_up == "DSH":
+            badge_bg = parse_color(self._DSH_BRAND)
+            badge_fg = (11, 16, 32)
+        elif badge_up in ("AGY", "ANTIGRAVITY"):
+            badge_bg = parse_color(theme.accent)
+            badge_fg = (11, 16, 32)
+        elif level in ("alert", "error", "danger"):
+            badge_bg = parse_color(theme.danger_solid)
+            badge_fg = (255, 255, 255)
+        else:
+            badge_bg = accent
+            badge_fg = (11, 16, 32)
         f_pill = get_font(17, bold=True)
         pw, _ = text_size(draw, pill_txt, f_pill)
         px0, py0 = 30, 22
         px1 = px0 + pw + 24
         py1 = py0 + 36
-        draw.rounded_rectangle((px0, py0, px1, py1), radius=10, fill=accent)
-        draw_centered_text(draw, (px0 + px1) / 2, (py0 + py1) / 2, pill_txt, f_pill, (11, 16, 32))
+        draw.rounded_rectangle((px0, py0, px1, py1), radius=10, fill=badge_bg)
+        draw_centered_text(draw, (px0 + px1) / 2, (py0 + py1) / 2, pill_txt, f_pill, badge_fg)
 
         if overlay.sub_tag:
             f_tag = get_font(15, bold=True)
@@ -787,7 +943,7 @@ class PageRenderer:
             draw.rounded_rectangle(
                 (tx0, py0 + 2, tx1, py1 - 2),
                 radius=9,
-                fill=parse_color("#1E293B"),
+                fill=tag_bg,
                 outline=accent,
                 width=1,
             )
@@ -823,26 +979,31 @@ class PageRenderer:
             draw_text_exact(draw, 30, ty, line, f_title, parse_color(theme.text_primary), anchor="lt")
             ty += sz_title + 8
 
-        f_body = get_font(19, bold=False)
+        show_bar = bool(getattr(overlay, "show_progress_bar", True))
+        ratio = overlay.bar_ratio if show_bar else None
+        if show_bar and ratio is None and overlay.expires_at is not None:
+            rem_f = max(0.0, overlay.expires_at - now_ts)
+            total_f = overlay.duration_sec if (overlay.duration_sec and overlay.duration_sec > 0) else max(rem_f, 1.0)
+            ratio = max(0.0, min(1.0, rem_f / total_f))
+
+        body_sz = 19 if ratio is not None else 20
+        line_step = 28 if ratio is not None else 30
+        body_bottom = (248 if overlay.meta_text else 276) if ratio is not None else (266 if overlay.meta_text else 290)
+        f_body = get_font(body_sz, bold=False)
         body_lines = wrap_text(draw, overlay.body, f_body, max_text_w, max_lines=4)
         by = ty + 10
-        body_bottom = 248 if overlay.meta_text else 276
         for line in body_lines:
-            if by + 23 > body_bottom:
+            if by + body_sz + 3 > body_bottom:
                 break
             draw_text_exact(draw, 30, by, line, f_body, parse_color("#CBD5E1"), anchor="lt")
-            by += 28
+            by += line_step
 
         if overlay.meta_text:
             f_meta = get_font(15, bold=False)
             fit_meta = _truncate_text_to_width(draw, overlay.meta_text, f_meta, max_text_w)
-            draw_text_exact(draw, 30, 262, fit_meta, f_meta, parse_color(theme.text_muted), anchor="lt")
+            meta_y = 262 if ratio is not None else 276
+            draw_text_exact(draw, 30, meta_y, fit_meta, f_meta, parse_color(theme.text_muted), anchor="lt")
 
-        ratio = overlay.bar_ratio
-        if ratio is None and overlay.expires_at is not None:
-            rem_f = max(0.0, overlay.expires_at - now_ts)
-            total_f = overlay.duration_sec if (overlay.duration_sec and overlay.duration_sec > 0) else max(rem_f, 1.0)
-            ratio = max(0.0, min(1.0, rem_f / total_f))
         if ratio is not None:
             bx0, by0, bx1, by1 = 30, 288, width - 26, 296
             draw.rounded_rectangle((bx0, by0, bx1, by1), radius=4, fill=parse_color(theme.track_bg))
@@ -940,7 +1101,7 @@ class PageRenderer:
         )
 
         items = overlay.items[:6]
-        has_chart = len(overlay.chart_values) >= 2
+        has_chart = len(overlay.chart_values) > 0
         bottom_limit = height - (32 if overlay.footer else 14)
         chart_h = 74 if has_chart else 0
         grid_top = 38
@@ -952,7 +1113,7 @@ class PageRenderer:
             gap_x, gap_y = 10, 10
             card_w = (width - 24 - gap_x * (cols - 1)) // cols
             card_h = max(44, (grid_bottom - grid_top - gap_y * (rows - 1)) // rows)
-            font_label = get_font(12, bold=False)
+            font_label = get_font(13, bold=False)
             font_val = get_font(22 if rows <= 2 else 18, bold=True)
             font_unit = get_font(12, bold=False)
 
@@ -971,17 +1132,65 @@ class PageRenderer:
                 if item.unit:
                     vw, _ = text_size(draw, item.value[:14], font_val)
                     if x0 + 18 + vw < x1 - 12:
-                        draw.text((x0 + 18 + vw, val_y + 6), item.unit, font=font_unit, fill=item_accent)
+                        draw.text(
+                            (x0 + 18 + vw, val_y + 6),
+                            item.unit,
+                            font=font_unit,
+                            fill=parse_color(theme.text_secondary),
+                        )
 
         if has_chart:
             cy0 = grid_bottom + 8
             cy1 = bottom_limit
             draw_card(draw, (12, cy0, width - 12, cy1), theme)
-            max_v = max(max(overlay.chart_values), 1.0)
-            draw_sparkline(draw, (22, cy0 + 12, width - 22, cy1 - 10), overlay.chart_values, accent, theme, max_val=max_v)
+            vals = [float(v) for v in overlay.chart_values]
+            if self._is_sparkline_insufficient(vals):
+                draw_centered_text(
+                    draw,
+                    width / 2,
+                    (cy0 + cy1) / 2,
+                    "数据不足",
+                    get_font(13, bold=False),
+                    parse_color(theme.text_muted),
+                )
+            else:
+                is_flat = self._is_sparkline_flat(vals, flat_threshold=0.2)
+                lo, hi = self._compute_sparkline_bounds(
+                    vals,
+                    flat_threshold=0.2,
+                    flat_half_span=0.5,
+                )
+                mid = (lo + hi) / 2.0
+                y_lbls = (
+                    self._format_sparkline_tick(hi),
+                    self._format_sparkline_tick(mid),
+                    self._format_sparkline_tick(lo),
+                )
+                draw_sparkline(
+                    draw,
+                    (22, cy0 + 10, width - 22, cy1 - 8),
+                    vals,
+                    accent,
+                    theme,
+                    max_val=hi,
+                    min_val=lo,
+                    line_width=3,
+                    y_labels=y_lbls,
+                    last_dot_radius=2,
+                )
+                if is_flat:
+                    draw_text_exact(
+                        draw,
+                        width - 24,
+                        cy0 + 11,
+                        "无明显变化",
+                        get_font(12, bold=False),
+                        parse_color(theme.text_muted),
+                        anchor="rt",
+                    )
 
         if overlay.footer:
-            draw.text((14, height - 24), overlay.footer[:54], font=get_font(12, bold=False), fill=parse_color(theme.text_muted))
+            draw.text((14, height - 24), overlay.footer[:54], font=get_font(13, bold=False), fill=parse_color(theme.text_muted))
 
         return img
 
@@ -1257,12 +1466,10 @@ class PageRenderer:
         if washer not in ("--", "", "待机", "0", "0:00", "unavailable", "unknown"):
             alerts.append((f"洗衣{washer}", "info", theme.accent))
 
-        for key, short_name in (
-            ("rack_fan", "弱扇"),
-            ("soup_cooker", "煲"),
-        ):
-            if state.get_sensor_str(key, "").strip().lower() == "on":
-                alerts.append((short_name, "warn", theme.warn))
+        if state.get_sensor_str("rack_fan", "").strip().lower() == "on":
+            alerts.append(("弱扇", "ok", theme.ok))
+        if state.get_sensor_str("soup_cooker", "").strip().lower() == "on":
+            alerts.append(("煲", "warn", theme.warn))
 
         for b_key, short_name in (("blanket_main", "主毯"), ("blanket_plug", "子毯")):
             if state.get_sensor_str(b_key, "").strip().lower() == "on":
@@ -1304,10 +1511,10 @@ class PageRenderer:
     ) -> int:
         theme = self.config.theme
         palette_map = {
-            "info": ("#132A3E", "#E0F2FE", "#0284C7", theme.accent),
-            "warn": ("#2E2412", "#FEF3C7", "#D97706", theme.warn),
-            "danger": ("#33151B", "#FEE2E2", "#DC2626", theme.danger),
-            "ok": ("#102922", "#A7F3D0", "#059669", theme.ok),
+            "info": (theme.info_bg, "#E0F2FE", "#0284C7", theme.accent),
+            "warn": (theme.warn_bg, "#FEF3C7", "#D97706", theme.warn),
+            "danger": (theme.danger_bg, "#FEE2E2", theme.danger_solid, theme.danger),
+            "ok": (theme.ok_bg, "#A7F3D0", "#059669", theme.ok),
             "muted": ("#171F30", "#CBD5E1", "#334155", theme.text_muted),
         }
         bg_hex, fg_hex, border_hex, default_dot = palette_map.get(kind, palette_map["info"])
@@ -1330,6 +1537,74 @@ class PageRenderer:
             tx += dot_space
         draw_text_exact(draw, tx, y + height / 2, text, font, parse_color(fg_hex), anchor="lm")
         return pw
+
+    @staticmethod
+    def _draw_inline_cue_right(
+        draw: ImageDraw.ImageDraw,
+        right_x: int,
+        center_y: float,
+        text: str,
+        text_hex: str,
+        dot_hex: str | None = None,
+        font_size: int = 12,
+        bold: bool = True,
+    ) -> int:
+        font = get_font(font_size, bold=bold)
+        tw, _ = text_size(draw, text, font)
+        draw_text_exact(draw, right_x, center_y, text, font, parse_color(text_hex), anchor="rm")
+        if dot_hex is not None:
+            dot_cx = right_x - tw - 8.0
+            draw.ellipse(
+                (dot_cx - 3.0, center_y - 3.0, dot_cx + 3.0, center_y + 3.0),
+                fill=parse_color(dot_hex),
+            )
+            return int(round(tw)) + 11
+        return int(round(tw))
+
+    def _resolve_now_playing_right_cue(
+        self, page: PageConfig, state: AppState
+    ) -> tuple[str, str, str | None] | None:
+        theme = self.config.theme
+        agy_auto_mode = bool(self.config.ai_hud.enabled and self.config.ai_hud.auto_switch)
+        dsh_auto_mode = bool(
+            self.config.dsh_hud.enabled
+            and self.config.ai_hud.auto_switch
+            and self.config.dsh_hud.auto_switch
+        )
+        any_auto_mode = agy_auto_mode or dsh_auto_mode
+        any_running = (agy_auto_mode and state.get_ai_context().status == "running") or (
+            dsh_auto_mode and state.get_dsh_context().status == "running"
+        )
+        any_suppressed = (agy_auto_mode and state.ai_auto_suppressed) or (
+            dsh_auto_mode and state.dsh_auto_suppressed
+        )
+        if page.type == "now_playing":
+            return ("AI", "#94A3B8", theme.ok) if (any_auto_mode and any_running) else None
+        if any_auto_mode and any_suppressed:
+            return ("AI 后台", theme.warn, theme.ok) if any_running else ("AI 静音", "#94A3B8", theme.warn)
+        return None
+
+    def _resolve_desk_home_status_suffix(
+        self, page: PageConfig, state: AppState
+    ) -> tuple[str, str | None] | None:
+        agy_auto_mode = bool(self.config.ai_hud.enabled and self.config.ai_hud.auto_switch)
+        dsh_auto_mode = bool(
+            self.config.dsh_hud.enabled
+            and self.config.ai_hud.auto_switch
+            and self.config.dsh_hud.auto_switch
+        )
+        any_auto_mode = agy_auto_mode or dsh_auto_mode
+        any_running = (agy_auto_mode and state.get_ai_context().status == "running") or (
+            dsh_auto_mode and state.get_dsh_context().status == "running"
+        )
+        any_suppressed = (agy_auto_mode and state.ai_auto_suppressed) or (
+            dsh_auto_mode and state.dsh_auto_suppressed
+        )
+        if state.return_snapshot is not None and state.return_target_page_id == page.id:
+            return ("临时查看", self.config.theme.ok if (any_auto_mode and any_running) else None)
+        if any_auto_mode and any_suppressed:
+            return ("AI 后台", self.config.theme.ok) if any_running else ("AI 静音", None)
+        return None
 
     @staticmethod
     def _format_mmss(sec: float) -> str:
@@ -1453,15 +1728,23 @@ class PageRenderer:
             parse_color("#CBD5E1"),
         )
         motion_time = state.get_sensor_str("door_motion_time", "").strip()
-        if motion_time and motion_time != "--":
-            draw_centered_text(
-                draw,
-                cx_left,
-                198,
-                f"门前 {motion_time}",
-                get_font(13, bold=False),
-                parse_color(theme.text_muted),
-            )
+        motion_txt = f"门前 {motion_time}" if (motion_time and motion_time != "--") else ""
+        suffix = self._resolve_desk_home_status_suffix(page, state)
+        f_cap = get_font(13, bold=False)
+        if suffix is None:
+            if motion_txt:
+                draw_centered_text(draw, cx_left, 198, motion_txt, f_cap, parse_color(theme.text_muted))
+        else:
+            tag_label, dot_hex = suffix
+            caption = f"{motion_txt} · {tag_label}" if motion_txt else tag_label
+            if dot_hex is None:
+                draw_centered_text(draw, cx_left, 198, caption, f_cap, parse_color(theme.text_muted))
+            else:
+                cw, _ = text_size(draw, caption, f_cap)
+                start_x = cx_left - (cw + 11.0) / 2.0
+                draw_text_exact(draw, start_x, 198, caption, f_cap, parse_color(theme.text_muted), anchor="lm")
+                dot_cx = start_x + cw + 8.0
+                draw.ellipse((dot_cx - 3.0, 195.0, dot_cx + 3.0, 201.0), fill=parse_color(dot_hex))
         if not state.ha_connected:
             draw.rounded_rectangle((18, 18, 76, 36), radius=5, fill=parse_color(theme.warn))
             draw_centered_text(draw, 47, 27, "OFFLINE", get_font(11, bold=True), (15, 23, 42))
@@ -1815,6 +2098,9 @@ class PageRenderer:
         accent_hex = "#EF4444" if media.is_playing else theme.accent
         draw_card(draw, (10, 104, width - 10, height - 10), theme, accent_color=parse_color(accent_hex))
 
+        is_pinned = page.type == "now_playing"
+        right_cue = self._resolve_now_playing_right_cue(page, state)
+
         if media.title:
             art_box = (26, 126, 190, 290)
             if media.artwork is not None:
@@ -1838,17 +2124,45 @@ class PageRenderer:
             tag_text = f"{'正在播放' if media.is_playing else '已暂停'} · {src}"
             tag_col = "#FCA5A5" if media.is_playing else "#FDE68A"
             max_right_w = float((width - 26) - 208)
+            right_reserve = 0.0
+            if right_cue is not None:
+                c_text, c_hex, c_dot = right_cue
+                cue_w = self._draw_inline_cue_right(
+                    draw,
+                    width - 26,
+                    138,
+                    c_text,
+                    c_hex,
+                    dot_hex=c_dot,
+                    font_size=12,
+                    bold=True,
+                )
+                right_reserve = float(cue_w + 8)
             f_tag = get_font(15, bold=True)
             draw.ellipse((208, 134, 217, 143), fill=parse_color(dot_col))
-            draw_text_exact(
-                draw,
-                224,
-                138,
-                _truncate_text_to_width(draw, tag_text, f_tag, max(40.0, max_right_w - 18.0)),
-                f_tag,
-                parse_color(tag_col),
-                anchor="lm",
-            )
+            if is_pinned:
+                pin_suffix = " · 固定"
+                f_pin = get_font(14, bold=False)
+                pin_w, _ = text_size(draw, pin_suffix, f_pin)
+                fit_tag = _truncate_text_to_width(
+                    draw,
+                    tag_text,
+                    f_tag,
+                    max(40.0, max_right_w - 18.0 - right_reserve - pin_w),
+                )
+                fit_w, _ = text_size(draw, fit_tag, f_tag)
+                draw_text_exact(draw, 224, 138, fit_tag, f_tag, parse_color(tag_col), anchor="lm")
+                draw_text_exact(draw, 224 + fit_w, 138, pin_suffix, f_pin, parse_color("#94A3B8"), anchor="lm")
+            else:
+                draw_text_exact(
+                    draw,
+                    224,
+                    138,
+                    _truncate_text_to_width(draw, tag_text, f_tag, max(40.0, max_right_w - 18.0 - right_reserve)),
+                    f_tag,
+                    parse_color(tag_col),
+                    anchor="lm",
+                )
 
             f_track = get_font(24, bold=True)
             lines = wrap_text(draw, media.title, f_track, max_width=max_right_w)[:2]
@@ -1889,6 +2203,38 @@ class PageRenderer:
             dur_txt = self._format_mmss(media.duration_sec) if media.duration_sec > 0 else "--:--"
             draw_text_exact(draw, bar_x1, 268, dur_txt, f_mmss, parse_color(theme.text_muted), anchor="rt")
         else:
+            if is_pinned:
+                if right_cue is not None:
+                    c_text, c_hex, c_dot = right_cue
+                    cue_w = self._draw_inline_cue_right(
+                        draw,
+                        width - 26,
+                        138,
+                        c_text,
+                        c_hex,
+                        dot_hex=c_dot,
+                        font_size=12,
+                        bold=True,
+                    )
+                    self._draw_inline_cue_right(
+                        draw,
+                        width - 26 - cue_w - 10,
+                        138,
+                        "固定",
+                        "#94A3B8",
+                        font_size=13,
+                        bold=False,
+                    )
+                else:
+                    self._draw_inline_cue_right(
+                        draw,
+                        width - 26,
+                        138,
+                        "固定",
+                        "#94A3B8",
+                        font_size=13,
+                        bold=False,
+                    )
             cx_card = width / 2
             draw.ellipse((214, 132, 266, 184), fill=(22, 32, 54), outline=parse_color(theme.accent), width=3)
             draw.ellipse((233, 151, 247, 165), fill=parse_color(theme.accent))
@@ -1945,7 +2291,7 @@ class PageRenderer:
         """Draw crisp vector checkmark/dot icons (PingFang SC lacks U+2713 glyph)."""
         st = (status or "pending").lower()
         if st in ("complete", "done"):
-            col = parse_color(theme.ok)
+            col = parse_color("#64748B")
             draw.line(
                 [(cx - 5, cy), (cx - 1, cy + 4), (cx + 6, cy - 4)],
                 fill=col,
@@ -1997,9 +2343,101 @@ class PageRenderer:
             width=width,
             y0=height - 46,
             y1=height - 10,
-            accent_hex="#EF4444",
+            accent_hex=self.config.theme.media,
+            badge_bg_hex=self.config.theme.media_bg,
         )
         return True
+
+    @staticmethod
+    def _draw_mini_check(draw: ImageDraw.ImageDraw, x0: float, cy: float, rgb: tuple[int, int, int]) -> None:
+        """Draw a crisp 9x9 vector checkmark inline with KPI labels."""
+        draw.line([(x0 + 1, cy + 0.5), (x0 + 3.5, cy + 3.0), (x0 + 8.0, cy - 2.5)], fill=rgb, width=2)
+
+    @staticmethod
+    def _draw_kpi_label_with_marker(
+        draw: ImageDraw.ImageDraw,
+        kx: float,
+        cy: float,
+        label: str,
+        font,
+        marker_hex: str,
+        label_rgb: tuple[int, int, int],
+        *,
+        is_check: bool = False,
+    ) -> None:
+        col = parse_color(marker_hex)
+        if is_check:
+            PageRenderer._draw_mini_check(draw, kx, cy, col)
+            text_x = kx + 12
+        else:
+            y0 = int(round(cy - 5))
+            draw.rounded_rectangle((kx, y0, kx + 2, y0 + 10), radius=1, fill=col)
+            text_x = kx + 7
+        PageRenderer._draw_aligned_text(draw, text_x, cy, label, font, label_rgb, anchor="lm")
+
+    @staticmethod
+    def _is_sparkline_insufficient(values: list[float]) -> bool:
+        """Return True when series has fewer than 3 data points."""
+        return len(values) < 3
+
+    @staticmethod
+    def _is_sparkline_flat(values: list[float], *, flat_threshold: float) -> bool:
+        """Return True when >=3 points exist but their absolute span is below flat_threshold."""
+        if len(values) < 3:
+            return False
+        return (max(values) - min(values)) < flat_threshold
+
+    @staticmethod
+    def _compute_sparkline_bounds(
+        values: list[float],
+        *,
+        min_span_floor: float = 0.0,
+        flat_threshold: float = 0.0,
+        flat_half_span: float = 0.0,
+    ) -> tuple[float, float]:
+        """Compute v1.1 sparkline Y bounds (merged max(0, min-10% span, min*0.8) floor, max+10%, centered flat)."""
+        lo_raw = min(values)
+        hi_raw = max(values)
+        span = hi_raw - lo_raw
+        if span <= 0.0 or (flat_threshold > 0.0 and span < flat_threshold):
+            mid = (lo_raw + hi_raw) / 2.0
+            half = (
+                flat_half_span
+                if flat_half_span > 0.0
+                else max(abs(mid) * 0.10, (min_span_floor / 2.0) if min_span_floor > 0.0 else 1.0)
+            )
+            if lo_raw >= 0.0 and mid - half < 0.0:
+                return (0.0, max(2.0 * mid, 2.0 * half))
+            return (mid - half, mid + half)
+        pad = span * 0.10
+        lo = lo_raw - pad
+        if lo_raw >= 0.0:
+            lo = max(0.0, lo, lo_raw * 0.8)
+        hi = hi_raw + pad
+        if min_span_floor > 0.0:
+            hi = max(hi, lo + min_span_floor)
+        return (lo, hi)
+
+    @staticmethod
+    def _format_sparkline_tick(value: float) -> str:
+        av = abs(value)
+        if av >= 1000.0:
+            return f"{value / 1000.0:.1f}K"
+        if av >= 100.0:
+            return f"{value:.0f}"
+        return f"{value:.1f}"
+
+    @staticmethod
+    def _auto_scale_history(hist: list[float]) -> tuple[float, float, list[int]]:
+        """Auto-fit sparkline Y bounds tightly to context history and detect compaction drops."""
+        chart_min, chart_max = PageRenderer._compute_sparkline_bounds(
+            hist,
+            min_span_floor=1000.0,
+            flat_threshold=1000.0,
+            flat_half_span=1000.0,
+        )
+        markers = [i for i in range(1, len(hist)) if hist[i] < hist[i - 1] * 0.72]
+        return chart_min, chart_max, markers
 
     def _render_ai_hud_page(
         self,
@@ -2089,7 +2527,7 @@ class PageRenderer:
         )
 
         # Upper Hero card matching Screens 1-3 card style
-        hero_y1 = 142 if narrow else 120
+        hero_y1 = 152 if narrow else 124
         hero_accent = parse_color(
             theme.danger if not state.ai_collector_ok else (theme.warn if is_ctx_warn else theme.accent)
         )
@@ -2098,28 +2536,22 @@ class PageRenderer:
         used_str = self._format_tokens_short(ai.used_tokens)
         max_str = self._format_tokens_short(ai.max_tokens) if ai.max_tokens > 0 else "--"
         right_top = f"{used_str} / {max_str}"
-        f_top = get_font(14 if narrow else 15, bold=True)
-        rt_w, _ = text_size(draw, right_top, f_top)
-        draw_text_exact(draw, width - 22, 26, right_top, f_top, parse_color(theme.text_muted), anchor="rm")
-
-        badge = ai.model_badge or ""
-        badge_w = (text_size(draw, badge, get_font(12, bold=True))[0] + 16) if badge else 0
-        max_repo_w = max(50.0 if narrow else 80.0, float((width - 22) - rt_w - badge_w - (48 if narrow else 58)))
-        repo_fit = _truncate_text_to_width(draw, ai.repo_label or "Antigravity", f_top, max_repo_w)
-        draw_text_exact(draw, 22, 26, repo_fit, f_top, parse_color("#CBD5E1"), anchor="lm")
-        repo_w, _ = text_size(draw, repo_fit, f_top)
-        if badge:
-            self._draw_inline_pill(
-                draw,
-                22 + repo_w + 8,
-                26,
-                badge,
-                parse_color(theme.accent),
-                font_size=12,
-                pad_x=8,
-                height=20,
-                radius=5,
-            )
+        other_wait = self._other_hud_waiting_label(state, "agy")
+        self._draw_hud_header_row(
+            draw,
+            cy=29,
+            width=width,
+            source_badge="AGY",
+            brand_hex=theme.accent,
+            repo_label=ai.repo_label or "Antigravity",
+            pill_text=ai.model_badge or "",
+            pill_dot_hex=theme.accent,
+            status_pill=None,
+            extra_warn_pill=other_wait,
+            right_text=right_top,
+            right_color=parse_color(theme.text_muted),
+            right_size=14,
+        )
 
         # Hero KPI row
         f_big = get_font(36 if narrow else 44, bold=True)
@@ -2127,7 +2559,7 @@ class PageRenderer:
         pct_color = parse_color(
             theme.warn if is_ctx_warn else (theme.text_primary if ai.used_percent is not None else theme.text_muted)
         )
-        draw_text_exact(draw, 22, 42 if narrow else 41, pct_str, f_big, pct_color, anchor="lt")
+        draw_text_exact(draw, 22, 44 if narrow else 45, pct_str, f_big, pct_color, anchor="lt")
         bw, _ = text_size(draw, pct_str, f_big)
 
         if not state.ai_collector_ok:
@@ -2148,7 +2580,7 @@ class PageRenderer:
         self._draw_inline_pill(
             draw,
             px0,
-            64 if narrow else 62,
+            66 if narrow else 66,
             pill_txt,
             pill_col,
             font_size=13 if narrow else 14,
@@ -2183,24 +2615,24 @@ class PageRenderer:
                 fit_l2_w, _ = text_size(draw, fit_l2, f_mid)
                 max_l1_w = max(40.0, float(width - 44 - fit_l2_w - 10))
                 draw_text_exact(
-                    draw, 22, 98, _truncate_text_to_width(draw, line1, f_mid, max_l1_w), f_mid, parse_color("#CBD5E1"), anchor="lm"
+                    draw, 22, 102, _truncate_text_to_width(draw, line1, f_mid, max_l1_w), f_mid, parse_color("#CBD5E1"), anchor="lm"
                 )
-                draw_text_exact(draw, width - 22, 98, fit_l2, f_mid, line2_col, anchor="rm")
+                draw_text_exact(draw, width - 22, 102, fit_l2, f_mid, line2_col, anchor="rm")
             else:
                 draw_text_exact(
-                    draw, 22, 98, _truncate_text_to_width(draw, line1, f_mid, float(width - 44)), f_mid, parse_color("#CBD5E1"), anchor="lm"
+                    draw, 22, 102, _truncate_text_to_width(draw, line1, f_mid, float(width - 44)), f_mid, parse_color("#CBD5E1"), anchor="lm"
                 )
-            bar_box = (22, 116, width - 22, 130)
+            bar_box = (22, 120, width - 22, 134)
         else:
             sx = 22 + bw + 14
             max_mid_w = max(50.0, float(px0 - sx - 10))
             f_mid = get_font(14, bold=True)
             if line2:
-                draw_text_exact(draw, sx, 52, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
-                draw_text_exact(draw, sx, 72, _truncate_text_to_width(draw, line2, f_mid, max_mid_w), f_mid, line2_col, anchor="lm")
+                draw_text_exact(draw, sx, 55, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
+                draw_text_exact(draw, sx, 75, _truncate_text_to_width(draw, line2, f_mid, max_mid_w), f_mid, line2_col, anchor="lm")
             else:
-                draw_text_exact(draw, sx, 62, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
-            bar_box = (22, 93, width - 22, 109)
+                draw_text_exact(draw, sx, 65, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
+            bar_box = (22, 97, width - 22, 113)
 
         buckets = list(ai.categories[:4])
         segs = [(float(cat.tokens), parse_color(cat.color)) for cat in buckets]
@@ -2216,7 +2648,7 @@ class PageRenderer:
         )
 
         # Lower Breakdown card
-        card_y0 = 150 if narrow else 128
+        card_y0 = 160 if narrow else 132
         draw_card(draw, (10, card_y0, width - 10, bottom_y), theme)
         if not buckets:
             draw_centered_text(
@@ -2347,35 +2779,38 @@ class PageRenderer:
         bottom_y = height - 54 if show_music else height - 10
 
         elapsed_txt = self._format_elapsed_mmss(ai.elapsed_ms)
-        if ai.active_subagents > 0:
-            badge_txt = f"{ai.active_subagents} 子代理"
-            badge_col = (167, 139, 250)
-        else:
-            badge_txt = ai.model_badge or "执行中"
-            badge_col = parse_color(theme.accent)
+        subagent_txt = f"{ai.active_subagents} 子代理" if ai.active_subagents > 0 else None
+        badge_txt = ai.model_badge or ("" if subagent_txt else "执行中")
+        pill_dot = theme.accent
 
         repo_only = (ai.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
+        other_wait = self._other_hud_waiting_label(state, "agy")
 
-        # Upper Progress card (10, 10, width - 10, 88)
-        draw_card(draw, (10, 10, width - 10, 88), theme, top_accent_color=parse_color(theme.accent))
-        f_top = get_font(15, bold=True)
-        f_elap = get_font(16, bold=True)
-        el_w, _ = text_size(draw, elapsed_txt, f_elap)
-        draw_text_exact(draw, width - 22, 26, elapsed_txt, f_elap, parse_color(theme.text_primary), anchor="rm")
-
-        bw = text_size(draw, badge_txt, get_font(12, bold=True))[0] + 16
-        max_repo_w = max(80.0, float((width - 22) - el_w - bw - 36))
-        repo_fit = _truncate_text_to_width(draw, repo_only, f_top, max_repo_w)
-        draw_text_exact(draw, 22, 26, repo_fit, f_top, parse_color("#CBD5E1"), anchor="lm")
-        rw, _ = text_size(draw, repo_fit, f_top)
-        self._draw_inline_pill(draw, 22 + rw + 8, 26, badge_txt, badge_col, font_size=12, pad_x=8, height=20, radius=5)
+        # Upper Progress card (10, 10, width - 10, 92)
+        draw_card(draw, (10, 10, width - 10, 92), theme, top_accent_color=parse_color(theme.accent))
+        self._draw_hud_header_row(
+            draw,
+            cy=29,
+            width=width,
+            source_badge="AGY",
+            brand_hex=theme.accent,
+            repo_label=repo_only,
+            pill_text=badge_txt,
+            pill_dot_hex=pill_dot,
+            status_pill=None,
+            extra_warn_pill=other_wait,
+            right_text=elapsed_txt,
+            right_color=parse_color(theme.text_primary),
+            right_size=15,
+            subagent_pill=subagent_txt,
+        )
 
         total = max(len(ai.tasks), ai.total)
         completed = min(total, ai.completed)
         pct = float(ai.percent) if ai.percent is not None else (completed / total * 100.0 if total > 0 else 0.0)
         prog_title = f"总进度 {round(pct):.0f}% · {completed}/{total}"
         f_prog = get_font(17, bold=True)
-        draw_text_exact(draw, 22, 50, prog_title, f_prog, parse_color(theme.text_primary), anchor="lm")
+        draw_text_exact(draw, 22, 54, prog_title, f_prog, parse_color(theme.text_primary), anchor="lm")
 
         phase_hint = self._format_phase_hint(ai)
         if phase_hint:
@@ -2383,22 +2818,22 @@ class PageRenderer:
             pt_w, _ = text_size(draw, prog_title, f_prog)
             max_hint_w = max(60.0, float((width - 22) - (22 + pt_w + 12)))
             fit_hint = _truncate_text_to_width(draw, phase_hint, f_hint, max_hint_w)
-            draw_text_exact(draw, width - 22, 50, fit_hint, f_hint, parse_color(theme.accent), anchor="rm")
-        draw_progress_bar(draw, (22, 68, width - 22, 78), pct, parse_color(theme.accent), theme, radius=5)
+            draw_text_exact(draw, width - 22, 54, fit_hint, f_hint, parse_color(theme.accent), anchor="rm")
+        draw_progress_bar(draw, (22, 72, width - 22, 82), pct, parse_color(theme.accent), theme, radius=5)
 
-        # Lower Steps card (10, 96, width - 10, bottom_y)
-        draw_card(draw, (10, 96, width - 10, bottom_y), theme)
+        # Lower Steps card (10, 100, width - 10, bottom_y)
+        draw_card(draw, (10, 100, width - 10, bottom_y), theme)
         visible_tasks = self._select_visible_tasks(ai.tasks, limit=4 if show_music else 5)
         if show_music:
             f_step = get_font(15, bold=False)
             f_step_b = get_font(16, bold=True)
             f_meta = get_font(14, bold=True)
-            row_h, sy = 40, 101
+            row_h, sy = 39, 104
         else:
             f_step = get_font(16, bold=False)
             f_step_b = get_font(16, bold=True)
             f_meta = get_font(14, bold=True)
-            row_h, sy = 41, 100
+            row_h, sy = 40, 104
 
         for idx, item in enumerate(visible_tasks):
             y0 = sy + idx * row_h
@@ -2417,7 +2852,7 @@ class PageRenderer:
             elif st in ("complete", "done"):
                 lcol, rcol, lfont, right_txt = (
                     parse_color(theme.text_muted),
-                    parse_color(theme.ok),
+                    parse_color("#64748B"),
                     f_step,
                     "已完成",
                 )
@@ -2498,48 +2933,54 @@ class PageRenderer:
         bottom_y = height - 54 if show_music else height - 10
 
         elapsed_txt = self._format_elapsed_mmss(ai.elapsed_ms)
-        if ai.active_subagents > 0:
-            badge_txt = f"{ai.active_subagents} 子代理"
-            badge_col = (167, 139, 250)
-        else:
-            badge_txt = "执行中"
-            badge_col = parse_color(theme.accent)
+        subagent_txt = f"{ai.active_subagents} 子代理" if ai.active_subagents > 0 else None
+        badge_txt = ai.model_badge or ("" if subagent_txt else "执行中")
+        pill_dot = theme.accent
 
         repo_only = (ai.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
+        other_wait = self._other_hud_waiting_label(state, "agy")
 
-        # Upper Phase Hero Card (10, 10, width - 10, 94)
-        draw_card(draw, (10, 10, width - 10, 94), theme, accent_color=parse_color(theme.accent))
-        f_top = get_font(14, bold=True)
-        f_elap = get_font(16, bold=True)
-        el_w, _ = text_size(draw, elapsed_txt, f_elap)
-        draw_text_exact(draw, width - 22, 24, elapsed_txt, f_elap, parse_color(theme.text_primary), anchor="rm")
-
-        bw = text_size(draw, badge_txt, get_font(12, bold=True))[0] + 16
-        max_repo_w = max(80.0, float((width - 22) - el_w - bw - 36))
-        repo_fit = _truncate_text_to_width(draw, repo_only, f_top, max_repo_w)
-        draw_text_exact(draw, 24, 24, repo_fit, f_top, parse_color(theme.text_muted), anchor="lm")
-        rw, _ = text_size(draw, repo_fit, f_top)
-        self._draw_inline_pill(draw, 24 + rw + 8, 24, badge_txt, badge_col, font_size=12, pad_x=8, height=20, radius=5)
+        # Upper Phase Hero Card (10, 10, width - 10, 98)
+        draw_card(draw, (10, 10, width - 10, 98), theme, top_accent_color=parse_color(theme.accent))
+        self._draw_hud_header_row(
+            draw,
+            cy=29,
+            width=width,
+            source_badge="AGY",
+            brand_hex=theme.accent,
+            repo_label=repo_only,
+            pill_text=badge_txt,
+            pill_dot_hex=pill_dot,
+            status_pill=None,
+            extra_warn_pill=other_wait,
+            right_text=elapsed_txt,
+            right_color=parse_color(theme.text_primary),
+            right_size=15,
+            subagent_pill=subagent_txt,
+        )
 
         phase_title = self._format_phase_banner_title(ai.phase)
-        f_phase = get_font(19, bold=True)
-        draw_text_exact(draw, 24, 50, phase_title, f_phase, parse_color(theme.text_primary), anchor="lm")
+        f_phase = get_font(18, bold=True)
+        pe_w = 0
         if ai.phase_elapsed_ms is not None:
             pe_txt = f"本阶段 {self._format_duration_short(ai.phase_elapsed_ms)}"
-            draw_text_exact(draw, width - 22, 50, pe_txt, get_font(14, bold=True), parse_color(theme.accent), anchor="rm")
+            pe_w = text_size(draw, pe_txt, get_font(14, bold=True))[0] + 10
+            draw_text_exact(draw, width - 22, 55, pe_txt, get_font(14, bold=True), parse_color(theme.accent), anchor="rm")
+        fit_phase = _truncate_text_to_width(draw, phase_title, f_phase, max(80.0, float(width - 44 - pe_w)))
+        draw_text_exact(draw, 22, 55, fit_phase, f_phase, parse_color(theme.text_primary), anchor="lm")
 
         detail_txt = ai.phase_detail or ai.task_title or "正在处理当前会话请求"
-        fit_det = _truncate_text_to_width(draw, detail_txt, get_font(14, bold=False), float(width - 48))
-        draw_text_exact(draw, 24, 75, fit_det, get_font(14, bold=False), parse_color("#CBD5E1"), anchor="lm")
+        fit_det = _truncate_text_to_width(draw, detail_txt, get_font(14, bold=False), float(width - 44))
+        draw_text_exact(draw, 22, 79, fit_det, get_font(14, bold=False), parse_color("#CBD5E1"), anchor="lm")
 
-        # Lower Recent Activity Card (10, 102, width - 10, bottom_y)
-        draw_card(draw, (10, 102, width - 10, bottom_y), theme)
+        # Lower Recent Activity Card (10, 106, width - 10, bottom_y)
+        draw_card(draw, (10, 106, width - 10, bottom_y), theme)
         acts = list(ai.recent_activity[-4:])
         if not acts:
             draw_centered_text(
                 draw,
                 width / 2,
-                (102 + bottom_y) / 2,
+                (106 + bottom_y) / 2,
                 "等待工具调用轨迹…",
                 get_font(16, bold=True),
                 parse_color(theme.text_muted),
@@ -2550,12 +2991,12 @@ class PageRenderer:
             f_row = get_font(15, bold=False)
             f_row_b = get_font(15, bold=True)
             f_meta = get_font(14, bold=True)
-            row_h, sy = 39, 106
+            row_h, sy = 38, 110
         else:
             f_row = get_font(17, bold=False)
             f_row_b = get_font(17, bold=True)
             f_meta = get_font(15, bold=True)
-            row_h, sy = 50, 106
+            row_h, sy = 49, 110
 
         for idx, act in enumerate(acts):
             y0 = sy + idx * row_h
@@ -2571,7 +3012,7 @@ class PageRenderer:
             else:
                 if idx > 0 and (acts[idx - 1].status or "").lower() != "running":
                     draw.line((24, y0 - 1, width - 24, y0 - 1), fill=parse_color("#1D273E"), width=1)
-                lcol, rcol, lf = parse_color("#CBD5E1"), parse_color(theme.ok), f_row
+                lcol, rcol, lf = parse_color("#94A3B8"), parse_color("#94A3B8"), f_row
                 rt = self._format_duration_short(act.duration_ms) or "完成"
                 icon_st = "complete"
             self._draw_step_status_icon(draw, 37, cy, icon_st, theme)
@@ -2594,26 +3035,32 @@ class PageRenderer:
         think_val = f"{overlay.thinking_percent:.0f}%" if overlay.thinking_percent is not None else "--"
 
         narrow = width < 430
+        cache_bad = (
+            overlay.cache_hit_percent is not None
+            and overlay.cache_hit_percent < float(self.config.ai_hud.cache_warn_threshold)
+        )
         kpis = [
-            ("最新速度", tps_val, theme.accent),
-            ("平均 TTFT", ttft_val, theme.ok),
-            ("缓存命中", cache_val, theme.ok),
-            ("思考占比", think_val, "#A78BFA"),
+            ("最新速度", tps_val, theme.accent, theme.accent, False),
+            ("平均 TTFT", ttft_val, theme.accent, theme.accent, False),
+            ("缓存命中", cache_val, theme.danger if cache_bad else theme.accent, theme.ok, True),
+            ("思考占比", think_val, theme.accent, "#A78BFA", False),
         ]
         gap = 8
-        f_kl = get_font(14, bold=True)
+        f_kl = get_font(13, bold=True)
         if narrow:
             cw = (width - 20 - gap) // 2
             tile_h = 74
-            for idx, (kl, kv, col_hex) in enumerate(kpis):
+            for idx, (kl, kv, stripe_hex, dot_hex, is_chk) in enumerate(kpis):
                 col_i = idx % 2
                 row_i = idx // 2
                 x0 = 10 + col_i * (cw + gap)
                 x1 = x0 + cw
                 y0 = 10 + row_i * (tile_h + gap)
                 y1 = y0 + tile_h
-                draw_card(draw, (x0, y0, x1, y1), theme, top_accent_color=parse_color(col_hex))
-                draw_text_exact(draw, x0 + 11, y0 + 18, kl, f_kl, parse_color(theme.text_muted), anchor="lm")
+                draw_card(draw, (x0, y0, x1, y1), theme, top_accent_color=parse_color(stripe_hex))
+                self._draw_kpi_label_with_marker(
+                    draw, x0 + 11, y0 + 19, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
+                )
                 f_kv = get_font(24, bold=True)
                 if text_size(draw, kv, f_kv)[0] > cw - 20:
                     f_kv = get_font(20, bold=True)
@@ -2621,11 +3068,13 @@ class PageRenderer:
             card_y0 = 10 + tile_h * 2 + gap * 2
         else:
             cw = (width - 20 - gap * 3) // 4
-            for idx, (kl, kv, col_hex) in enumerate(kpis):
+            for idx, (kl, kv, stripe_hex, dot_hex, is_chk) in enumerate(kpis):
                 x0 = 10 + idx * (cw + gap)
                 x1 = x0 + cw
-                draw_card(draw, (x0, 10, x1, 96), theme, top_accent_color=parse_color(col_hex))
-                draw_text_exact(draw, x0 + 11, 29, kl, f_kl, parse_color(theme.text_muted), anchor="lm")
+                draw_card(draw, (x0, 10, x1, 96), theme, top_accent_color=parse_color(stripe_hex))
+                self._draw_kpi_label_with_marker(
+                    draw, x0 + 11, 29, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
+                )
                 f_kv = get_font(24, bold=True)
                 if text_size(draw, kv, f_kv)[0] > cw - 20:
                     f_kv = get_font(20, bold=True)
@@ -2636,10 +3085,13 @@ class PageRenderer:
         draw_card(draw, (10, card_y0, width - 10, height - 10), theme)
         hist = [float(v) for v in overlay.context_history if v > 0]
         turn_n = len(hist)
-        card_title = f"上下文增长趋势 ({turn_n} 轮)" if turn_n else "上下文增长趋势"
-        f_ct = get_font(15 if narrow else 16, bold=True)
-        title_y = card_y0 + 21
-        draw_text_exact(draw, 22, title_y, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
+        card_title = f"趋势 ({turn_n} 轮)" if narrow else (f"上下文增长趋势 ({turn_n} 轮)" if turn_n else "上下文增长趋势")
+        f_ct = get_font(15, bold=True)
+        title_y = card_y0 + 22
+        cx = 22
+        agy_w = self._draw_solid_badge(draw, cx, title_y, "AGY", parse_color(theme.accent), font_size=12, pad_x=7, height=22)
+        cx += agy_w + 7
+        self._draw_aligned_text(draw, cx, title_y, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
         ct_w, _ = text_size(draw, card_title, f_ct)
         req_badge = f"{overlay.request_count} 请求"
 
@@ -2649,69 +3101,1302 @@ class PageRenderer:
             first_str = self._format_tokens_short(int(hist[0]))
             last_str = self._format_tokens_short(int(hist[-1]))
             range_str = f"{first_str} → {last_str}" if turn_n > 1 else last_str
-            range_w, _ = text_size(draw, range_str, get_font(15 if narrow else 16, bold=True))
+            range_w, _ = text_size(draw, range_str, get_font(14 if narrow else 15, bold=True))
 
-        req_x = 22 + ct_w + 10
-        req_w = self._draw_inline_pill(
-            draw,
-            req_x,
-            title_y,
-            req_badge,
-            parse_color(theme.accent),
-            font_size=12,
-            pad_x=8,
-            height=20,
-            radius=5,
-        )
+        req_x = cx + ct_w + 8
+        max_pill_x = width - 22 - range_w - 8
+        req_w_est = text_size(draw, req_badge, get_font(12, bold=True))[0] + 14
+        if req_x + req_w_est < max_pill_x:
+            rw_p = self._draw_neutral_pill(draw, req_x, title_y, req_badge, font_size=12, pad_x=7, height=22)
+            req_x += rw_p + 6
         if overlay.model_badge:
-            mb_w = text_size(draw, overlay.model_badge, get_font(12, bold=True))[0] + 16
-            if req_x + req_w + 6 + mb_w < (width - 22 - range_w - 8):
-                self._draw_inline_pill(
-                    draw,
-                    req_x + req_w + 6,
-                    title_y,
-                    overlay.model_badge,
-                    parse_color("#334155"),
-                    font_size=12,
-                    pad_x=8,
-                    height=20,
-                    fg_rgb=(248, 250, 252),
-                    radius=5,
-                )
+            mb_w = text_size(draw, overlay.model_badge, get_font(12, bold=True))[0] + 24
+            if req_x + mb_w < max_pill_x:
+                self._draw_dot_pill(draw, req_x, title_y, overlay.model_badge, theme.accent, font_size=12, pad_x=7, height=22)
 
         if hist:
-            draw_text_exact(
-                draw, width - 22, title_y, range_str, get_font(15 if narrow else 16, bold=True), parse_color(theme.accent), anchor="rm"
+            self._draw_aligned_text(
+                draw, width - 22, title_y, range_str, get_font(14 if narrow else 15, bold=True), parse_color("#7DD3FC"), anchor="rm"
             )
-            max_hist = max(hist)
-            chart_max = max(max_hist * 1.15, float(overlay.max_tokens) * 0.35 if overlay.max_tokens > 0 else max_hist, 1000.0)
-            draw_sparkline(
-                draw,
-                (22, card_y0 + 46, width - 22, height - 44),
-                hist,
-                parse_color(theme.accent),
-                theme,
-                max_val=chart_max,
-                line_width=3,
-            )
+            if self._is_sparkline_insufficient(hist):
+                draw_centered_text(
+                    draw,
+                    width / 2,
+                    (card_y0 + 40 + height - 10) / 2,
+                    "数据不足",
+                    get_font(15, bold=True),
+                    parse_color(theme.text_muted),
+                )
+            else:
+                is_flat = self._is_sparkline_flat(hist, flat_threshold=1000.0)
+                chart_min, chart_max, comp_markers = self._auto_scale_history(hist)
+                chart_mid = (chart_min + chart_max) / 2.0
+                y_lbls = (
+                    self._format_tokens_short(int(round(chart_max))),
+                    self._format_tokens_short(int(round(chart_mid))),
+                    self._format_tokens_short(int(round(chart_min))),
+                )
+                draw_sparkline(
+                    draw,
+                    (22, card_y0 + 46, width - 22, height - 44),
+                    hist,
+                    parse_color(theme.accent),
+                    theme,
+                    max_val=chart_max,
+                    min_val=chart_min,
+                    y_labels=y_lbls,
+                    markers=comp_markers,
+                    line_width=3,
+                    last_dot_radius=2,
+                )
+                if is_flat:
+                    draw_text_exact(
+                        draw,
+                        width - 24,
+                        card_y0 + 50,
+                        "无明显变化",
+                        get_font(12, bold=False),
+                        parse_color(theme.text_muted),
+                        anchor="rt",
+                    )
 
-            f_ax = get_font(13, bold=True)
-            draw_text_exact(draw, 22, height - 26, "T1", f_ax, parse_color(theme.text_muted), anchor="lm")
-            if turn_n >= 3:
-                mid_t = f"T{(turn_n + 1) // 2}"
-                draw_text_exact(draw, width / 2, height - 26, mid_t, f_ax, parse_color(theme.text_muted), anchor="cm")
-            cur_pct = (
-                f"{hist[-1] / overlay.max_tokens * 100.0:.0f}% / {self._format_tokens_short(overlay.max_tokens)}"
-                if overlay.max_tokens > 0
-                else last_str
-            )
-            right_ax = f"现在 ({cur_pct}) · {overlay.elapsed_text}"
-            draw_text_exact(draw, width - 22, height - 26, right_ax, f_ax, parse_color(theme.accent), anchor="rm")
+                f_ax = get_font(13, bold=True)
+                draw_text_exact(draw, 22, height - 26, "T1", f_ax, parse_color(theme.text_muted), anchor="lm")
+                if turn_n >= 3:
+                    mid_t = f"T{(turn_n + 1) // 2}"
+                    draw_text_exact(draw, width / 2, height - 26, mid_t, f_ax, parse_color(theme.text_muted), anchor="cm")
+                cur_pct = (
+                    f"{hist[-1] / overlay.max_tokens * 100.0:.0f}% / {self._format_tokens_short(overlay.max_tokens)}"
+                    if overlay.max_tokens > 0
+                    else last_str
+                )
+                right_ax = f"现在 ({cur_pct}) · {overlay.elapsed_text}"
+                draw_text_exact(draw, width - 22, height - 26, right_ax, f_ax, parse_color("#7DD3FC"), anchor="rm")
         else:
             draw_centered_text(
                 draw,
                 width / 2,
                 (card_y0 + 40 + height - 10) / 2,
+                "暂无多轮上下文趋势数据",
+                get_font(16, bold=True),
+                parse_color(theme.text_muted),
+            )
+
+        return img
+
+    # ------------------------------------------------------------------
+    # Dedicated DeepSeek Harness (DSH) v2 Indigo-Teal HUD Views (D1-D4)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _draw_aligned_text(
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        y: float,
+        text: str,
+        font,
+        fill: tuple[int, int, int],
+        *,
+        anchor: str = "lm",
+    ) -> None:
+        """Draw optically centered TrueType text (with bitmap-font fallback)."""
+        if isinstance(font, ImageFont.FreeTypeFont):
+            draw.text((x, y), text, font=font, fill=fill, anchor=anchor)
+            return
+        if anchor == "mm":
+            draw_centered_text(draw, x, y, text, font, fill)
+        else:
+            draw_text_exact(draw, x, y, text, font, fill, anchor=anchor)
+
+    @classmethod
+    def _draw_solid_badge(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        cy: float,
+        text: str,
+        bg_rgb: tuple[int, int, int],
+        *,
+        font_size: int = 12,
+        pad_x: int = 7,
+        height: int = 22,
+        fg_rgb: tuple[int, int, int] = (11, 16, 32),
+        radius: int = 5,
+    ) -> int:
+        f_pill = get_font(font_size, bold=True)
+        tw, _ = text_size(draw, text, f_pill)
+        w = int(tw + pad_x * 2)
+        x0 = int(round(x))
+        y0 = int(round(cy - height / 2))
+        y1 = y0 + height - 1
+        mid_y = (y0 + y1) / 2.0
+        draw.rounded_rectangle((x0, y0, x0 + w - 1, y1), radius=radius, fill=bg_rgb)
+        cls._draw_aligned_text(draw, x0 + (w - 1) / 2.0, mid_y, text, f_pill, fg_rgb, anchor="mm")
+        return w
+
+    @classmethod
+    def _draw_neutral_pill(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        cy: float,
+        text: str,
+        *,
+        fg_hex: str = "#CBD5E1",
+        font_size: int = 12,
+        pad_x: int = 7,
+        height: int = 22,
+        radius: int = 5,
+    ) -> int:
+        f_pill = get_font(font_size, bold=True)
+        tw, _ = text_size(draw, text, f_pill)
+        w = int(tw + pad_x * 2)
+        x0 = int(round(x))
+        y0 = int(round(cy - height / 2))
+        y1 = y0 + height - 1
+        mid_y = (y0 + y1) / 2.0
+        draw.rounded_rectangle(
+            (x0, y0, x0 + w - 1, y1),
+            radius=radius,
+            fill=parse_color("#1E293B"),
+            outline=parse_color("#334155"),
+            width=1,
+        )
+        cls._draw_aligned_text(draw, x0 + (w - 1) / 2.0, mid_y, text, f_pill, parse_color(fg_hex), anchor="mm")
+        return w
+
+    @classmethod
+    def _draw_dot_pill(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        cy: float,
+        text: str,
+        dot_hex: str,
+        *,
+        font_size: int = 13,
+        pad_x: int = 7,
+        height: int = 22,
+        radius: int = 5,
+    ) -> int:
+        f_pill = get_font(font_size, bold=True)
+        tw, _ = text_size(draw, text, f_pill)
+        dot_r = 3
+        dot_gap = 5
+        dot_block = (dot_r * 2 + 1) + dot_gap
+        w = int(tw + pad_x * 2 + dot_block)
+        x0 = int(round(x))
+        y0 = int(round(cy - height / 2))
+        y1 = y0 + height - 1
+        mid_y = (y0 + y1) / 2.0
+        draw.rounded_rectangle(
+            (x0, y0, x0 + w - 1, y1),
+            radius=radius,
+            fill=parse_color("#1E293B"),
+            outline=parse_color("#334155"),
+            width=1,
+        )
+        dot_cx = x0 + pad_x + dot_r
+        dot_cy = int(round(mid_y))
+        draw.ellipse((dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r), fill=parse_color(dot_hex))
+        cls._draw_aligned_text(
+            draw,
+            x0 + pad_x + dot_block,
+            mid_y,
+            text,
+            f_pill,
+            parse_color("#E2E8F0"),
+            anchor="lm",
+        )
+        return w
+
+    @classmethod
+    def _draw_danger_pill(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        cy: float,
+        text: str,
+        *,
+        bg_hex: str = "#DC2626",
+        font_size: int = 14,
+        pad_x: int = 8,
+        height: int = 24,
+        radius: int = 6,
+    ) -> int:
+        return cls._draw_solid_badge(
+            draw,
+            x,
+            cy,
+            text,
+            parse_color(bg_hex),
+            font_size=font_size,
+            pad_x=pad_x,
+            height=height,
+            fg_rgb=(255, 255, 255),
+            radius=radius,
+        )
+
+    @classmethod
+    def _draw_dsh_outline_pill(
+        cls,
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        cy: float,
+        text: str,
+        accent_hex: str,
+        *,
+        bg_hex: str = "#1E293B",
+        font_size: int = 13,
+        pad_x: int = 7,
+        height: int = 22,
+        radius: int = 5,
+    ) -> int:
+        f_pill = get_font(font_size, bold=True)
+        tw, _ = text_size(draw, text, f_pill)
+        w = int(tw + pad_x * 2)
+        x0 = int(round(x))
+        y0 = int(round(cy - height / 2))
+        y1 = y0 + height - 1
+        mid_y = (y0 + y1) / 2.0
+        accent_rgb = parse_color(accent_hex)
+        draw.rounded_rectangle(
+            (x0, y0, x0 + w - 1, y1),
+            radius=radius,
+            fill=parse_color(bg_hex),
+            outline=accent_rgb,
+            width=1,
+        )
+        cls._draw_aligned_text(draw, x0 + (w - 1) / 2.0, mid_y, text, f_pill, accent_rgb, anchor="mm")
+        return w
+
+    def _draw_dsh_model_pill(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x: float,
+        cy: float,
+        text: str,
+        is_local: bool,
+        *,
+        font_size: int = 13,
+        pad_x: int = 7,
+        height: int = 22,
+        radius: int = 5,
+    ) -> int:
+        dot_hex = self._DSH_OK if is_local else self._DSH_BRAND
+        return self._draw_dot_pill(
+            draw,
+            x,
+            cy,
+            text,
+            dot_hex,
+            font_size=font_size,
+            pad_x=pad_x,
+            height=height,
+            radius=radius,
+        )
+
+    def _draw_dsh_step_icon(
+        self,
+        draw: ImageDraw.ImageDraw,
+        cx: float,
+        cy: float,
+        status: str,
+        *,
+        running_hex: str | None = None,
+    ) -> None:
+        st = (status or "pending").lower()
+        if st == "running":
+            col = parse_color(running_hex or self._DSH_BRAND)
+            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
+            draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=col)
+        elif st in ("complete", "done"):
+            col = parse_color(self._DSH_COMPLETE_ICON)
+            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
+            draw.line([(cx - 3.5, cy), (cx - 1.0, cy + 2.8), (cx + 4.0, cy - 2.6)], fill=col, width=2)
+        elif st in ("failed", "killed"):
+            col = parse_color(self._DSH_DANGER)
+            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=(41, 25, 38), outline=col, width=2)
+            draw.line([(cx - 3, cy - 3), (cx + 3, cy + 3)], fill=col, width=2)
+            draw.line([(cx + 3, cy - 3), (cx - 3, cy + 3)], fill=col, width=2)
+        else:
+            col = parse_color("#475569")
+            draw.ellipse((cx - 6.5, cy - 6.5, cx + 6.5, cy + 6.5), outline=col, width=2)
+
+    def _draw_dsh_split_time_bar(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x0: int,
+        x1: int,
+        y_label: float,
+        y_bar: int,
+        bar_h: int,
+        llm_ms: float,
+        tool_ms: float,
+        theme,
+        *,
+        font_size: int = 13,
+    ) -> None:
+        llm_v = max(0.0, float(llm_ms))
+        tool_v = max(0.0, float(tool_ms))
+        total = llm_v + tool_v
+        if total > 0:
+            llm_pct = int(round(llm_v / total * 100.0))
+            tool_pct = 100 - llm_pct
+            llm_txt = f"模型 {self._format_duration_short(llm_v)} · {llm_pct}%"
+            tool_txt = f"工具 {self._format_duration_short(tool_v)} · {tool_pct}%"
+        else:
+            llm_txt = "模型 --"
+            tool_txt = "工具 --"
+
+        f_lbl = get_font(font_size, bold=True)
+        model_col = parse_color(self._DSH_BRAND)
+        tool_col = parse_color(self._DSH_TOOL_TIME)
+        text_col = parse_color("#E2E8F0")
+
+        draw.ellipse((x0, y_label - 3.5, x0 + 7, y_label + 3.5), fill=model_col)
+        draw_text_exact(draw, x0 + 12, y_label, llm_txt, f_lbl, text_col, anchor="lm")
+
+        tw_tool, _ = text_size(draw, tool_txt, f_lbl)
+        draw.ellipse((x1 - tw_tool - 12, y_label - 3.5, x1 - tw_tool - 5, y_label + 3.5), fill=tool_col)
+        draw_text_exact(draw, x1, y_label, tool_txt, f_lbl, text_col, anchor="rm")
+
+        if total > 0:
+            draw_segmented_bar(
+                draw,
+                (x0, y_bar, x1, y_bar + bar_h),
+                [(llm_v, model_col), (tool_v, tool_col)],
+                total=total,
+                track_color=parse_color(theme.track_bg),
+                gap=3,
+                radius=max(3, bar_h // 2),
+            )
+        else:
+            draw.rounded_rectangle((x0, y_bar, x1, y_bar + bar_h), radius=max(3, bar_h // 2), fill=parse_color(theme.track_bg))
+
+    @staticmethod
+    def _select_header_pills(
+        avail_w: float,
+        *,
+        status_w: float,
+        warn_w: float,
+        model_w: float,
+        subagent_w: float,
+        status_solid: bool = False,
+        max_pills: int = 3,
+        subagent_avail_w: float | None = None,
+    ) -> tuple[bool, bool, bool, bool]:
+        """Select at most max_pills header pills (source badge excluded).
+
+        Drop order when exceeding max_pills or width: subagent -> model -> warn -> non-solid status.
+        Solid danger status (全权限) and the right timer are unconditionally kept.
+        """
+        candidates: list[tuple[str, float]] = []
+        if status_w > 0:
+            candidates.append(("status", status_w))
+        if warn_w > 0:
+            candidates.append(("warn", warn_w))
+        if model_w > 0:
+            candidates.append(("model", model_w))
+        if subagent_w > 0:
+            candidates.append(("subagent", subagent_w))
+
+        kept: set[str] = set()
+        used = 0.0
+        for key, w in candidates:
+            if len(kept) >= max_pills and not (key == "status" and status_solid):
+                continue
+            need = w + 6.0
+            limit_w = subagent_avail_w if (key == "subagent" and subagent_avail_w is not None) else avail_w
+            if key == "status" and status_solid:
+                kept.add(key)
+                used += need
+            elif used + need <= limit_w:
+                kept.add(key)
+                used += need
+        return (
+            "status" in kept,
+            "warn" in kept,
+            "model" in kept,
+            "subagent" in kept,
+        )
+
+    def _draw_hud_header_row(
+        self,
+        draw: ImageDraw.ImageDraw,
+        *,
+        cy: float,
+        width: int,
+        source_badge: str,
+        brand_hex: str,
+        repo_label: str,
+        pill_text: str,
+        pill_dot_hex: str,
+        status_pill: tuple[str, str] | None,
+        extra_warn_pill: str | None,
+        right_text: str,
+        right_color: tuple[int, int, int] = (248, 250, 252),
+        right_size: int = 15,
+        status_pill_solid: bool = False,
+        status_pill_bg_hex: str | None = None,
+        subagent_pill: str | None = None,
+    ) -> None:
+        f_right = get_font(right_size, bold=True)
+        rw, _ = text_size(draw, right_text, f_right)
+        y0 = int(round(cy - 11))
+        y1 = y0 + 21
+        mid_y = (y0 + y1) / 2.0
+        self._draw_aligned_text(draw, width - 22, mid_y, right_text, f_right, right_color, anchor="rm")
+        right_bound = float(width - 22 - rw - 8)
+
+        cx = 22
+        cx += self._draw_solid_badge(
+            draw, cx, cy, source_badge, parse_color(brand_hex), font_size=12, pad_x=7, height=22
+        ) + 6
+
+        if status_pill:
+            if status_pill_solid:
+                status_w = text_size(draw, status_pill[0], get_font(14, bold=True))[0] + 16
+            else:
+                status_w = text_size(draw, status_pill[0], get_font(13, bold=True))[0] + 14
+        else:
+            status_w = 0
+        warn_w = (text_size(draw, extra_warn_pill, get_font(12, bold=True))[0] + 14) if extra_warn_pill else 0
+        pill_w = (text_size(draw, pill_text, get_font(13, bold=True))[0] + 26) if pill_text else 0
+        subagent_w = (int(text_size(draw, subagent_pill, get_font(12, bold=True))[0] + 24)) if subagent_pill else 0
+
+        f_repo = get_font(14, bold=True)
+        raw_repo = repo_label or source_badge
+        if width < 400 and " · " in raw_repo:
+            raw_repo = raw_repo.split(" · ")[0].strip() or raw_repo
+        raw_repo_w = text_size(draw, raw_repo, f_repo)[0]
+
+        min_repo_reserve = 48.0
+        avail_after_repo = max(0.0, right_bound - cx - min_repo_reserve)
+        subagent_repo_reserve = min(max(min_repo_reserve, float(raw_repo_w)), 108.0)
+        keep_status, keep_warn, keep_model, keep_subagent = self._select_header_pills(
+            avail_after_repo,
+            status_w=float(status_w),
+            warn_w=float(warn_w),
+            model_w=float(pill_w),
+            subagent_w=float(subagent_w),
+            status_solid=status_pill_solid,
+            max_pills=3,
+            subagent_avail_w=max(0.0, right_bound - cx - subagent_repo_reserve),
+        )
+        used_pills = (
+            (status_w + 6.0 if keep_status else 0.0)
+            + (warn_w + 6.0 if keep_warn else 0.0)
+            + (pill_w + 6.0 if keep_model else 0.0)
+            + (subagent_w + 6.0 if keep_subagent else 0.0)
+        )
+
+        max_repo_w = max(24.0, right_bound - cx - used_pills)
+        if width < 400:
+            repo_fit = _truncate_middle_to_width(draw, raw_repo, f_repo, max_repo_w)
+        elif text_size(draw, raw_repo, f_repo)[0] > max_repo_w and " · " in raw_repo:
+            repo_part, branch_part = raw_repo.split(" · ", 1)
+            prefix = f"{repo_part} · "
+            rem_branch_w = max_repo_w - text_size(draw, prefix, f_repo)[0]
+            if rem_branch_w >= 36.0:
+                repo_fit = prefix + _truncate_middle_to_width(draw, branch_part.strip(), f_repo, rem_branch_w)
+            else:
+                repo_fit = _truncate_middle_to_width(draw, raw_repo, f_repo, max_repo_w)
+        else:
+            repo_fit = _truncate_text_to_width(draw, raw_repo, f_repo, max_repo_w)
+        self._draw_aligned_text(draw, cx, mid_y, repo_fit, f_repo, parse_color("#CBD5E1"), anchor="lm")
+        repo_w, _ = text_size(draw, repo_fit, f_repo)
+        cx += repo_w + 6
+
+        if keep_model and cx + pill_w <= right_bound:
+            cx += self._draw_dot_pill(draw, cx, cy, pill_text, pill_dot_hex, font_size=13, pad_x=7, height=22) + 6
+
+        if keep_subagent and subagent_pill and cx + subagent_w <= right_bound:
+            cx += self._draw_dot_pill(draw, cx, cy, subagent_pill, "#A78BFA", font_size=12, pad_x=6, height=22) + 6
+
+        if keep_status and status_pill is not None and (status_pill_solid or cx + status_w <= right_bound):
+            if status_pill_solid:
+                cx += self._draw_danger_pill(draw, cx, cy, status_pill[0], bg_hex=status_pill[1]) + 6
+            else:
+                cx += self._draw_dsh_outline_pill(
+                    draw,
+                    cx,
+                    cy,
+                    status_pill[0],
+                    status_pill[1],
+                    bg_hex=status_pill_bg_hex or "#1E293B",
+                    font_size=13,
+                    pad_x=7,
+                    height=22,
+                ) + 6
+
+        if keep_warn and extra_warn_pill and cx + warn_w <= right_bound:
+            self._draw_dsh_outline_pill(
+                draw,
+                cx,
+                cy,
+                extra_warn_pill,
+                self._DSH_WARN,
+                bg_hex=self.config.theme.warn_bg,
+                font_size=12,
+                pad_x=7,
+                height=22,
+            )
+
+    def _draw_dsh_header_row(
+        self,
+        draw: ImageDraw.ImageDraw,
+        *,
+        cy: float,
+        width: int,
+        repo_label: str,
+        model_badge: str,
+        is_local: bool,
+        status_pill: tuple[str, str] | None,
+        right_text: str,
+        right_size: int = 15,
+        extra_warn_pill: str | None = None,
+        status_pill_solid: bool = False,
+        status_pill_bg_hex: str | None = None,
+    ) -> None:
+        self._draw_hud_header_row(
+            draw,
+            cy=cy,
+            width=width,
+            source_badge="DSH",
+            brand_hex=self._DSH_BRAND,
+            repo_label=repo_label or "DSH",
+            pill_text=model_badge or "",
+            pill_dot_hex=self._DSH_OK if is_local else self._DSH_BRAND,
+            status_pill=status_pill,
+            extra_warn_pill=extra_warn_pill,
+            right_text=right_text,
+            right_color=parse_color("#F8FAFC"),
+            right_size=right_size,
+            status_pill_solid=status_pill_solid,
+            status_pill_bg_hex=status_pill_bg_hex,
+        )
+
+    def _format_dsh_phase_title(self, dsh: DshContextState) -> str:
+        if dsh.tasks:
+            running_task = next((t for t in dsh.tasks if t.status == "running"), None)
+            if running_task is not None:
+                return running_task.title
+        ph = (dsh.phase or "").lower()
+        det = (dsh.phase_detail or "").strip()
+        if ph == "tool":
+            return f"执行命令 · {det}" if det else "执行工具中"
+        if ph == "background":
+            return f"后台任务 · {det}" if det else "后台任务运行中"
+        if ph == "thinking":
+            if det.startswith("第 ") or "思考" in det or "推理" in det:
+                return det
+            return f"深度思考 · {det}" if det else "深度思考中"
+        if ph == "compacting":
+            return "压缩上下文中"
+        if ph == "retrying":
+            return f"异常重试 · {det}" if det else "上游异常重试中"
+        if ph == "waiting":
+            if dsh.waiting is not None:
+                if dsh.waiting.kind == "question":
+                    return f"等你回答 · {dsh.waiting.reason or dsh.waiting.tool_name}".strip(" ·")
+                if dsh.waiting.kind == "plan_review":
+                    return "等待评审计划"
+                return f"等待审批 · {dsh.waiting.tool_name or dsh.waiting.reason}".strip(" ·")
+            return f"等待确认 · {det}" if det else "等待人工确认"
+        return det or dsh.title or "正在处理当前会话"
+
+    def _render_dsh_hud_page(
+        self,
+        page: PageConfig,
+        state: AppState,
+        dt: datetime,
+        width: int,
+        height: int,
+    ) -> Image.Image:
+        """Render DSH D1 (live execution cockpit) or D2 (1M-window efficiency telemetry)."""
+        dsh = state.get_dsh_context()
+        if dsh.status == "running":
+            return self._render_dsh_d1_cockpit(dsh, state, width, height)
+        return self._render_dsh_d2_telemetry(dsh, state, width, height)
+
+    def _render_dsh_d1_cockpit(
+        self,
+        dsh: DshContextState,
+        state: AppState,
+        width: int,
+        height: int,
+    ) -> Image.Image:
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        show_music = self._draw_optional_mini_music_bar(draw, state, width, height)
+        bottom_y = height - 54 if show_music else height - 10
+        narrow = width < 430
+
+        is_yolo = dsh.sandbox_mode == "danger-full-access" and dsh.approval_policy == "never"
+        status_pill: tuple[str, str] | None = None
+        status_pill_solid = False
+        status_pill_bg_hex: str | None = None
+        if is_yolo:
+            status_pill = ("全权限", theme.danger_solid)
+            status_pill_solid = True
+        elif dsh.plan_mode_active:
+            status_pill = ("PLAN", self._DSH_BRAND_SOFT)
+            status_pill_bg_hex = theme.ai_bg
+
+        upper_y1 = 120 if narrow else 106
+        top_col = parse_color(self._DSH_DANGER if is_yolo else self._DSH_BRAND)
+        draw_card(draw, (10, 10, width - 10, upper_y1), theme, top_accent_color=top_col)
+
+        elapsed_txt = self._format_elapsed_mmss(dsh.elapsed_ms)
+        other_wait = self._other_hud_waiting_label(state, "dsh")
+        self._draw_dsh_header_row(
+            draw,
+            cy=29,
+            width=width,
+            repo_label=dsh.repo_label or "DSH",
+            model_badge=dsh.model_badge,
+            is_local=dsh.is_local_model,
+            status_pill=status_pill,
+            right_text=elapsed_txt,
+            right_size=15,
+            extra_warn_pill=other_wait,
+            status_pill_solid=status_pill_solid,
+            status_pill_bg_hex=status_pill_bg_hex,
+        )
+
+        phase_title = self._format_dsh_phase_title(dsh)
+        right_parts: list[str] = []
+        if dsh.latest_tps and dsh.latest_tps > 0:
+            right_parts.append(f"{dsh.latest_tps:.0f}/s")
+        if dsh.phase_elapsed_ms is not None:
+            right_parts.append(self._format_duration_short(dsh.phase_elapsed_ms))
+        phase_right = " · ".join(p for p in right_parts if p)
+
+        f_phase = get_font(17 if narrow else 18, bold=True)
+        f_pr = get_font(14, bold=True)
+        pr_w = text_size(draw, phase_right, f_pr)[0] if phase_right else 0
+        max_ph_w = max(80.0, float((width - 22) - 22 - (pr_w + 10 if pr_w else 0)))
+        draw_text_exact(
+            draw,
+            22,
+            58,
+            _truncate_text_to_width(draw, phase_title, f_phase, max_ph_w),
+            f_phase,
+            parse_color(theme.text_primary),
+            anchor="lm",
+        )
+        if phase_right:
+            draw_text_exact(draw, width - 22, 58, phase_right, f_pr, parse_color(self._DSH_BRAND_SOFT), anchor="rm")
+
+        used_str = self._format_tokens_short(dsh.used_tokens)
+        pct_str = f"{dsh.used_percent:.1f}%" if dsh.used_percent is not None else "--"
+        ctx_mid = f"{used_str} ({pct_str})"
+        f_meta = get_font(13, bold=True)
+
+        if dsh.tasks:
+            total = max(len(dsh.tasks), dsh.total)
+            completed = min(total, dsh.completed)
+            pct = float(dsh.percent) if dsh.percent is not None else (completed / total * 100.0 if total > 0 else 0.0)
+            left_meta = f"总进度 {round(pct):.0f}% · {completed}/{total}"
+            right_meta = (
+                f"{ctx_mid} · {dsh.concurrent_running_sessions} 后台"
+                if dsh.concurrent_running_sessions > 1
+                else ctx_mid
+            )
+            rm_w = text_size(draw, right_meta, f_meta)[0]
+            draw_text_exact(draw, width - 22, 83, right_meta, f_meta, parse_color("#CBD5E1"), anchor="rm")
+            draw_text_exact(
+                draw,
+                22,
+                83,
+                _truncate_text_to_width(draw, left_meta, f_meta, max(60.0, float(width - 44 - rm_w - 8))),
+                f_meta,
+                parse_color(theme.text_muted),
+                anchor="lm",
+            )
+            bar_y0 = upper_y1 - 11
+            draw_progress_bar(draw, (22, bar_y0, width - 22, bar_y0 + 5), pct, parse_color(self._DSH_BRAND), theme, radius=3)
+        else:
+            step_n = max(dsh.step_count, dsh.current_step)
+            left_meta = f"第 {max(1, dsh.turn_count)} 轮 · {step_n} 步 · {dsh.tool_count} 工具"
+            if dsh.last_step_llm_ms and dsh.last_step_llm_ms > 0 and not narrow:
+                left_meta += f" · 上步 {self._format_duration_short(dsh.last_step_llm_ms)}"
+            extra_bg = max(0, dsh.concurrent_running_sessions - 1)
+            bg_pill_txt = f"+{extra_bg} 后台" if extra_bg > 0 else (f"{len(dsh.active_jobs)} 后台任务" if dsh.active_jobs else "")
+            bg_pill_w = (text_size(draw, bg_pill_txt, get_font(12, bold=True))[0] + 14) if bg_pill_txt else 0
+            cm_w = text_size(draw, ctx_mid, f_meta)[0]
+            ctx_x = (width - 22 - bg_pill_w - 6) if bg_pill_txt else (width - 22)
+            has_split_bar = (dsh.llm_ms + dsh.tool_ms) > 0
+            meta_y = 83 if has_split_bar else 85
+            draw_text_exact(draw, ctx_x, meta_y, ctx_mid, f_meta, parse_color("#CBD5E1"), anchor="rm")
+            if bg_pill_txt:
+                self._draw_dsh_outline_pill(
+                    draw,
+                    width - 22 - (bg_pill_w - 1),
+                    meta_y,
+                    bg_pill_txt,
+                    self._DSH_BRAND,
+                    bg_hex=theme.ai_bg,
+                    font_size=12,
+                    pad_x=7,
+                    height=20,
+                )
+            max_lm_w = max(60.0, float(ctx_x - cm_w - 22 - 8))
+            draw_text_exact(
+                draw,
+                22,
+                meta_y,
+                _truncate_text_to_width(draw, left_meta, f_meta, max_lm_w),
+                f_meta,
+                parse_color(theme.text_muted),
+                anchor="lm",
+            )
+            if has_split_bar:
+                bar_y0 = upper_y1 - 9
+                draw_segmented_bar(
+                    draw,
+                    (22, bar_y0, width - 22, bar_y0 + 4),
+                    [
+                        (max(0.0, float(dsh.llm_ms)), parse_color(self._DSH_BRAND)),
+                        (max(0.0, float(dsh.tool_ms)), parse_color(self._DSH_TOOL_TIME)),
+                    ],
+                    total=max(1.0, float(dsh.llm_ms + dsh.tool_ms)),
+                    track_color=parse_color(theme.track_bg),
+                    gap=2,
+                    radius=2,
+                )
+
+        # Lower Card: Todos sliding window OR live tool & job trajectory
+        lower_y0 = upper_y1 + 8
+        draw_card(draw, (10, lower_y0, width - 10, bottom_y), theme)
+        avail_h = max(80, bottom_y - lower_y0)
+
+        if narrow:
+            limit = 5 if show_music else 6
+        else:
+            limit = 3 if show_music else 4
+
+        f_row = get_font(15, bold=False)
+        f_row_b = get_font(15, bold=True)
+        f_rmeta = get_font(14, bold=True)
+
+        if dsh.tasks:
+            vis_tasks = self._select_visible_tasks(dsh.tasks, limit=limit)
+            rows_spec = [
+                (
+                    t.title,
+                    t.status,
+                    ("进行中" if t.status == "running" else ("已完成" if t.status in ("complete", "done") else ("失败" if t.status == "failed" else "待执行"))),
+                    "",
+                    False,
+                )
+                for t in vis_tasks
+            ]
+        else:
+            vis_acts = list(dsh.recent_activity[-limit:])
+            has_running_act = any((a.status or "").lower() == "running" for a in vis_acts)
+            ph_low = (dsh.phase or "").lower()
+            synthetic_row: tuple[str, str, str, str, bool] | None = None
+            if not has_running_act and dsh.status == "running" and ph_low in ("thinking", "compacting", "retrying"):
+                if ph_low == "compacting":
+                    s_lbl = "上下文压缩整理中"
+                    s_dur = self._format_duration_short(dsh.phase_elapsed_ms)
+                    s_meta = f"压缩中 {s_dur}" if s_dur else "压缩中"
+                    s_tone = ""
+                elif ph_low == "retrying":
+                    s_lbl = dsh.retry_reason or "上游请求自动重试中"
+                    s_meta = f"重试 #{max(1, dsh.retry_count)}"
+                    s_tone = "warn"
+                else:
+                    step_n = dsh.current_step if dsh.current_step > 0 else max(1, dsh.step_count + 1)
+                    s_lbl = f"第 {step_n} 步 · 模型推理决策中"
+                    s_dur = self._format_duration_short(dsh.phase_elapsed_ms)
+                    s_meta = f"思考中 {s_dur}" if s_dur else "思考中"
+                    slow_th = max(20_000.0, float(dsh.last_step_llm_ms or 0.0) * 2.5)
+                    s_tone = "slow" if (dsh.phase_elapsed_ms is not None and dsh.phase_elapsed_ms > slow_th) else ""
+                synthetic_row = (s_lbl, "running", s_meta, s_tone, False)
+                if len(vis_acts) >= limit:
+                    vis_acts = list(dsh.recent_activity[-(limit - 1) :]) if limit > 1 else []
+
+            if not vis_acts and synthetic_row is None:
+                draw_centered_text(
+                    draw,
+                    width / 2,
+                    (lower_y0 + bottom_y) / 2,
+                    "等待工具调用轨迹…",
+                    get_font(16, bold=True),
+                    parse_color(theme.text_muted),
+                )
+                return img
+            rows_spec = []
+            for act in vis_acts:
+                st_low = (act.status or "complete").lower()
+                lbl = f"{act.label} · {act.detail}" if act.detail else act.label
+                if st_low == "running":
+                    meta = f"运行中 {self._format_duration_short(act.duration_ms)}" if act.duration_ms else "运行中"
+                elif st_low in ("failed", "killed"):
+                    dur_s = self._format_duration_short(act.duration_ms)
+                    meta = dur_s or ("killed" if st_low == "killed" else "失败")
+                else:
+                    meta = self._format_duration_short(act.duration_ms) or "完成"
+                rows_spec.append((lbl, st_low, meta, "", True))
+            if synthetic_row is not None:
+                rows_spec.append(synthetic_row)
+
+        n_rows = max(1, len(rows_spec))
+        row_h = min(50, max(40, (avail_h - 10) // max(n_rows, limit)))
+        sy = lower_y0 + max(6, (avail_h - n_rows * row_h) // 2)
+
+        for idx, (lbl, st_low, meta, meta_tone, is_tool_row) in enumerate(rows_spec):
+            y0 = sy + idx * row_h
+            y1 = y0 + row_h - 3
+            cy = (y0 + y1) / 2
+            is_err = st_low in ("failed", "killed")
+            is_run = st_low == "running"
+
+            if is_run:
+                run_hex = theme.accent if is_tool_row else self._DSH_BRAND
+                if meta_tone == "warn":
+                    r_hex = self._DSH_WARN
+                elif meta_tone == "slow":
+                    r_hex = self._DSH_BRAND
+                elif is_tool_row:
+                    r_hex = theme.accent
+                else:
+                    r_hex = self._DSH_BRAND_SOFT
+                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.card_hi))
+                draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(run_hex))
+                lcol = parse_color(theme.text_primary)
+                rcol = parse_color(r_hex)
+                lf = f_row_b
+            elif is_err:
+                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.danger_bg))
+                lcol, rcol, lf = parse_color("#FCA5A5"), parse_color(self._DSH_DANGER), f_row_b
+            elif st_low in ("complete", "done"):
+                if idx > 0 and rows_spec[idx - 1][1] not in ("running", "failed", "killed"):
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
+                lcol, rcol, lf = parse_color(self._DSH_COMPLETE_TEXT), parse_color(self._DSH_COMPLETE_ICON), f_row
+            else:
+                if idx > 0 and rows_spec[idx - 1][1] not in ("running", "failed", "killed"):
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
+                lcol, rcol, lf = parse_color("#64748B"), parse_color("#64748B"), f_row
+
+            self._draw_dsh_step_icon(
+                draw,
+                37,
+                cy,
+                st_low,
+                running_hex=(theme.accent if (is_run and is_tool_row) else None),
+            )
+            mw = text_size(draw, meta, f_rmeta)[0]
+            draw_text_exact(draw, width - 26, cy, meta, f_rmeta, rcol, anchor="rm")
+            max_lbl_w = max(80.0, float(width - 26 - mw - 66))
+            draw_text_exact(draw, 54, cy, _truncate_text_to_width(draw, lbl, lf, max_lbl_w), lf, lcol, anchor="lm")
+
+        return img
+
+    def _render_dsh_d2_telemetry(
+        self,
+        dsh: DshContextState,
+        state: AppState,
+        width: int,
+        height: int,
+    ) -> Image.Image:
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        show_music = self._draw_optional_mini_music_bar(draw, state, width, height)
+        bottom_y = height - 54 if show_music else height - 10
+        narrow = width < 430
+
+        if not dsh.session_id and dsh.used_tokens <= 0 and not dsh.categories:
+            draw_card(draw, (10, 10, width - 10, bottom_y), theme, top_accent_color=parse_color(self._DSH_BRAND))
+            cy_mid = (10 + bottom_y) / 2
+            draw_centered_text(
+                draw,
+                width / 2,
+                cy_mid - 16,
+                "等待 DSH 活跃会话",
+                get_font(22, bold=True),
+                parse_color(theme.text_primary),
+            )
+            draw_centered_text(
+                draw,
+                width / 2,
+                cy_mid + 18,
+                "0 Token 增量采集已就绪，发起会话后自动展示",
+                get_font(15, bold=False),
+                parse_color("#CBD5E1"),
+            )
+            return img
+
+        ctx_warn_th = float(self.config.dsh_hud.context_warn_threshold)
+        cache_warn_th = float(self.config.dsh_hud.cache_warn_threshold)
+        is_ctx_warn = dsh.used_percent is not None and dsh.used_percent >= ctx_warn_th
+        cache_drop = (
+            dsh.latest_cache_hit_percent is not None
+            and dsh.latest_cache_hit_percent < cache_warn_th
+            and dsh.used_tokens > 20_000
+            and dsh.step_count >= 2
+            and dsh.cache_hit_percent is not None
+            and dsh.cache_hit_percent >= cache_warn_th
+        )
+        is_yolo = dsh.sandbox_mode == "danger-full-access" and dsh.approval_policy == "never"
+
+        status_pill: tuple[str, str] | None = None
+        status_pill_solid = False
+        status_pill_bg_hex: str | None = None
+        if dsh.status == "aborted":
+            status_pill = ("已中止", self._DSH_DANGER)
+            status_pill_bg_hex = theme.danger_bg
+        elif is_yolo:
+            status_pill = ("全权限", theme.danger_solid)
+            status_pill_solid = True
+        elif dsh.plan_mode_active:
+            status_pill = ("PLAN", self._DSH_BRAND_SOFT)
+            status_pill_bg_hex = theme.ai_bg
+
+        upper_y1 = 170 if narrow else 118
+        if not state.dsh_collector_ok or dsh.status == "aborted" or is_yolo or cache_drop:
+            hero_col = parse_color(self._DSH_DANGER)
+        elif is_ctx_warn:
+            hero_col = parse_color(self._DSH_WARN)
+        else:
+            hero_col = parse_color(self._DSH_BRAND)
+
+        draw_card(draw, (10, 10, width - 10, upper_y1), theme, top_accent_color=hero_col)
+        turns_steps = f"{dsh.turn_count} 轮 · {dsh.step_count} 步"
+        other_wait = self._other_hud_waiting_label(state, "dsh")
+        self._draw_dsh_header_row(
+            draw,
+            cy=29,
+            width=width,
+            repo_label=dsh.repo_label or "DSH",
+            model_badge=dsh.model_badge,
+            is_local=dsh.is_local_model,
+            status_pill=status_pill,
+            right_text=turns_steps,
+            right_size=14,
+            extra_warn_pill=other_wait,
+            status_pill_solid=status_pill_solid,
+            status_pill_bg_hex=status_pill_bg_hex,
+        )
+
+        used_str = self._format_tokens_short(dsh.used_tokens)
+        max_str = self._format_tokens_short(dsh.max_tokens) if dsh.max_tokens > 0 else "--"
+        ctx_sub = f"{dsh.used_percent:.1f}% / {max_str}" if dsh.used_percent is not None else "容量未知"
+
+        if cache_drop:
+            cache_val = f"骤降 {dsh.latest_cache_hit_percent:.0f}%"
+            cache_col = parse_color(self._DSH_DANGER)
+        elif dsh.cache_hit_percent is not None:
+            cache_val = f"{dsh.cache_hit_percent:.1f}%"
+            cache_col = parse_color(theme.text_primary)
+        else:
+            cache_val = "--"
+            cache_col = parse_color(theme.text_muted)
+        cache_sub = f"省 {self._format_tokens_short(dsh.total_cache_read_tokens)}" if dsh.total_cache_read_tokens > 0 else "--"
+
+        tps = dsh.latest_tps if (dsh.latest_tps and dsh.latest_tps > 0) else dsh.avg_tps
+        tps_val = f"{tps:.0f}/s" if tps and tps > 0 else "--"
+        ttft_sub = f"TTFT {dsh.avg_ttft_ms / 1000.0:.1f}s" if dsh.avg_ttft_ms is not None else "TTFT --"
+
+        think_val = f"{dsh.thinking_ratio_percent:.0f}%" if dsh.thinking_ratio_percent is not None else "--"
+        total_ms = dsh.llm_ms + dsh.tool_ms
+        dur_sub = f"总 {self._format_duration_short(total_ms)}" if total_ms > 0 else (f"总 {self._format_elapsed_mmss(dsh.elapsed_ms)}" if dsh.elapsed_ms else "--")
+
+        ctx_val_col = parse_color(self._DSH_WARN if is_ctx_warn else theme.text_primary)
+        kpis = [
+            ("上下文", used_str, ctx_sub, self._DSH_BRAND, False, ctx_val_col),
+            ("缓存命中", cache_val, cache_sub, self._DSH_DANGER if cache_drop else self._DSH_OK, not cache_drop, cache_col),
+            ("输出速度", tps_val, ttft_sub, self._DSH_BRAND_SOFT, False, parse_color(theme.text_primary)),
+            ("思考占比", think_val, dur_sub, self._DSH_BRAND_SOFT, False, parse_color(theme.text_primary)),
+        ]
+
+        f_kl = get_font(13, bold=True)
+        f_kv = get_font(20 if narrow else 21, bold=True)
+        f_ks = get_font(13, bold=True)
+
+        if narrow:
+            cw = (width - 44) // 2
+            for idx, (kl, kv, ks, dot_hex, is_chk, val_col) in enumerate(kpis):
+                ci = idx % 2
+                ri = idx // 2
+                kx = 22 + ci * (cw + 8)
+                ky = 48 + ri * 58
+                self._draw_kpi_label_with_marker(
+                    draw, kx, ky + 7.5, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
+                )
+                draw_text_exact(draw, kx, ky + 27, _truncate_text_to_width(draw, kv, f_kv, float(cw - 4)), f_kv, val_col, anchor="lm")
+                draw_text_exact(draw, kx, ky + 47, _truncate_text_to_width(draw, ks, f_ks, float(cw - 4)), f_ks, parse_color("#CBD5E1"), anchor="lm")
+        else:
+            inner_w = width - 44
+            col_w = inner_w // 4
+            for idx, (kl, kv, ks, dot_hex, is_chk, val_col) in enumerate(kpis):
+                kx = 22 + idx * col_w
+                if idx > 0:
+                    draw.line((kx - 6, 47, kx - 6, 105), fill=parse_color("#1D273E"), width=1)
+                self._draw_kpi_label_with_marker(
+                    draw, kx, 54, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
+                )
+                f_kv_fit = f_kv if text_size(draw, kv, f_kv)[0] <= col_w - 10 else get_font(17, bold=True)
+                draw_text_exact(draw, kx, 77, _truncate_text_to_width(draw, kv, f_kv_fit, float(col_w - 8)), f_kv_fit, val_col, anchor="lm")
+                sub_col = parse_color(self._DSH_BRAND_SOFT if idx == 0 else "#CBD5E1")
+                draw_text_exact(draw, kx, 99, _truncate_text_to_width(draw, ks, f_ks, float(col_w - 8)), f_ks, sub_col, anchor="lm")
+
+        buckets = list(dsh.categories[:4])
+
+        # Lower Card: LLM vs Tool split bar + 2x2 bucket grid
+        lower_y0 = upper_y1 + 8
+        draw_card(draw, (10, lower_y0, width - 10, bottom_y), theme)
+        pad_top = 13 if (narrow or not show_music) else 10
+        y_lbl = lower_y0 + pad_top + 6
+        y_split = int(y_lbl + 13)
+        self._draw_dsh_split_time_bar(
+            draw,
+            22,
+            width - 22,
+            y_lbl,
+            y_split,
+            8,
+            dsh.llm_ms,
+            dsh.tool_ms,
+            theme,
+            font_size=13,
+        )
+
+        div_y = y_split + (18 if (narrow or not show_music) else 14)
+        draw.line((22, div_y, width - 22, div_y), fill=parse_color("#1D273E"), width=1)
+
+        if not buckets:
+            draw_centered_text(
+                draw,
+                width / 2,
+                (div_y + bottom_y) / 2,
+                "暂无分类明细",
+                get_font(16, bold=True),
+                parse_color(theme.text_muted),
+            )
+            return img
+
+        f_bname = get_font(15, bold=True)
+        f_bval = get_font(15, bold=True)
+        max_tok = max((cat.tokens for cat in buckets), default=1)
+        grid_top = div_y + (12 if (narrow or not show_music) else 9)
+
+        if narrow:
+            display_buckets = [buckets[0], buckets[2], buckets[1], buckets[3]] if len(buckets) == 4 else buckets
+            avail_grid = max(120, bottom_y - grid_top - 10)
+            row_h = min(64, max(42, avail_grid // max(1, len(display_buckets))))
+            for idx, cat in enumerate(display_buckets):
+                cy = grid_top + idx * row_h + 13
+                col = parse_color(cat.color)
+                draw.ellipse((22, cy - 4.5, 31, cy + 4.5), fill=col)
+                draw_text_exact(draw, 39, cy, cat.label, f_bname, parse_color(theme.text_primary), anchor="lm")
+                draw_text_exact(draw, width - 22, cy, self._format_tokens_short(cat.tokens), f_bval, parse_color("#CBD5E1"), anchor="rm")
+                pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
+                draw_progress_bar(draw, (22, int(cy + 14), width - 22, int(cy + 20)), pct_val, col, theme, radius=3)
+        else:
+            # Checkerboard 2x2 ordering so adjacent cells always differ in hue (Teal vs Indigo)
+            display_buckets = [buckets[0], buckets[2], buckets[3], buckets[1]] if len(buckets) == 4 else buckets
+            gap_x = 18
+            cell_w = (width - 44 - gap_x) // 2
+            avail_grid = max(68, bottom_y - grid_top - 8)
+            row_h = max(36, avail_grid // 2)
+            for idx, cat in enumerate(display_buckets):
+                ci = idx % 2
+                ri = idx // 2
+                cx0 = 22 + ci * (cell_w + gap_x)
+                cx1 = cx0 + cell_w
+                cy = grid_top + ri * row_h + 11
+                col = parse_color(cat.color)
+                draw.ellipse((cx0, cy - 4.5, cx0 + 9, cy + 4.5), fill=col)
+                draw_text_exact(draw, cx0 + 16, cy, cat.label, f_bname, parse_color(theme.text_primary), anchor="lm")
+                draw_text_exact(draw, cx1, cy, self._format_tokens_short(cat.tokens), f_bval, parse_color("#CBD5E1"), anchor="rm")
+                bar_y = int(cy + (14 if show_music else 16))
+                pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
+                draw_progress_bar(draw, (cx0, bar_y, cx1, bar_y + 6), pct_val, col, theme, radius=3)
+
+        return img
+
+    def _render_dsh_trends_overlay(self, overlay: DshTrendsOverlay, width: int, height: int) -> Image.Image:
+        """Render DSH D4 session health KPI tiles + LLM/Tool split bar + context growth curve."""
+        theme = self.config.theme
+        img = Image.new("RGB", (width, height), parse_color(theme.bg))
+        draw = ImageDraw.Draw(img)
+
+        tps_val = f"{overlay.latest_tps:.0f}/s" if overlay.latest_tps and overlay.latest_tps > 0 else "--"
+        ttft_val = f"{overlay.avg_ttft_sec:.1f}s" if overlay.avg_ttft_sec is not None else "--"
+        cache_val = f"{overlay.cache_hit_percent:.1f}%" if overlay.cache_hit_percent is not None else "--"
+        think_val = f"{overlay.thinking_percent:.0f}%" if overlay.thinking_percent is not None else "--"
+
+        narrow = width < 430
+        kpis = [
+            ("最新速度", tps_val),
+            ("平均 TTFT", ttft_val),
+            ("缓存命中", cache_val),
+            ("思考占比", think_val),
+        ]
+        gap = 8
+        f_kl = get_font(13, bold=True)
+        brand_col = parse_color(self._DSH_BRAND)
+
+        if narrow:
+            cw = (width - 20 - gap) // 2
+            tile_h = 70
+            for idx, (kl, kv) in enumerate(kpis):
+                ci = idx % 2
+                ri = idx // 2
+                x0 = 10 + ci * (cw + gap)
+                y0 = 10 + ri * (tile_h + gap)
+                draw_card(draw, (x0, y0, x0 + cw, y0 + tile_h), theme, top_accent_color=brand_col)
+                is_chk = kl == "缓存命中"
+                dot_hex = self._DSH_OK if is_chk else (self._DSH_BRAND_SOFT if kl == "思考占比" else self._DSH_BRAND)
+                self._draw_kpi_label_with_marker(
+                    draw, x0 + 11, y0 + 18, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
+                )
+                f_kv = get_font(22, bold=True)
+                if text_size(draw, kv, f_kv)[0] > cw - 20:
+                    f_kv = get_font(18, bold=True)
+                draw_text_exact(draw, x0 + 11, y0 + 47, kv, f_kv, parse_color(theme.text_primary), anchor="lm")
+            split_y0 = 10 + tile_h * 2 + gap * 2
+        else:
+            cw = (width - 20 - gap * 3) // 4
+            for idx, (kl, kv) in enumerate(kpis):
+                x0 = 10 + idx * (cw + gap)
+                draw_card(draw, (x0, 10, x0 + cw, 88), theme, top_accent_color=brand_col)
+                is_chk = kl == "缓存命中"
+                dot_hex = self._DSH_OK if is_chk else (self._DSH_BRAND_SOFT if kl == "思考占比" else self._DSH_BRAND)
+                self._draw_kpi_label_with_marker(
+                    draw, x0 + 11, 27, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
+                )
+                f_kv = get_font(22, bold=True)
+                if text_size(draw, kv, f_kv)[0] > cw - 20:
+                    f_kv = get_font(18, bold=True)
+                draw_text_exact(draw, x0 + 11, 60, kv, f_kv, parse_color(theme.text_primary), anchor="lm")
+            split_y0 = 96
+
+        # Middle LLM vs Tool split bar card
+        split_y1 = split_y0 + 40
+        draw_card(draw, (10, split_y0, width - 10, split_y1), theme)
+        self._draw_dsh_split_time_bar(
+            draw,
+            22,
+            width - 22,
+            split_y0 + 12,
+            split_y0 + 25,
+            6,
+            overlay.llm_ms,
+            overlay.tool_ms,
+            theme,
+            font_size=12,
+        )
+
+        # Lower sparkline card
+        card_y0 = split_y1 + 8
+        draw_card(draw, (10, card_y0, width - 10, height - 10), theme)
+        hist = [float(v) for v in overlay.context_history if v > 0]
+        turn_n = len(hist)
+        card_title = f"趋势 ({turn_n} 轮)" if narrow else (f"上下文趋势 ({turn_n} 轮)" if turn_n else "上下文趋势")
+        f_ct = get_font(15, bold=True)
+        title_y = card_y0 + 21
+        px = 22
+        px += self._draw_solid_badge(draw, px, title_y, "DSH", brand_col, font_size=12, pad_x=7, height=22) + 7
+        self._draw_aligned_text(draw, px, title_y, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
+        ct_w = text_size(draw, card_title, f_ct)[0]
+
+        range_str = ""
+        range_w = 0
+        if hist:
+            first_str = self._format_tokens_short(int(hist[0]))
+            last_str = self._format_tokens_short(int(hist[-1]))
+            range_str = f"{first_str} → {last_str}" if turn_n > 1 else last_str
+            range_w = text_size(draw, range_str, get_font(14, bold=True))[0]
+
+        px += ct_w + 8
+        max_pill_x = width - 22 - range_w - 8
+        if overlay.turns_steps_badge:
+            bw = text_size(draw, overlay.turns_steps_badge, get_font(12, bold=True))[0] + 14
+            if px + bw < max_pill_x:
+                px += self._draw_dsh_outline_pill(draw, px, title_y, overlay.turns_steps_badge, self._DSH_BRAND, font_size=12, pad_x=7, height=21) + 6
+        if overlay.compaction_count > 0:
+            comp_txt = f"压缩 {overlay.compaction_count} 次"
+            cw_p = text_size(draw, comp_txt, get_font(12, bold=True))[0] + 14
+            if px + cw_p < max_pill_x:
+                self._draw_dsh_outline_pill(draw, px, title_y, comp_txt, self._DSH_BRAND_SOFT, font_size=12, pad_x=7, height=21)
+
+        if hist:
+            self._draw_aligned_text(
+                draw,
+                width - 22,
+                title_y,
+                range_str,
+                get_font(14, bold=True),
+                parse_color(self._DSH_BRAND_SOFT),
+                anchor="rm",
+            )
+            if self._is_sparkline_insufficient(hist):
+                draw_centered_text(
+                    draw,
+                    width / 2,
+                    (card_y0 + 38 + height - 10) / 2,
+                    "数据不足",
+                    get_font(15, bold=True),
+                    parse_color(theme.text_muted),
+                )
+            else:
+                is_flat = self._is_sparkline_flat(hist, flat_threshold=1000.0)
+                chart_min, chart_max, comp_markers = self._auto_scale_history(hist)
+                chart_mid = (chart_min + chart_max) / 2.0
+                y_lbls = (
+                    self._format_tokens_short(int(round(chart_max))),
+                    self._format_tokens_short(int(round(chart_mid))),
+                    self._format_tokens_short(int(round(chart_min))),
+                )
+                draw_sparkline(
+                    draw,
+                    (22, card_y0 + 44, width - 22, height - 42),
+                    hist,
+                    brand_col,
+                    theme,
+                    max_val=chart_max,
+                    min_val=chart_min,
+                    y_labels=y_lbls,
+                    markers=comp_markers,
+                    line_width=3,
+                    last_dot_radius=2,
+                )
+                if is_flat:
+                    draw_text_exact(
+                        draw,
+                        width - 24,
+                        card_y0 + 48,
+                        "无明显变化",
+                        get_font(12, bold=False),
+                        parse_color(theme.text_muted),
+                        anchor="rt",
+                    )
+                f_ax = get_font(13, bold=True)
+                draw_text_exact(draw, 22, height - 24, "T1", f_ax, parse_color(theme.text_muted), anchor="lm")
+                if turn_n >= 3:
+                    mid_t = f"T{(turn_n + 1) // 2}"
+                    draw_text_exact(draw, width / 2, height - 24, mid_t, f_ax, parse_color(theme.text_muted), anchor="cm")
+                cur_pct = (
+                    f"{hist[-1] / overlay.max_tokens * 100.0:.1f}% / {self._format_tokens_short(overlay.max_tokens)}"
+                    if overlay.max_tokens > 0
+                    else last_str
+                )
+                right_ax = f"现在 ({cur_pct}) · {overlay.elapsed_text}"
+                draw_text_exact(draw, width - 22, height - 24, right_ax, f_ax, parse_color(self._DSH_BRAND_SOFT), anchor="rm")
+        else:
+            draw_centered_text(
+                draw,
+                width / 2,
+                (card_y0 + 38 + height - 10) / 2,
                 "暂无多轮上下文趋势数据",
                 get_font(16, bold=True),
                 parse_color(theme.text_muted),

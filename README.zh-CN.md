@@ -24,7 +24,7 @@
 - **丰富的全屏插播层**：支持最多 3 曲线双 Y 轴历史趋势图（严格按传入 `color` 原样渲染，提供 `phosphor` 示波器磷绿、`inverted` 倒色亮底和 `dark` 配色并支持一键切换）、摄像头实时抓拍（支持事件触发自动插播 `camera.auto_overlay`）、AI 动态 KPI 卡片与通知弹窗，支持再次按键关闭。
 - **原生 MCP Server（`/mcp` & `stdio`）**：守护进程启动后直接在 `http://127.0.0.1:8765/mcp` 暴露 Streamable HTTP MCP 端点，提供 **14 个 `screen_*` 工具**（包含 `screen_get_preview` 让多模态 AI 直接“看到”小屏实时画面，以及 `screen_show_ai_trends` 展示 AI 会话趋势）。
 - **Stream Deck 静默无弹窗控制（`/api/sd/*`）**：配合 Elgato Stream Deck「网站 → 后台 GET 请求（`openInBrowser: false`）」实现零窗口切页、调亮度、开关屏、切图表配色及弹窗；掉电卡死时还有 best-effort USB 自动恢复（手动兜底：`scripts/reset_streamdeck_usb.py`）。
-- **网页设置控制台（`/settings`）**：浏览器里直接调亮度、iPad Kiosk 开关、Stream Deck 自动唤醒、快速黑屏补丁、媒体/相机自动插播、AI HUD 自动切页与通知/返回时长，改动经 `/api/settings` 持久化回 `config.yaml`。
+- **网页设置控制台（`/settings`）**：浏览器里直接调亮度、iPad Kiosk 开关、Stream Deck 自动唤醒、快速黑屏补丁、媒体/相机自动插播、AI HUD 自动切页（含 AGY / DSH 独立开关、DSH Bot 策略下拉 `deprioritize` / `ignore` / `include`、任务结束自动趋势图开关及停留时长）与通知/返回时长，改动经 `/api/settings` 持久化回 `config.yaml`。
 - **跨平台自适应系统监控**：CPU 全平台统一按逻辑核心总占用采样，内存自动适配各系统真实口径（macOS 读取 `vm_stat` 对齐活动监视器、Windows 对齐任务管理器 `psutil`、Linux/树莓派按 `MemAvailable` 排除可回收缓存）。
 - **macOS 桌面可选增强**：支持 Mac 息屏/休眠联动熄屏（先推整屏纯黑帧再关背光）、`MediaRemote` 媒体播放自动切页以及原生 Swift 菜单栏启动器（`/Applications/Turing Screen.app`）。
 
@@ -122,6 +122,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 - 单个实体若想自定义显示名，可在配置中添加可选的 `label:` 字段覆盖。
 - 可在 `config.yaml` 或 [config/default_pages.yaml](config/default_pages.yaml) 中调整页面列表、刷新频率、图表默认主题（`phosphor` / `inverted` / `dark`）与联动息屏开关。
 - **可选零 Token AI 会话 HUD（`ai_hud.enabled: true`）**：本地零 Token 监控 Antigravity 会话状态、上下文分类占用及等待/重试告警；需安装 Node.js（通过 `ai_hud.node_path` 配置，Windows/Linux 请调整为本机路径）及 `agy-powertools` 插件的 `session-parser.mjs`（`ai_hud.powertools_parser_path`）。
+- **可选零 Token DSH 会话 HUD（`dsh_hud.enabled: true`）**：增量直读 `~/.dsh/sessions` 多帧 `.jsonl.zstd`（`D1–D4` 视图，靛蓝-青绿双色族），与 AGY 共用 `ai_hud.idle_return_sec`（默认 `20s`）及任务结束「先 `10s` 自动趋势图 → 再 `20s` 柱状复盘」流程；默认 `bot_mode: "deprioritize"` 按 6 层优先级（`AGY > DSH 非 Bot > 主任务/直聊 Bot`）自动过滤定时自动任务、他人共享与外部 Bot，详见 [docs/DSH_HUD_DESIGN.md](docs/DSH_HUD_DESIGN.md)。
 
 ---
 
@@ -169,7 +170,7 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 - **开关与亮度**：`GET .../api/sd/power/{on|off|toggle}`、`GET .../api/sd/brightness/{up|down|0..100}`
 - **图表配色切换**：`GET .../api/sd/chart_theme/{toggle|phosphor|inverted|dark}`
 - **曲线与抓拍**：`GET .../api/sd/chart/ha?entity_id=...&hours=24`、`GET .../api/sd/camera/ha?entity_id=...`、`GET .../api/sd/camera/door`（按 `camera.entity_id` 一键门前抓拍，再按关闭）
-- **AI 视图轮切与趋势**：`GET .../api/sd/ai/cycle`、`GET .../api/sd/ai/trends?duration_sec=30&toggle=true`
+- **AI / DSH 视图轮切与趋势**：`GET .../api/sd/ai/cycle`、`GET .../api/sd/ai/trends?duration_sec=30&toggle=true`、`GET .../api/sd/dsh/trends?duration_sec=30&toggle=true`、`GET .../api/dsh/state`
 - **通知与清屏**：`GET .../api/sd/notify?title=...&body=...&level=warn&duration_sec=15`、`GET .../api/sd/card/status`、`GET .../api/sd/overlay/clear`
 
 ### 3. HTTP JSON 与 MQTT 推送

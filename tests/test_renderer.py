@@ -815,14 +815,27 @@ def test_night_clock_option1_minimal_outdoor_weather():
 
 
 def test_chart_series_color_preserves_caller_color():
-    from turing_screen.renderer.widgets import get_chart_palette, parse_color, resolve_chart_series_color
+    from turing_screen.renderer.widgets import (
+        DATA_COLORS_DARK,
+        DATA_COLORS_LIGHT,
+        get_chart_palette,
+        parse_color,
+        resolve_chart_series_color,
+    )
 
     colors = ("#38BDF8", "#FBBF24", "#F87171", "#34D399", "#A78BFA")
-    for theme_name in ("phosphor", "inverted", "dark"):
+    for theme_name in ("phosphor", "dark"):
         pal = get_chart_palette(theme_name)
         for idx, c in enumerate(colors):
             for count in (1, 2, 3):
                 assert resolve_chart_series_color(c, pal, idx, count) == parse_color(c)
+
+    inv_pal = get_chart_palette("inverted")
+    for d_col, l_col in zip(DATA_COLORS_DARK, DATA_COLORS_LIGHT):
+        assert resolve_chart_series_color(d_col, inv_pal, 0, 3) == parse_color(l_col)
+    for custom in ("#FBBF24", "#F87171", "#34D399"):
+        assert resolve_chart_series_color(custom, inv_pal, 0, 2) == parse_color(custom)
+    assert resolve_chart_series_color("", inv_pal, 1, 3) == parse_color(DATA_COLORS_LIGHT[1])
 
 
 def test_notice_option1_and_camera_option3_overlays():
@@ -879,3 +892,109 @@ def test_notice_option1_and_camera_option3_overlays():
     state.show_image(green_cam, caption="", duration_sec=15.0, overlay_key="camera:front")
     cam_blank_img = renderer.render(state, now=now)
     assert cam_blank_img.getpixel((240, 4)) == (16, 22, 38)
+
+
+def test_v1_1_media_ivory_night_clock_device_pills_and_card_sparkline():
+    from PIL import ImageDraw
+    from turing_screen.renderer.widgets import draw_sparkline, parse_color
+
+    cfg, state = _make_state()
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 18, 22, 30, 0)
+
+    # 1. now_playing keeps classic red #EF4444 while playing (mini bar stays #F472B6)
+    state.set_page("now_playing")
+    state.set_media(
+        MediaPlaybackState(
+            is_playing=True,
+            title="夜曲",
+            artist="周杰伦",
+            duration_sec=226.0,
+            elapsed_sec=96.0,
+            sampled_at=now.timestamp(),
+        )
+    )
+    img_np = renderer.render(state, now=now)
+    lower_px = [img_np.getpixel((x, y)) for x in range(10, 468, 2) for y in range(110, 305, 2)]
+    assert (239, 68, 68) in lower_px
+    assert (244, 114, 182) not in lower_px
+    assert (230, 207, 168) not in lower_px
+
+    # 2. night_clock uses low-glare #8C97AD by default and supports configurable warm #C9A98A
+    state.set_page("night_clock")
+    img_night = renderer.render(state, now=now)
+    clock_px = [img_night.getpixel((x, y)) for x in range(100, 380, 3) for y in range(40, 145, 3)]
+    assert (140, 151, 173) in clock_px
+    assert (175, 192, 214) not in clock_px
+
+    cfg.theme.night_primary = "#C9A98A"
+    img_night_warm = PageRenderer(cfg).render(state, now=now)
+    warm_px = [img_night_warm.getpixel((x, y)) for x in range(100, 380, 3) for y in range(40, 145, 3)]
+    assert (201, 169, 138) in warm_px
+
+    # 3. _collect_active_alerts: rack_fan -> ok green, soup_cooker/blanket -> warn amber, off -> unrendered
+    _, s_dev = _make_state()
+    assert renderer._collect_active_alerts(s_dev) == []
+    s_dev.set_sensor("rack_fan", "on")
+    s_dev.set_sensor("soup_cooker", "on")
+    s_dev.set_sensor("blanket_main", "on")
+    alerts = renderer._collect_active_alerts(s_dev)
+    assert ("弱扇", "ok", cfg.theme.ok) in alerts
+    assert ("煲", "warn", cfg.theme.warn) in alerts
+    assert ("主毯", "warn", cfg.theme.warn) in alerts
+
+    # 4. CardOverlay sparkline adapts min_val vertically and shows "数据不足" fallback for <3 or flat series
+    accent_rgb = parse_color(cfg.theme.accent)
+    state.show_card(
+        title="温度摘要",
+        items=[CardItem(label="酒柜", value="20.3", unit="°C")],
+        chart_values=[19.4, 19.8, 20.1, 20.6, 21.2, 20.3],
+        footer="Footer",
+        duration_sec=15.0,
+    )
+    img_card_curve = renderer.render(state, now=now)
+    ys_curve = [y for y in range(215, 285) for x in range(50, 445, 2) if img_card_curve.getpixel((x, y)) == accent_rgb]
+    assert ys_curve and (max(ys_curve) - min(ys_curve)) >= 25
+
+    # 4. CardOverlay sparkline splits <3 ("数据不足") vs >=3 flat (<0.2 span draws centered flat line)
+    state.show_card(
+        title="温度摘要",
+        items=[CardItem(label="酒柜", value="20.0", unit="°C")],
+        chart_values=[20.0, 21.0],
+        footer="Footer",
+        duration_sec=15.0,
+    )
+    im_insuff = renderer.render(state, now=now)
+    assert im_insuff.size == (480, 320)
+    ys_bad = [y for y in range(215, 285) for x in range(100, 445, 2) if im_insuff.getpixel((x, y)) == accent_rgb]
+    assert ys_bad == []
+
+    for flat_vals in ([20.0, 20.05, 20.02], [-2.0, -2.05, -2.02]):
+        state.show_card(
+            title="温度摘要",
+            items=[CardItem(label="酒柜", value=str(flat_vals[-1]), unit="°C")],
+            chart_values=flat_vals,
+            footer="Footer",
+            duration_sec=15.0,
+        )
+        im_flat = renderer.render(state, now=now)
+        assert im_flat.size == (480, 320)
+        ys_flat = [y for y in range(215, 285) for x in range(100, 440, 2) if im_flat.getpixel((x, y)) == accent_rgb]
+        assert ys_flat and len(set(ys_flat)) <= 8
+
+    # 5. draw_sparkline handles 3-tuple y_labels and last_dot_radius
+    canvas = Image.new("RGB", (300, 100), parse_color(cfg.theme.card_bg))
+    draw = ImageDraw.Draw(canvas)
+    draw_sparkline(
+        draw,
+        (10, 10, 290, 90),
+        [19.4, 20.2, 21.2, 20.5],
+        accent_rgb,
+        cfg.theme,
+        max_val=21.4,
+        min_val=19.2,
+        y_labels=("21.4", "20.3", "19.2"),
+        line_width=3,
+        last_dot_radius=2,
+    )
+    assert canvas.size == (300, 100)

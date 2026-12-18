@@ -33,6 +33,7 @@ from turing_screen.state import (
     AiContextCategory,
     AiContextState,
     AiTaskItem,
+    AiTrendsOverlay,
     CardItem,
     CardOverlay,
     MediaPlaybackState,
@@ -114,7 +115,9 @@ def test_ai_hud_config_defaults_and_yaml(tmp_path):
     assert default_cfg.ai_hud.enabled is False
     assert default_cfg.ai_hud.auto_switch is True
     assert default_cfg.ai_hud.poll_interval_sec == 3.0
-    assert default_cfg.ai_hud.idle_return_sec == 90.0
+    assert default_cfg.ai_hud.idle_return_sec == 20.0
+    assert default_cfg.ai_hud.auto_show_trends is True
+    assert default_cfg.ai_hud.auto_trends_duration_sec == 10.0
     assert default_cfg.ai_hud.long_task_notify_sec == 30.0
     assert default_cfg.ai_hud.cache_warn_threshold == 40.0
     assert default_cfg.ai_hud.context_warn_threshold == 80.0
@@ -133,6 +136,8 @@ ai_hud:
   auto_switch: false
   poll_interval_sec: 5.0
   idle_return_sec: 45.0
+  auto_show_trends: false
+  auto_trends_duration_sec: 15.0
   long_task_notify_sec: 20.0
   cache_warn_threshold: 35.0
   context_warn_threshold: 75.0
@@ -154,6 +159,8 @@ pages:
     assert cfg.ai_hud.auto_switch is False
     assert cfg.ai_hud.poll_interval_sec == 5.0
     assert cfg.ai_hud.idle_return_sec == 45.0
+    assert cfg.ai_hud.auto_show_trends is False
+    assert cfg.ai_hud.auto_trends_duration_sec == 15.0
     assert cfg.ai_hud.long_task_notify_sec == 20.0
     assert cfg.ai_hud.cache_warn_threshold == 35.0
     assert cfg.ai_hud.context_warn_threshold == 75.0
@@ -190,10 +197,10 @@ def test_parse_session_payload_4_buckets_and_metrics():
     assert len(ctx.context_history) == 24
     assert ctx.context_history[0] == 7000
 
-    # Verify 4 fixed Chinese buckets + fallback '其他' for Unspecified, free skipped, descending sort
+    # Verify 4 fixed Chinese buckets (Sky Blue + Violet dual-family) + fallback '其他', free skipped, descending sort
     assert [c.label for c in ctx.categories] == ["对话消息", "工具与 MCP", "系统与规则", "技能与插件", "其他"]
     assert [c.tokens for c in ctx.categories] == [103_000, 11_600, 7_900, 6_500, 600]
-    assert [c.color for c in ctx.categories] == ["#34D399", "#A78BFA", "#38BDF8", "#FBBF24", "#94A3B8"]
+    assert [c.color for c in ctx.categories] == ["#7DD3FC", "#A78BFA", "#7C93C9", "#C4B5FD", "#94A3B8"]
 
     # Free entries skipped; keyword matching maps Custom Tool -> 工具与 MCP and unrecognized -> 其他
     buckets = aggregate_context_categories(
@@ -330,11 +337,12 @@ def test_runtime_ai_hud_strategy1_and_page_suppression():
     a2_music_img = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
     assert a2_music_img.tobytes() != full_music_img.tobytes()
 
-    # AI finishes (long task pops 5s task_done notice; clearing it reveals A1 with mini music bar)
+    # AI finishes -> auto-pops 10s Demo 8 trends overlay; clearing it reveals A1 with mini music bar
     mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=110.0)
     assert rt.poll_ai_context_once(now_mono=110.0) is True
-    assert isinstance(rt.state.get_active_overlay(), NoticeOverlay)
-    rt.clear_overlay()
+    ov_tr = rt.state.get_active_overlay()
+    assert isinstance(ov_tr, AiTrendsOverlay) and ov_tr.auto_triggered is True
+    rt.clear_overlay(now_mono=112.0)
     a1_music_img = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
     assert a1_music_img.tobytes() != a2_music_img.tobytes()
     assert a1_music_img.tobytes() != full_music_img.tobytes()
@@ -347,9 +355,9 @@ def test_runtime_ai_hud_strategy1_and_page_suppression():
     assert rt.state.ai_auto_suppressed is False
     assert rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt).tobytes() == a1_music_img.tobytes()
 
-    # After idle_return_sec (90s) with no updates, AI auto-switch releases back to full-cover now_playing
+    # After idle_return_sec (90s after trends clear at 112.0 -> 203.0), AI auto-switch releases to full-cover now_playing
     mock_ai.poll.return_value = None
-    assert rt.poll_ai_context_once(now_mono=201.0) is True
+    assert rt.poll_ai_context_once(now_mono=203.0) is True
     assert rt.state.ai_auto_active is False
     assert rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt).tobytes() == full_music_img.tobytes()
 
@@ -389,14 +397,15 @@ def test_runtime_ai_hud_ignores_stale_complete_on_cold_start():
     rt.poll_ai_context_once(now_mono=110.0)
     assert rt.state.ai_auto_active is True
 
-    # Completion keeps the HUD for the existing 90s idle tail
+    # Completion pops 10s auto trends then keeps the HUD for the configured 90s idle tail (120 -> 130 -> 220)
     mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=120.0)
     rt.poll_ai_context_once(now_mono=120.0)
     assert rt.state.ai_auto_active is True
+    assert isinstance(rt.state.get_active_overlay(), AiTrendsOverlay)
     mock_ai.poll.return_value = None
-    assert rt.poll_ai_context_once(now_mono=209.0) is False
+    assert rt.poll_ai_context_once(now_mono=219.0) is False
     assert rt.state.ai_auto_active is True
-    assert rt.poll_ai_context_once(now_mono=211.0) is True
+    assert rt.poll_ai_context_once(now_mono=221.0) is True
     assert rt.state.ai_auto_active is False
 
     # A later completed session change while inactive still must not re-activate
@@ -484,11 +493,21 @@ def test_a3_alerts_dedup_and_lifecycle():
     rt.poll_ai_context_once(now_mono=43.0)
     assert rt.state.get_active_overlay() is None
 
-    # 4. Short task (< 30s) does NOT trigger task_done, long task (>= 30s) on same conv DOES trigger 5s green notice
+    # 4a. With auto_show_trends=True (default), running -> complete auto-pops 10s Demo 8 trends even on short tasks
     p_short_done = _sample_payload(status="complete")
     p_short_done["progress"]["elapsedMs"] = 12_000
     mock_ai.poll.return_value = parse_session_payload(p_short_done)
     rt.poll_ai_context_once(now_mono=46.0)
+    ov_trend = rt.state.get_active_overlay()
+    assert isinstance(ov_trend, AiTrendsOverlay) and ov_trend.auto_triggered is True
+    rt.clear_overlay(now_mono=47.0)
+
+    # 4b. With auto_show_trends=False, short task (< 30s) skips notice and long task (>= 30s) triggers 5s task_done notice
+    cfg.ai_hud.auto_show_trends = False
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="running"))
+    rt.poll_ai_context_once(now_mono=48.0)
+    mock_ai.poll.return_value = parse_session_payload(p_short_done)
+    rt.poll_ai_context_once(now_mono=49.0)
     assert rt.state.get_active_overlay() is None
 
     mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="running"))
@@ -663,10 +682,16 @@ def test_render_all_8_ai_hud_views_smoke():
     rt.state.set_ai_context(parse_session_payload(_sample_payload(status="running")))
     img3 = renderer.render(rt.state, now=now)
 
-    # Verify crisp vector checkmark pixels exist for completed step 0 at cx=37, cy=112 in Demo 3
-    ok_rgb = parse_color(cfg.theme.ok)
-    check_patch = [img3.getpixel((x, y)) for x in range(32, 43) for y in range(107, 118)]
-    assert ok_rgb in check_patch
+    # Verify muted #64748B vector checkmark pixels exist for completed step 0 at cx=37, cy=121.5 in Demo 3
+    muted_check_rgb = parse_color("#64748B")
+    check_patch = [img3.getpixel((x, y)) for x in range(32, 43) for y in range(115, 129)]
+    assert muted_check_rgb in check_patch
+
+    # Verify AGY A1/A2 top accent stripe clearance rows (y=16, 17) remain card bg #151B2B
+    card_bg = parse_color(cfg.theme.card_bg)
+    for frame_im in (img1, img2, img3):
+        for cy in (16, 17):
+            assert all(frame_im.getpixel((cx, cy)) == card_bg for cx in range(22, 459))
 
     # Demo 4: A2 activity fallback + music
     p4 = _sample_payload(status="running")
@@ -757,7 +782,7 @@ def test_v2_visual_spec_red_mini_bar_and_a2_window():
     assert len(win_music) == 4 and any(t.title == "Step 3" for t in win_music)
     assert len(win_plain) == 5 and any(t.title == "Step 3" for t in win_plain)
 
-    # 2. Verify #EF4444 red mini music bar pixels appear in y=274..310 when music is playing
+    # 2. Verify HUD mini music bar uses rose-pink #F472B6 accent (no #EF4444 or #E6CFA8 in y=274..310)
     rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
     rt.state.ai_auto_active = True
     rt.state.set_ai_context(parse_session_payload(_sample_payload(status="complete")))
@@ -772,7 +797,13 @@ def test_v2_visual_spec_red_mini_bar_and_a2_window():
     )
     img_with_music = renderer.render(rt.state, now=now)
     music_band = [img_with_music.getpixel((x, y)) for x in range(10, 470, 2) for y in range(274, 311)]
-    assert (239, 68, 68) in music_band
+    assert (244, 114, 182) in music_band
+    assert (239, 68, 68) not in music_band
+    assert (230, 207, 168) not in music_band
+    badge_px = [img_with_music.getpixel((x, y)) for x in range(23, 42) for y in range(281, 298)]
+    assert (244, 114, 182) in badge_px
+    assert parse_color(cfg.theme.bg) in badge_px
+    assert (255, 255, 255) not in badge_px
 
     # 3. Verify draw_sparkline accepts line_width=3
     canvas = Image.new("RGB", (480, 320), parse_color(cfg.theme.bg))
@@ -891,6 +922,7 @@ def test_unknown_capacity_used_percent_none_semantics():
     cfg = load_config(DEFAULT_CONFIG_PATH)
     cfg.ai_hud.enabled = True
     cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.auto_show_trends = False
     cfg.ai_hud.long_task_notify_sec = 30.0
     renderer = PageRenderer(cfg)
     now = datetime(2026, 12, 14, 12, 30, 0)
@@ -1285,3 +1317,388 @@ def test_multi_source_extra_conversations_globs_picks_latest(tmp_path, monkeypat
     assert res2 is not None
     assert seen_cmds[-1][-2] == "conv-desktop"
     assert seen_cmds[-1][-1] == str(desktop_app.resolve())
+
+
+def test_now_playing_and_desk_home_mode_badges():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.media.auto_switch = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+    )
+    fixed_dt = datetime(2026, 12, 16, 21, 30, 0)
+    rt.state.set_media(
+        MediaPlaybackState(
+            is_playing=True,
+            title="Right Here Waiting",
+            artist="Richard Marx",
+            duration_sec=260.0,
+            elapsed_sec=40.0,
+            sampled_at=fixed_dt.timestamp(),
+        )
+    )
+    rt.state.media_auto_active = True
+
+    # 1. desk_home auto-music with AI un-suppressed (clean, no inline suffix or cue)
+    rt.state.ai_auto_active = False
+    rt.state.ai_auto_suppressed = False
+    img_auto_clean = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    # 2. desk_home auto-music with AI suppressed & idle/complete (right cue "● AI 静音")
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="complete")))
+    rt.state.ai_auto_active = True
+    rt.state.ai_auto_suppressed = True
+    img_desk_muted = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    # 3. desk_home auto-music with AI suppressed & running (right cue "● AI 后台")
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="running")))
+    img_desk_bg = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    # 4. Manually pinned now_playing with inline "· 固定" and right cue "● AI" only when running
+    rt.set_page("now_playing")
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="complete")))
+    img_pinned_idle = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="running")))
+    img_pinned_run = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    badge_box = (220, 126, 458, 150)
+    badge_crops = [
+        img.crop(badge_box).tobytes()
+        for img in (img_auto_clean, img_desk_muted, img_desk_bg, img_pinned_idle, img_pinned_run)
+    ]
+    assert len(set(badge_crops)) == 5
+
+    # Pinned now_playing without music & with AI HUD disabled both render cleanly
+    rt.state.set_media(MediaPlaybackState())
+    img_pinned_empty = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+    assert img_pinned_empty.size == (480, 320)
+    assert img_pinned_empty.crop(badge_box).tobytes() != img_auto_clean.crop(badge_box).tobytes()
+
+    cfg.ai_hud.enabled = False
+    img_pinned_no_ai = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+    assert img_pinned_no_ai.size == (480, 320)
+    assert img_pinned_no_ai.crop(badge_box).tobytes() != img_pinned_empty.crop(badge_box).tobytes()
+
+    # Raw desk_home (no music) integrates status into the clock-card bottom line (y=198)
+    cfg.ai_hud.enabled = True
+    rt.state.media_auto_active = False
+    rt.set_page("desk_home")
+    rt.state.ai_auto_active = False
+    rt.state.ai_auto_suppressed = False
+    img_home_clean = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    rt.state.ai_auto_active = True
+    rt.state.ai_auto_suppressed = True
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="complete")))
+    img_home_muted = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    rt.state.set_ai_context(parse_session_payload(_sample_payload(status="running")))
+    img_home_bg = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    rt.state.ai_auto_suppressed = False
+    rt.toggle_page("desk_home", "desk_home")
+    img_home_peek = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
+
+    home_badge_box = (20, 186, 268, 210)
+    home_crops = [img.crop(home_badge_box).tobytes() for img in (img_home_clean, img_home_muted, img_home_bg, img_home_peek)]
+    assert len(set(home_crops)) == 4
+
+
+def test_desk_home_ai_suppression_auto_resets_on_new_run():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.media.auto_switch = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=True,
+    )
+    mock_ai = MagicMock()
+    mock_ai.fail_streak = 0
+    mock_ai.last_error = ""
+    rt._ai_collector = mock_ai
+
+    def _make_ctx(conv_id: str, status: str, turn_count: int) -> AiContextState:
+        p = _sample_payload(status=status)
+        p["conversationId"] = conv_id
+        p["telemetry"]["turnCount"] = turn_count
+        return parse_session_payload(p, updated_at=100.0)
+
+    # Start running on c1 turn 3
+    mock_ai.poll.return_value = _make_ctx("c1", "running", 3)
+    assert rt.poll_ai_context_once(now_mono=10.0) is True
+    assert rt.state.ai_auto_active is True
+    assert rt.state.ai_auto_suppressed is False
+
+    # Exit via cycle_ai_view -> desk_home with ai_auto_suppressed=True
+    assert rt.cycle_ai_view()["view"] == "ai_trends"
+    assert rt.cycle_ai_view()["ai_auto_suppressed"] is True
+    assert rt.state.active_page_id == "desk_home"
+
+    # Same running turn stays suppressed
+    mock_ai.poll.return_value = _make_ctx("c1", "running", 3)
+    rt.poll_ai_context_once(now_mono=13.0)
+    assert rt.state.ai_auto_suppressed is True
+
+    # Collector transient stale -> running recovery on same (c1, turn 3) stays suppressed
+    mock_ai.poll.return_value = None
+    mock_ai.fail_streak = 3
+    rt.poll_ai_context_once(now_mono=16.0)
+    assert rt.state.get_ai_context().status == "stale"
+    assert rt.state.ai_auto_suppressed is True
+
+    mock_ai.fail_streak = 0
+    mock_ai.poll.return_value = _make_ctx("c1", "running", 3)
+    rt.poll_ai_context_once(now_mono=19.0)
+    assert rt.state.ai_auto_suppressed is True
+
+    # Completion stays suppressed (until idle_return_sec or next run)
+    mock_ai.poll.return_value = _make_ctx("c1", "complete", 3)
+    rt.poll_ai_context_once(now_mono=22.0)
+    assert rt.state.ai_auto_suppressed is True
+    rt.clear_overlay()
+
+    # New run (complete -> running, turn 4) clears suppression and wakes loop
+    mock_ai.poll.return_value = _make_ctx("c1", "running", 4)
+    assert rt.poll_ai_context_once(now_mono=30.0) is True
+    assert rt.state.ai_auto_suppressed is False
+
+    # Direct turn increment while still running also clears suppression
+    assert rt.cycle_ai_view()["view"] == "ai_trends"
+    assert rt.cycle_ai_view()["ai_auto_suppressed"] is True
+    mock_ai.poll.return_value = _make_ctx("c1", "running", 5)
+    assert rt.poll_ai_context_once(now_mono=40.0) is True
+    assert rt.state.ai_auto_suppressed is False
+
+    # Switching to a different running conversation also clears suppression
+    assert rt.cycle_ai_view()["view"] == "ai_trends"
+    assert rt.cycle_ai_view()["ai_auto_suppressed"] is True
+    mock_ai.poll.return_value = _make_ctx("c2", "running", 1)
+    assert rt.poll_ai_context_once(now_mono=50.0) is True
+    assert rt.state.ai_auto_suppressed is False
+
+    # Abandoned peek on desk_home stays suppressed on same turn, then clears snapshot & restores media on new turn
+    rt.toggle_page("desk_home", "desk_home")
+    assert rt.state.ai_auto_suppressed is True
+    assert rt.state.media_auto_suppressed is True
+    assert rt.state.return_snapshot is not None
+
+    mock_ai.poll.return_value = _make_ctx("c2", "running", 1)
+    rt.poll_ai_context_once(now_mono=53.0)
+    assert rt.state.ai_auto_suppressed is True
+    assert rt.state.return_snapshot is not None
+
+    mock_ai.poll.return_value = _make_ctx("c2", "running", 2)
+    assert rt.poll_ai_context_once(now_mono=60.0) is True
+    assert rt.state.ai_auto_suppressed is False
+    assert rt.state.media_auto_suppressed is False
+    assert rt.state.return_snapshot is None
+
+    # Manually pinned pages (now_playing / event_feed) stay suppressed across new runs and new conversations
+    rt.set_page("now_playing")
+    assert rt.state.ai_auto_suppressed is True
+    mock_ai.poll.return_value = _make_ctx("c2", "complete", 2)
+    rt.poll_ai_context_once(now_mono=65.0)
+    mock_ai.poll.return_value = _make_ctx("c2", "running", 3)
+    rt.poll_ai_context_once(now_mono=70.0)
+    assert rt.state.ai_auto_suppressed is True
+    mock_ai.poll.return_value = _make_ctx("c3", "running", 1)
+    rt.poll_ai_context_once(now_mono=75.0)
+    assert rt.state.ai_auto_suppressed is True
+
+    rt.set_page("event_feed")
+    assert rt.state.ai_auto_suppressed is True
+    mock_ai.poll.return_value = _make_ctx("c3", "running", 2)
+    rt.poll_ai_context_once(now_mono=80.0)
+    assert rt.state.ai_auto_suppressed is True
+
+
+def test_agy_10s_trends_then_20s_bar_summary_lifecycle():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.auto_show_trends = True
+    cfg.ai_hud.auto_trends_duration_sec = 10.0
+    cfg.ai_hud.idle_return_sec = 20.0
+
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    mock_ai = MagicMock()
+    rt._ai_collector = mock_ai
+
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="running"), updated_at=100.0)
+    assert rt.poll_ai_context_once(now_mono=100.0) is True
+    assert rt.state.ai_auto_active is True
+
+    # Running -> complete activates 10s auto trends (100 -> 110) followed by 20s A1 bar view (110 -> 130)
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=105.0)
+    assert rt.poll_ai_context_once(now_mono=105.0) is True
+    ov = rt.state.get_active_overlay()
+    assert isinstance(ov, AiTrendsOverlay) and ov.auto_triggered is True
+    assert ov.expires_at is not None
+
+    mock_ai.poll.return_value = None
+    assert rt.poll_ai_context_once(now_mono=114.0) is False
+    assert rt.state.ai_auto_active is True
+    assert rt.poll_ai_context_once(now_mono=134.0) is False
+    assert rt.state.ai_auto_active is True
+    assert rt.poll_ai_context_once(now_mono=135.5) is True
+    assert rt.state.ai_auto_active is False
+
+    # Starting a new running session immediately clears an active auto_triggered AiTrendsOverlay
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="running"), updated_at=200.0)
+    rt.poll_ai_context_once(now_mono=200.0)
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=205.0)
+    rt.poll_ai_context_once(now_mono=205.0)
+    assert isinstance(rt.state.get_active_overlay(), AiTrendsOverlay)
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="running"), updated_at=207.0)
+    rt.poll_ai_context_once(now_mono=207.0)
+    assert rt.state.get_active_overlay() is None
+
+    # Disabling auto_show_trends skips trends and returns after 20s directly
+    cfg.ai_hud.auto_show_trends = False
+    cfg.ai_hud.alert_on_task_done = False
+    mock_ai.poll.return_value = parse_session_payload(_sample_payload(status="complete"), updated_at=210.0)
+    rt.poll_ai_context_once(now_mono=210.0)
+    assert rt.state.get_active_overlay() is None
+    mock_ai.poll.return_value = None
+    assert rt.poll_ai_context_once(now_mono=229.0) is False
+    assert rt.state.ai_auto_active is True
+    assert rt.poll_ai_context_once(now_mono=230.5) is True
+    assert rt.state.ai_auto_active is False
+
+    # Fast AGY turn jumping directly complete(turn 1) -> complete(turn 2) re-activates HUD & auto-trends
+    cfg.ai_hud.auto_show_trends = True
+    p_fast = _sample_payload(status="complete")
+    p_fast["telemetry"]["turnCount"] = 20
+    mock_ai.poll.return_value = parse_session_payload(p_fast, updated_at=250.0)
+    assert rt.poll_ai_context_once(now_mono=250.0) is True
+    assert rt.state.ai_auto_active is True
+    ov_fast = rt.state.get_active_overlay()
+    assert isinstance(ov_fast, AiTrendsOverlay) and ov_fast.auto_triggered is True
+    mock_ai.poll.return_value = None
+    assert rt.poll_ai_context_once(now_mono=265.0) is False
+    assert rt.state.ai_auto_active is True
+    assert rt.poll_ai_context_once(now_mono=280.5) is True
+    assert rt.state.ai_auto_active is False
+
+
+def test_v1_1_danger_badge_and_ai_trends_q7_scaling_and_insufficient_data():
+    import pytest
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 18, 10, 30, 0)
+
+    # 1. A3 retrying danger badge uses solid #DC2626 + pure white text, sub_tag uses danger_bg #3A1A20
+    state = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False).state
+    state.show_notice(
+        title="上游服务繁忙 (503)",
+        body="系统正在自动退避重试。",
+        level="alert",
+        duration_sec=60.0,
+        source_badge="重试 #3",
+        sub_tag="异常监控",
+        right_value="96s",
+        right_label="静默",
+        show_progress_bar=False,
+        notice_key="ai:retrying",
+    )
+    img_retry = renderer.render(state, now=now)
+    badge_px = [img_retry.getpixel((x, y)) for x in range(30, 130) for y in range(22, 59)]
+    tag_px = [img_retry.getpixel((x, y)) for x in range(120, 260) for y in range(24, 57)]
+    assert (220, 38, 38) in badge_px
+    assert (255, 255, 255) in badge_px
+    assert (58, 26, 32) in tag_px
+
+    # 2. Merged Q7 sparkline bounds (no 10*min cliff) & insufficient (<3) vs flat split
+    lo_wide, hi_wide, _ = PageRenderer._auto_scale_history([10_000.0, 50_000.0, 150_000.0])
+    assert lo_wide == pytest.approx(8_000.0)
+    assert hi_wide == pytest.approx(164_000.0)
+
+    lo_edge, hi_edge, _ = PageRenderer._auto_scale_history([10_000.0, 50_000.0, 100_000.0])
+    assert lo_edge == pytest.approx(8_000.0)
+    assert hi_edge == pytest.approx(109_000.0)
+
+    lo_norm, hi_norm, _ = PageRenderer._auto_scale_history([40_000.0, 60_000.0, 100_000.0])
+    assert lo_norm == pytest.approx(34_000.0)
+    assert hi_norm == pytest.approx(106_000.0)
+
+    assert PageRenderer._is_sparkline_insufficient([10_000.0, 20_000.0]) is True
+    assert PageRenderer._is_sparkline_insufficient([100_000.0, 100_400.0, 100_500.0]) is False
+    assert PageRenderer._is_sparkline_flat([100_000.0, 100_400.0, 100_500.0], flat_threshold=1000.0) is True
+    assert PageRenderer._is_sparkline_flat([10_000.0, 12_000.0, 15_000.0], flat_threshold=1000.0) is False
+
+    # 3. AiTrendsOverlay: <3 points hides curve ("数据不足"); >=3 flat draws centered line ("无明显变化")
+    accent_rgb = parse_color(cfg.theme.accent)
+    state.show_ai_trends(
+        model_badge="G4 Neon",
+        request_count=3,
+        elapsed_text="12s",
+        latest_tps=120.0,
+        avg_ttft_sec=1.5,
+        cache_hit_percent=90.0,
+        thinking_percent=20.0,
+        context_history=[18_000, 24_000],
+        max_tokens=512_000,
+        duration_sec=30.0,
+    )
+    im_bad = renderer.render(state, now=now)
+    assert im_bad.size == (480, 320)
+    plot_px_bad = [im_bad.getpixel((x, y)) for x in range(80, 420, 4) for y in range(160, 276)]
+    assert accent_rgb not in plot_px_bad
+
+    state.show_ai_trends(
+        model_badge="G4 Neon",
+        request_count=3,
+        elapsed_text="12s",
+        latest_tps=120.0,
+        avg_ttft_sec=1.5,
+        cache_hit_percent=90.0,
+        thinking_percent=20.0,
+        context_history=[100_000, 100_200, 100_300],
+        max_tokens=512_000,
+        duration_sec=30.0,
+    )
+    im_flat = renderer.render(state, now=now)
+    assert im_flat.size == (480, 320)
+    plot_px_flat = [im_flat.getpixel((x, y)) for x in range(80, 420, 4) for y in range(160, 276)]
+    assert accent_rgb in plot_px_flat
+
+    # 4. Header <=3 pills drop order: subagent -> model -> warn -> non-solid status; solid status always kept
+    assert PageRenderer._select_header_pills(
+        400.0, status_w=60, warn_w=70, model_w=75, subagent_w=65, status_solid=True, max_pills=3
+    ) == (True, True, True, False)
+    assert PageRenderer._select_header_pills(
+        150.0, status_w=60, warn_w=70, model_w=75, subagent_w=65, status_solid=True, max_pills=3
+    ) == (True, True, False, False)
+    assert PageRenderer._select_header_pills(
+        90.0, status_w=60, warn_w=70, model_w=75, subagent_w=65, status_solid=True, max_pills=3
+    ) == (True, False, False, False)
+    assert PageRenderer._select_header_pills(
+        30.0, status_w=60, warn_w=70, model_w=75, subagent_w=65, status_solid=True, max_pills=3
+    ) == (True, False, False, False)
+    assert PageRenderer._select_header_pills(
+        30.0, status_w=60, warn_w=70, model_w=75, subagent_w=65, status_solid=False, max_pills=3
+    ) == (False, False, False, False)
+    # Tighter subagent_avail_w (~12-char repo protection) drops subagent even when avail_w could fit all 3
+    assert PageRenderer._select_header_pills(
+        300.0,
+        status_w=0,
+        warn_w=80,
+        model_w=80,
+        subagent_w=75,
+        status_solid=False,
+        max_pills=3,
+        subagent_avail_w=200.0,
+    ) == (False, True, True, False)

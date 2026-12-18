@@ -49,6 +49,17 @@ class ThemeConfig:
     warn: str = "#FBBF24"
     danger: str = "#F87171"
     chart_theme: str = "phosphor"
+    card_hi: str = "#1E293B"
+    text_secondary: str = "#CBD5E1"
+    danger_solid: str = "#DC2626"
+    media: str = "#F472B6"
+    media_bg: str = ""
+    night_primary: str = "#8C97AD"
+    danger_bg: str = "#3A1A20"
+    warn_bg: str = "#3A2C10"
+    ok_bg: str = "#10301F"
+    info_bg: str = "#0E2A3A"
+    ai_bg: str = "#231C3F"
 
 
 @dataclass(slots=True)
@@ -140,7 +151,9 @@ class AiHudConfig:
     enabled: bool = False
     auto_switch: bool = True
     poll_interval_sec: float = 3.0
-    idle_return_sec: float = 90.0
+    idle_return_sec: float = 20.0
+    auto_show_trends: bool = True
+    auto_trends_duration_sec: float = 10.0
     long_task_notify_sec: float = 30.0
     cache_warn_threshold: float = 40.0
     context_warn_threshold: float = 80.0
@@ -153,6 +166,28 @@ class AiHudConfig:
     powertools_parser_path: str = "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
     conversations_dir: str = "~/.gemini/antigravity/conversations"
     extra_conversations_globs: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class DshHudConfig:
+    enabled: bool = False
+    auto_switch: bool = True
+    poll_interval_sec: float = 2.0
+    idle_return_sec: float = 20.0
+    long_task_notify_sec: float = 30.0
+    stale_running_sec: float = 180.0
+    cache_warn_threshold: float = 40.0
+    context_warn_threshold: float = 80.0
+    alert_on_waiting: bool = True
+    alert_on_retrying: bool = True
+    alert_on_task_done: bool = True
+    sessions_dir: str = "~/.dsh/sessions"
+    projcache_dir: str = "~/.dsh/storages/session_projcache/sessions"
+    bot_mode: str = "deprioritize"  # deprioritize | include | ignore
+    exclude_cwd_globs: list[str] = field(
+        default_factory=lambda: ["*acp-tool-free-run*", "*acp-listing-sessions*"]
+    )
+    zstd_path: str = "zstd"
 
 
 @dataclass(slots=True)
@@ -177,6 +212,7 @@ class AppConfig:
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
     ai_hud: AiHudConfig = field(default_factory=AiHudConfig)
+    dsh_hud: DshHudConfig = field(default_factory=DshHudConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
     notice: NoticeConfig = field(default_factory=NoticeConfig)
     source_path: Path | None = None
@@ -251,6 +287,17 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         warn=str(th_raw.get("warn", "#FBBF24")),
         danger=str(th_raw.get("danger", "#F87171")),
         chart_theme=str(th_raw.get("chart_theme", "phosphor")),
+        card_hi=str(th_raw.get("card_hi", "#1E293B")),
+        text_secondary=str(th_raw.get("text_secondary", "#CBD5E1")),
+        danger_solid=str(th_raw.get("danger_solid", "#DC2626")),
+        media=str(th_raw.get("media", "#F472B6")),
+        media_bg=str(th_raw.get("media_bg", "")),
+        night_primary=str(th_raw.get("night_primary", "#8C97AD")),
+        danger_bg=str(th_raw.get("danger_bg", "#3A1A20")),
+        warn_bg=str(th_raw.get("warn_bg", "#3A2C10")),
+        ok_bg=str(th_raw.get("ok_bg", "#10301F")),
+        info_bg=str(th_raw.get("info_bg", "#0E2A3A")),
+        ai_bg=str(th_raw.get("ai_bg", "#231C3F")),
     )
 
     demo_raw = raw_data.get("demo_sensors", {}) or {}
@@ -401,7 +448,9 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         enabled=bool(ai_raw.get("enabled", False)),
         auto_switch=bool(ai_raw.get("auto_switch", True)),
         poll_interval_sec=max(0.5, float(ai_raw.get("poll_interval_sec", 3.0))),
-        idle_return_sec=max(0.0, float(ai_raw.get("idle_return_sec", 90.0))),
+        idle_return_sec=max(0.0, float(ai_raw.get("idle_return_sec", 20.0))),
+        auto_show_trends=bool(ai_raw.get("auto_show_trends", True)),
+        auto_trends_duration_sec=max(3.0, min(300.0, float(ai_raw.get("auto_trends_duration_sec", 10.0)))),
         long_task_notify_sec=max(0.0, float(ai_raw.get("long_task_notify_sec", 30.0))),
         cache_warn_threshold=max(0.0, min(100.0, float(ai_raw.get("cache_warn_threshold", 40.0)))),
         context_warn_threshold=max(0.0, min(100.0, float(ai_raw.get("context_warn_threshold", 80.0)))),
@@ -425,6 +474,46 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         extra_conversations_globs=extra_conversations_globs,
     )
 
+    dsh_raw = raw_data.get("dsh_hud", {}) or {}
+    if "exclude_cwd_globs" not in dsh_raw:
+        dsh_exclude_globs = ["*acp-tool-free-run*", "*acp-listing-sessions*"]
+    else:
+        raw_excl = dsh_raw.get("exclude_cwd_globs")
+        if isinstance(raw_excl, str):
+            dsh_exclude_globs = [raw_excl.strip()] if raw_excl.strip() else []
+        elif isinstance(raw_excl, list):
+            dsh_exclude_globs = [
+                str(item).strip()
+                for item in raw_excl
+                if item is not None and str(item).strip()
+            ]
+        else:
+            dsh_exclude_globs = []
+    raw_bot_mode = str(dsh_raw.get("bot_mode", "deprioritize") or "deprioritize").strip().lower()
+    if raw_bot_mode not in ("deprioritize", "include", "ignore"):
+        raw_bot_mode = "deprioritize"
+    dsh_hud = DshHudConfig(
+        enabled=bool(dsh_raw.get("enabled", False)),
+        auto_switch=bool(dsh_raw.get("auto_switch", True)),
+        poll_interval_sec=max(0.5, float(dsh_raw.get("poll_interval_sec", 2.0))),
+        idle_return_sec=max(0.0, float(dsh_raw.get("idle_return_sec", 20.0))),
+        long_task_notify_sec=max(0.0, float(dsh_raw.get("long_task_notify_sec", 30.0))),
+        stale_running_sec=max(15.0, float(dsh_raw.get("stale_running_sec", 180.0))),
+        cache_warn_threshold=max(0.0, min(100.0, float(dsh_raw.get("cache_warn_threshold", 40.0)))),
+        context_warn_threshold=max(0.0, min(100.0, float(dsh_raw.get("context_warn_threshold", 80.0)))),
+        alert_on_waiting=bool(dsh_raw.get("alert_on_waiting", True)),
+        alert_on_retrying=bool(dsh_raw.get("alert_on_retrying", True)),
+        alert_on_task_done=bool(dsh_raw.get("alert_on_task_done", True)),
+        sessions_dir=str(dsh_raw.get("sessions_dir", "~/.dsh/sessions") or "~/.dsh/sessions"),
+        projcache_dir=str(
+            dsh_raw.get("projcache_dir", "~/.dsh/storages/session_projcache/sessions")
+            or "~/.dsh/storages/session_projcache/sessions"
+        ),
+        bot_mode=raw_bot_mode,
+        exclude_cwd_globs=dsh_exclude_globs,
+        zstd_path=str(dsh_raw.get("zstd_path", "zstd") or "zstd"),
+    )
+
     camera_raw = raw_data.get("camera", {}) or {}
     camera = CameraConfig(
         auto_overlay=bool(camera_raw.get("auto_overlay", True)),
@@ -446,6 +535,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         ha_api=ha_api,
         media=media,
         ai_hud=ai_hud,
+        dsh_hud=dsh_hud,
         camera=camera,
         notice=notice,
         source_path=target,

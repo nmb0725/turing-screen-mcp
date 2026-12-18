@@ -1,8 +1,9 @@
 # AI HUD & Stream Deck 会话体检设计文档（PR Spec）
 
 > **目标 PR 分支建议**：`feat/ai-hud`  
-> **适用屏幕**：Turing Smart Screen 3.5 寸（`480×320` / `320×480`）  
-> **核心原则**：固定语义 Pillow 视图（不引入 HTML/浏览器引擎）、**0 Token 零算力本地采集**（直读 `agy-powertools` 的 `parseSessionData`）、与现有音乐播放页（`now_playing`）平滑共存、无依赖时静默降级。
+> **适用屏幕**：Turing Smart Screen 3.5 寸（`480×320` 横屏 / `320×480` 竖屏）  
+> **核心原则**：固定语义 Pillow 视图（不引入 HTML/浏览器引擎）、**0 Token 零算力本地采集**（直读 `agy-powertools` 的 `parseSessionData`）、与现有音乐播放页（`now_playing`）平滑共存、无依赖时静默降级。  
+> **扩展阅读**：DeepSeek Harness（DSH）独立采集、v2 靛蓝-青绿双色系与 D1–D4 视图设计见 [DSH_HUD_DESIGN.md](DSH_HUD_DESIGN.md)；配色与字号定稿见 [UI_COLOR_TYPE_SPEC.md](UI_COLOR_TYPE_SPEC.md)（v1.1）。
 
 ---
 
@@ -14,25 +15,25 @@
 
 | 编号 | 视图名称 | 触发时机 | 核心展示元素 |
 | :--- | :--- | :--- | :--- |
-| **Demo 1** | **A1 · 上下文分布（正常态）** | AI 本轮执行结束（`status != running`）且活跃窗口内 | 顶栏 `仓库名 · 分支` + 模型胶囊 + `used/max`；Hero 区总占比大字 + 剩余 Token + `latestTps` (`tok/s`) + 缓存命中率 + 状态胶囊（`上下文充裕` / `上下文适中`）+ 多色分段占比条；4 项中文分类明细（对话消息 / 工具与 MCP / 系统与规则 / 技能与插件） |
+| **Demo 1** | **A1 · 上下文分布（正常态）** | AI 本轮执行结束（`status != running`）且活跃窗口内 | 顶栏 `AGY` 实心角标 + `仓库 · 分支` + 中性模型胶囊 + `used/max`；Hero 区 `44px` 总占比大字 + 剩余 Token + `latestTps` (`tok/s`) + 缓存命中率 + 状态胶囊（`上下文充裕` / `上下文适中`）+ 多色分段占比条；4 项中文分类明细（对话消息 / 工具与 MCP / 系统与规则 / 技能与插件） |
 | **Demo 2** | **A1 · 高占用 & 缓存骤降预警** | 占用率 `>= context_warn_threshold`（默认 `80%`）或单轮缓存命中 `< cache_warn_threshold`（默认 `40%`，且上下文 `> 20K`） | 总占比数字变琥珀色 + 胶囊变为 `建议压缩`；若单轮缓存骤降，在 Hero 区高亮红色 **`缓存骤降 XX%`** |
-| **Demo 3** | **A2 · 执行中任务进度（步骤清单）** | `progress.status == "running"` 且有未过期 `tasks`（`not stale`） | 顶栏仓库名 + 紫色 `N 子代理` 徽章（`activeSubagentCount > 0` 时）+ 本轮耗时 `elapsedMs`；总进度条 + 当前 `phase` 提示；5 行步骤清单（`✓` 完成 / `●` 当前高亮行 / `○` 待执行） |
+| **Demo 3** | **A2 · 执行中任务进度（步骤清单）** | `progress.status == "running"` 且有未过期 `tasks`（`not stale`） | 顶栏 `AGY` 角标 + 仓库名 + `N 子代理` / 模型胶囊 + 本轮耗时 `elapsedMs`；总进度条 + 当前 `phase` 提示；4–5 行步骤清单（`✓` 完成降灰 / `◉` 当前高亮行 / `○` 待执行） |
 | **Demo 4** | **A2 · 执行中兜底（最近工具轨迹）** | `progress.status == "running"` 且无步骤清单或 `stale == true` | 顶部 `phase` 状态横幅（`thinking` / `tool` / `streaming` / `subagent` / `background` + `phaseDetail` + `phaseElapsedMs`）；主体展示 `recentActivity` 最近 4 条工具调用摘要与精确耗时（`20ms` / `运行中`） |
-| **Demo 5** | **A3 · 自动告警：等待确认 (`waiting`)** | `progress.phase == "waiting"`（去重触发） | 琥珀色全屏增强通知 Overlay：`Antigravity` 来源胶囊 + `等待确认` Tag + 已等待时长 + `等待批准: <toolName>` + 命令/仓库摘要，直到离开 `waiting` 状态或超时自动清除 |
-| **Demo 6** | **A3 · 自动告警：异常重试/断流 (`retrying`)** | `progress.phase == "retrying"`（或 `silentMs >= 90000`） | 红色全屏增强通知 Overlay：`重试 #N` 胶囊 + `异常监控` Tag + 静默时长 + `retrySummary.zh` 中文原因（如 `上游服务繁忙 (503)` / `流式断流超时`） |
-| **Demo 7** | **A3 · 自动反馈：长任务完成提醒** | 本轮从 `running` 转为 `complete` 且耗时 `>= long_task_notify_sec`（默认 `30s`） | 绿色全屏反馈 Overlay（5 秒倒计时条）：完成步数、总耗时、工具调用次数与最新上下文占用，倒计时结束自动退回 A1 |
+| **Demo 5** | **A3 · 自动告警：等待确认 (`waiting`)** | `progress.phase == "waiting"`（去重触发） | 琥珀色全屏增强通知 Overlay：`Antigravity` 来源胶囊 + `等待确认` Tag（带琥珀底色 `#3A2C10`）+ 已等待时长 + `等待批准: <toolName>` + 命令/仓库摘要，直到离开 `waiting` 状态或超时自动清除 |
+| **Demo 6** | **A3 · 自动告警：异常重试/断流 (`retrying`)** | `progress.phase == "retrying"`（或 `silentMs >= 90000`） | 红色全屏增强通知 Overlay：实心危险红 **`重试 #N`** 胶囊（`#DC2626` + 白字）+ `异常监控` Tag（底色 `#3A1A20`）+ 静默时长 + `retrySummary.zh` 中文原因（如 `上游服务繁忙 (503)` / `流式断流超时`） |
+| **Demo 7** | **A3 · 自动反馈：长任务完成提醒** | 本轮从 `running` 转为 `complete` 且耗时 `>= long_task_notify_sec`（默认 `30s`，且 `auto_show_trends: false`） | 绿色全屏反馈 Overlay（底部 5 秒自动倒计时条）：完成步数、总耗时、工具调用次数与最新上下文占用，倒计时结束自动退回 A1 |
 
-### 1.2 手动按需视图（Demo 8，不参与自动切屏）
+### 1.2 趋势视图（Demo 8，自动复盘 + 手动按需开关）
 
 | 编号 | 视图名称 | 触发方式 | 核心展示元素 |
 | :--- | :--- | :--- | :--- |
-| **Demo 8** | **会话体检与上下文增长曲线** | **仅由 Stream Deck 按键或 MCP `screen_show_ai_trends` 触发**，支持再次触发 toggle 关闭 | 顶栏 `会话体检 · 趋势` + `requestCount` 徽章 + 时长；顶部 4 格 KPI（最新速度 `latestTps`、平均 `avgTtftMs`、整场 `cacheHitPercent`、思考占比 `thinkingTokens / (thinkingTokens + outputTokens)`）；下半区复用 `widgets.draw_sparkline()` 绘制 `turns[].contextTokens` 上下文攀升曲线 |
+| **Demo 8** | **会话体检与上下文增长曲线** | `auto_show_trends: true` 时任务结束自动弹出 `10s`，或由 Stream Deck 按键 / MCP `screen_show_ai_trends` 手动触发并支持再次触发 `toggle` 关闭 | 顶部 4 格 KPI（最新速度 `latestTps`、平均 `avgTtftMs`、整场 `cacheHitPercent`、思考占比）；下半区 `AGY` 实心角标 + `requestCount` 徽章 + 模型胶囊 + 复用 `widgets.draw_sparkline()` 绘制 `turns[].contextTokens` 上下文攀升曲线（3 个 Y 刻度 + 末点圆点，按 `max(0, min - 10% span, min × 0.8)` 自适应缩放；`<3` 点显示「数据不足」，`<1K` 波动画居中平线并标「无明显变化」） |
 
 ### 1.3 策略 1：与音乐播放（`now_playing`）的协同规则
 
-- **AI 活跃 + 正在播放音乐**：在 **A1 / A2** 底部预留 `32px` 渲染 **迷你音乐条**（`y = 280..312`，绿色 3 柱律动图标 + `歌名 · 歌手` + 实时 `elapsed / duration` + 底部 `2px` 播放进度条），上方卡片压缩至 `y = 34..274` 严格贴合 `480×320`。
+- **AI 活跃 + 正在播放音乐**：在 **A1 / A2** 底部预留 `36px` 渲染 **迷你音乐条**（`y = 274..310`，中性底 `#151B2B` 无左侧竖条，配 **柔玫红 `#F472B6` 实心角标 + 深色 `#0D111C` 3 柱矢量律动条（7.12:1）** + `歌名 · 歌手` + 实时 `elapsed / duration` + 底部 `3px` `#F472B6` 进度线），与危险红/`全权限` 彻底隔离。
 - **AI 活跃 + 未放歌**：隐藏底部迷你音乐条，A1 / A2 恢复标准宽松布局（下边界延伸至 `y = 308`）。
-- **AI 空闲超时（> `idle_return_sec`）+ 仍在放歌**：自动切回完整大封面的 `now_playing` 页面。
+- **AI 空闲超时（> `idle_return_sec`，默认 `20s`）+ 仍在放歌**：自动切回完整大封面的 `now_playing` 页面。
 - **AI 空闲 + 音乐已停**：按原有 `media.return_delay_sec` 退回 `desk_home` 桌面主屏。
 
 ---
@@ -42,11 +43,12 @@
 参考现有 `AppState.media_auto_active` / `media_auto_suppressed` 机制，保持统一、可预测的优先级顺序（从高到低）：
 
 1. **临时 Overlay 槽位（最高优先级）**：
-   - 系统通知（`/api/notify`）、HA 历史曲线、门前摄像头、**A3 自动告警（`waiting` / `retrying` / `task_done`）**、**Demo 8 手动趋势 Overlay（`/api/sd/ai/trends`）**。
+   - 系统通知（`/api/notify`）、HA 历史曲线、门前摄像头、**A3 自动告警（`waiting` / `retrying` / `task_done`）**、**Demo 8 自动/手动趋势 Overlay（`/api/sd/ai/trends`）**。
    - 倒计时到期或手动清除后，自动恢复到下层的活跃页面（不会丢失 AI 或音乐状态）。
 2. **手动切页抑制（尊重用户意图）**：
-   - 若用户通过 Stream Deck / HTTP / MCP 手动切到了非 `desk_home` 页面（如 `night_clock`、`event_feed`），设置 `ai_auto_suppressed = True` 与 `media_auto_suppressed = True`，自动切页暂停。
-   - 用户手动切回 `desk_home`（或 `ai_hud`）时解除对应抑制。
+   - 若用户通过 Stream Deck / HTTP / MCP 手动切到了非 `desk_home` 页面（如 `night_clock`、`event_feed`、`now_playing`），设置 `ai_auto_suppressed = True` 与 `media_auto_suppressed = True`，自动切页暂停；其中手动停留在 `now_playing` 页时在播放行内轻灰字追加 `· 固定`，仅当 AI 后台运行时最右出现 `● AI` 轻提示，与自动接管模式区分。
+   - 若用户停留在 `desk_home` 下临时抑制了 AI 接管（如通过 `cycle_ai_view` 切出或 `peek/desk_home` 临时查看纯主屏），在 `now_playing` 右侧显示无边框轻字 `● AI 后台` / `● AI 静音`，或在时钟卡底行拼接 `· 临时查看` / `· AI 后台`；通过 `peek/desk_home` 临时查看纯主屏默认在 **30 秒后自动回弹** 恢复原覆盖视图，而 `cycle_ai_view` 退出造成的抑制仅针对当前轮次，检测到新一轮 AI 运行（非 `running` 重新进入 `running`、`turnCount` 递增或切换至新的运行中会话）时自动将 `ai_auto_suppressed` 重置为 `False`。
+   - 从非 `desk_home` 页面调用 `/api/sd/page/peek/desk_home`（或 `desk_home`）时，直接干净复位回自动托管主页，不再双锁或记录旧页快照；`next_page` / `prev_page` / `set_page` 切页时同样清空 `media_auto_suppressed`。
 3. **`desk_home` 自动接管层**：
    - 若 `ai_hud.enabled` 且 `ai_hud.auto_switch` 且 `state.ai_auto_active`（最近 `idle_return_sec` 内会话有更新或当前处于 `running`）且 `not state.ai_auto_suppressed`：
      - `ai_context.status == "running"` → 渲染 **A2**（放歌时带底部迷你音乐条）
@@ -65,7 +67,7 @@
 封装 `AiContextCollector`，采用 **两级零空转机制**：
 
 1. **第 1 级（毫秒级 `mtime` 门控，默认每 `3.0s` 检查一次）**：
-   - 使用 `os.scandir` 扫描 `conversations_dir`（默认 `~/.gemini/antigravity/conversations`），定位最新修改的 `.pb` / `.sqlite` / 会话条目，提取 `(conversation_id, mtime_ns, size)`。
+   - 使用 `os.scandir` 扫描 `conversations_dir`（默认 `~/.gemini/antigravity/conversations` 及 `extra_conversations_globs`），定位最新修改的 `.pb` / `.sqlite` / 会话条目，提取 `(conversation_id, mtime_ns, size)`。
    - 若与上次一致且 `status != "running"`，**直接跳过**（0 Node 启动、0 解析、0 重绘、0 USB 刷屏）。
 2. **第 2 级（按需调用 `agy-powertools` 解析）**：
    - 当文件变化时，通过 `subprocess.run([node_path, "-e", ...], timeout=5)` 导入 `powertools_parser_path`（默认 `~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs`），调用 `parseSessionData(conversationId)` 并精简序列化所需 JSON 字段返回给 Python。
@@ -79,7 +81,7 @@
 | `repo_label` | `workspaceDetails.name` + `recordedBranch` | 如 `turing-screen-mcp · main` |
 | `model_badge` | `modelName` / `latestResponseModel` | 精简为短胶囊（如 `G4 Neon`、`G4 Hydrogen`） |
 | `used_tokens` / `max_tokens` / `used_percent` | `contextWindow.{usedTokens, maxTokens, usedPercent}` | 上下文窗口占用 |
-| `categories`（4 桶） | `contextWindow.categories[]` | 跳过 `tone == "free"` / `剩余空间`，聚合为 4 个固定中文桶并按 `tokens` 降序：<br>• `对话消息`（`#34D399`）：`Chat Messages` / `Messages` / `输入上下文`<br>• `工具与 MCP`（`#A78BFA`）：`Tools` / `Mcp Tools`<br>• `系统与规则`（`#38BDF8`）：`System Prompt` / `Rules`<br>• `技能与插件`（`#FBBF24`）：`Skills` / `Subagents` / `Plugins` / `Unspecified` / 其他 |
+| `categories`（4 桶） | `contextWindow.categories[]` | 跳过 `tone == "free"` / `剩余空间`，聚合为 4 个固定中文桶（**避开 `#38BDF8` 品牌蓝与 DSH 靛蓝**）并按 `tokens` 降序：<br>• `对话消息`（`#7DD3FC`）：`Chat Messages` / `Messages` / `输入上下文`<br>• `工具与 MCP`（`#A78BFA`）：`Tools` / `Mcp Tools`<br>• `系统与规则`（`#7C93C9`）：`System Prompt` / `Rules`<br>• `技能与插件`（`#C4B5FD`）：`Skills` / `Subagents` / `Plugins` / `Unspecified` / 其他 |
 | `cache_hit_percent` | `telemetry.cacheHitPercent` | 整场缓存命中率 |
 | `latest_cache_hit_percent` | `requests[-1].cacheHitPercent` | 最新单轮缓存命中率，用于“缓存骤降”标红预警 |
 | `latest_tps` / `avg_ttft_ms` | `telemetry.{latestTps, avgTtftMs}` | 最新生成速度与平均首字延迟 |
@@ -100,7 +102,7 @@
   - `ai_auto_active: bool = False`
   - `ai_auto_suppressed: bool = False`
   - `ai_last_updated_at: float = 0.0`
-- `AiTrendsOverlay(title, model_badge, request_count, elapsed_text, latest_tps, avg_ttft_sec, cache_hit_percent, thinking_percent, context_history, max_tokens, expires_at)`：加入 `AppState.overlay` 联合类型，负责 Demo 8 的按需渲染与自动/手动开关。
+- `AiTrendsOverlay(title, model_badge, request_count, elapsed_text, latest_tps, avg_ttft_sec, cache_hit_percent, thinking_percent, context_history, max_tokens, expires_at)`：加入 `AppState.overlay` 联合类型，负责 Demo 8 的自动弹出与手动开关。
 
 ---
 
@@ -113,17 +115,23 @@ ai_hud:
   enabled: false
   auto_switch: true
   poll_interval_sec: 3.0
-  idle_return_sec: 90.0
+  idle_return_sec: 20.0
+  auto_show_trends: true
+  auto_trends_duration_sec: 10.0
   long_task_notify_sec: 30.0
   cache_warn_threshold: 40.0
   context_warn_threshold: 80.0
   alert_on_waiting: true
   alert_on_retrying: true
+  alert_on_silent: true
+  silent_alert_sec: 90.0
   alert_on_task_done: true
   node_path: "node"
   powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
   conversations_dir: "~/.gemini/antigravity/conversations"
 ```
+
+> 其中 `ai_hud.idle_return_sec`、`ai_hud.auto_show_trends` 与 `ai_hud.auto_trends_duration_sec` 由 AGY 与 DSH 共用，可在 Web `/settings` 中统一调整并持久化。
 
 同时支持在 `pages` 中配置 `type: ai_hud`（`id: ai_hud`），以便用户随时通过 `/api/sd/page/ai_hud` 或 MCP `screen_switch_page("ai_hud")` 手动切入查看。
 
@@ -140,9 +148,9 @@ ai_hud:
    - `GET /api/sd/page/ai_hud` 即可手动切到 `ai_hud` 页。
 3. **`GET /api/status` 补充摘要字段**：
    - 返回 `ai_auto_active`、`ai_status`、`ai_used_percent`、`ai_model`，方便 Web 预览面板与外部脚本观测状态。
-4. **MCP Server（纳入本次 PR 范围）**：
-   - 在 `src/turing_screen/mcp_server.py` 的 `ScreenBackend`、`LocalRuntimeBackend`、`HttpApiBackend` 与 `create_mcp_server()` 中正式新增 `screen_show_ai_trends(duration_sec: float = 30.0, toggle: bool = True)`（本地模式直接调用 `runtime.show_ai_trends()`，HTTP 代理模式转发 `GET /api/sd/ai/trends`），与 `screen_show_ha_chart` / `screen_show_ha_camera` 保持完全同构。
-   - **仍不新增**需要 AI 主动上报上下文比例或任务进度的 MCP 工具（避免无效 Token 消耗，上下文与进度全部由零算力 Collector 自动维护）。
+4. **MCP Server**：
+   - 在 `src/turing_screen/mcp_server.py` 的 `ScreenBackend`、`LocalRuntimeBackend`、`HttpApiBackend` 与 `create_mcp_server()` 中新增 `screen_show_ai_trends(duration_sec: float = 30.0, toggle: bool = True)`（本地模式直接调用 `runtime.show_ai_trends()`，HTTP 代理模式转发 `GET /api/sd/ai/trends`），与 `screen_show_ha_chart` / `screen_show_ha_camera` 保持同构。
+   - 不新增需要 AI 主动上报上下文比例或任务进度的 MCP 工具（上下文与进度全部由零算力 Collector 自动维护）。
 
 ---
 
@@ -152,82 +160,49 @@ ai_hud:
 
 1. **`waiting` 告警**：仅在状态从非 `waiting` 进入 `waiting`（或 `phase_detail` 变化）时触发 `NoticeOverlay`；当状态离开 `waiting` 且当前屏幕上仍是该 `waiting` 通知时，自动 `clear_overlay()` 恢复画面。
 2. **`retrying` 告警**：仅在进入 `retrying` 或 `retry_count` 递增时刷新告警；若设置了 `silentMs >= 90000` 静默告警，每个 `turn` 仅触发一次。
-3. **`task_done` 反馈**：仅在同一个 `conversation_id` 上观察到 `prev_status == "running"` 且当前 `status == "complete"` 且 `elapsed_ms >= long_task_notify_sec * 1000` 时弹出 5 秒绿色完成通知。
+3. **`task_done` 结束流转（含快回合触发）**：同一个 `conversation_id` 上观察到 `running -> complete` 或同会话 `turn_count` 递增时触发结束复盘：
+   - 当 `auto_show_trends: true`（默认）时：先自动弹出 **`10s` `AiTrendsOverlay`**（Demo 8），到期后展示 **`20s` A1 柱状分布复盘页**，计时归零后自动退回主页或 `now_playing`。
+   - 当 `auto_show_trends: false` 时：跳过趋势图直接展示 A1 复盘页；若 `elapsed_ms >= long_task_notify_sec * 1000`，则按原规则弹出 5 秒绿色完成通知。
+4. **全局 6 层优先级金字塔与 DSH 协同**（详见 [DSH_HUD_DESIGN.md](DSH_HUD_DESIGN.md)）：
+   - `L0 显式插播 > L1 AGY > L2 DSH 非 Bot > L3 主人触发的 DSH Bot（owner_dispatch / owner_chat） > L4 音乐页 now_playing > L5 桌面主页 desk_home`。
+   - AGY 运行期间不让位给 DSH（DSH 非 Bot `waiting` 仅在 AGY 顶行挂 `DSH 等待中` 胶囊，不弹全屏遮罩）；AGY 刚完成且 DSH 非 Bot 仍在运行时，先播完 AGY 的 `10s` 自动趋势图，随即立刻切给 DSH 非 Bot（跳过 AGY `20s` 柱状图）。
 
 ---
 
 ## 7. 改动文件清单与实施顺序
 
-建议在 `feat/ai-hud` 分支按以下顺序逐步实现与单测：
-
 1. **配置与状态**：
-   - [src/turing_screen/renderer/config.py](../src/turing_screen/renderer/config.py)（`AiHudConfig` 与 YAML 解析）
+   - [src/turing_screen/renderer/config.py](../src/turing_screen/renderer/config.py)（`AiHudConfig`、`ThemeConfig` 与 YAML 解析）
    - [config/config.example.yaml](../config/config.example.yaml)、[config/default_pages.yaml](../config/default_pages.yaml)
    - [src/turing_screen/state.py](../src/turing_screen/state.py)（`AiContextState`、`AiTrendsOverlay` 及线程安全读写方法）
 2. **本地采集器**：
-   - 新增 `src/turing_screen/collectors/ai_context.py`（`AiContextCollector`、`mtime` 门控、4 桶聚合与优雅降级）
+   - `src/turing_screen/collectors/ai_context.py`（`AiContextCollector`、`mtime` 门控、4 桶聚合与优雅降级）
 3. **UI 原语与页面渲染**：
-   - [src/turing_screen/renderer/widgets.py](../src/turing_screen/renderer/widgets.py)（新增 `draw_segmented_bar`、`draw_mini_music_bar`）
-   - [src/turing_screen/renderer/engine.py](../src/turing_screen/renderer/engine.py)（新增 `_render_ai_hud_page` 覆盖 Demos 1–4、`_render_ai_trends_overlay` 覆盖 Demo 8，扩展 `_render_notice_overlay` 支持来源胶囊与副 Tag 覆盖 Demos 5–7）
+   - [src/turing_screen/renderer/widgets.py](../src/turing_screen/renderer/widgets.py)（`draw_segmented_bar`、`draw_mini_music_bar`、`draw_sparkline`）
+   - [src/turing_screen/renderer/engine.py](../src/turing_screen/renderer/engine.py)（`_render_ai_hud_page` 覆盖 Demos 1–4、`_render_ai_trends_overlay` 覆盖 Demo 8，`_render_enhanced_notice_overlay` 覆盖 Demos 5–7）
 4. **运行时状态机、HTTP 路由与 MCP 工具**：
    - [src/turing_screen/app.py](../src/turing_screen/app.py)（`_ai_context_loop`、策略 1 自动切页优先级、告警去重、`show_ai_trends`）
    - [src/turing_screen/preview.py](../src/turing_screen/preview.py)（`GET /api/sd/ai/trends` 与 `/api/status` 字段）
-   - [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py)（在 `ScreenBackend` / `LocalRuntimeBackend` / `HttpApiBackend` / `create_mcp_server` 中新增 `screen_show_ai_trends`）
+   - [src/turing_screen/mcp_server.py](../src/turing_screen/mcp_server.py)（`screen_show_ai_trends`）
 5. **单元测试**：
-   - 新增 `tests/test_ai_context.py`：Mock `parseSessionData` JSON 覆盖 4 桶聚合、缓存骤降判断、`running` -> `complete` 切页与 `idle_return_sec` 退回、音乐迷你条协同、A3 告警去重、`AiTrendsOverlay` 渲染、`/api/sd/ai/trends` toggle-on/toggle-off、`screen_show_ai_trends` 本地与 HTTP 代理调用测试（可同步补充至 `tests/test_mcp_server.py`），以及 8 种状态全量 Pillow `480×320` 渲染冒烟测试。
+   - `tests/test_ai_context.py`、`tests/test_mcp_server.py` 与全量 Pillow `480×320` 渲染冒烟测试。
 
 ---
 
-## 8. 验收标准与视觉参考原型
+## 8. 验收检查清单
 
-### 8.1 视觉参考原型（已完成像素校验）
-
-实现 `widgets.py` / `engine.py` 时，使用本地会话 artifact 目录中的 `480×320` 参考原型与渲染脚本校准坐标、字号与留白比例（仅本地开发调试使用，不纳入仓库）：
-- 全景对比图：`demo_all_overview.png`（8 视图总览原型）
-- 原图渲染脚本：`render_all_demos.py`（8 帧 Pillow 渲染对比脚本）
-
-### 8.2 验收检查清单
-
-- [ ] `.venv/bin/pytest -q` 全量通过（无跳过或放宽断言）。
+- [ ] `.venv/bin/pytest -v` 全量通过（无跳过或放宽断言）。
 - [ ] `ai_hud.enabled: false` 或本机缺少 `node` / `agy-powertools` 时，守护进程正常启动且零报错崩溃。
-- [ ] 实体小屏（或 `/api/frame.png`）实测：AI 执行中自动展示 A2，结束后自动切 A1；同时放歌时底部出现 32px 迷你音乐条，AI 空闲 90s 后切回大封面 `now_playing`。
+- [ ] 实体小屏（或 `/api/frame.png`）实测：AI 执行中自动展示 A2，结束后按 `auto_show_trends` 先弹 `10s` Demo 8 再回 A1 驻留 `20s`；同时放歌时底部出现 `36px` 柔玫红 `#F472B6` 迷你音乐条，AI 空闲 `20s` 后切回大封面 `now_playing`。
 - [ ] Stream Deck 调用 `GET /api/sd/ai/trends` 及 MCP 调用 `screen_show_ai_trends` 均能正常弹出 Demo 8 会话体检曲线，再调用一次立即 toggle 关闭。
 
-
 ---
 
-## 9. V2 视觉改版规格（对齐主界面第 1/2/3 屏与红色音乐条）
+## 9. V2 / V3 与 v1.1 视觉演进摘要
 
-> 遵循项目全局规范 [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md)，已于当前 `feat/ai-hud` 工作区直接完成 V2 改版并验证全量单测通过；若在其他分支或新会话复核/重构，请按以下精确参数保持一致。
+> 注：早期 V2 草稿中的红条迷你音乐条（`#EF4444`）与 `pt` 写法已被 V3 与当前 **v1.1 定稿**（HUD 迷你音乐条使用柔玫红 `#F472B6`、`now_playing` 全屏保留经典红 `#EF4444`）取代，所有坐标与字阶统一以像素 `px` 度量。
 
-### 9.1 `src/turing_screen/renderer/widgets.py` 改动
-1. **`draw_mini_music_bar`（对齐第 3 屏 `now_playing` 红色风格）**：
-   - 尺寸与位置：高度增至 `36px`，默认 `y0 = 274, y1 = 310`（调用时 `height - 46` 到 `height - 10`），左右边距 `10px`，`radius = 10`。
-   - 配色：新增 `accent_hex: str = "#EF4444"`；调用 `draw_card(..., accent_color=parse_color(accent_hex), radius=10)` 绘制左侧 `3px` 红条；左侧 `20×18` 圆角播放角标填 `#EF4444` 配白色 3 柱矢量律动条；底部 `4px` 进度条（`y0 + 28 .. y0 + 32`）填 `#EF4444`。
-   - 字号：曲名 `15pt Bold`（`#F8FAFC`）、歌手 `14pt Regular`（`#CBD5E1`）、右侧时间 `14pt Bold`（`#94A3B8`）。
-2. **`draw_sparkline`**：增加可选参数 `line_width: int = 2`（向后兼容旧调用，Demo 8 传入 `line_width=3`）。
-
-### 9.2 `src/turing_screen/renderer/engine.py` 改动
-所有 8 屏全面**移除 28px `draw_top_bar`**，改为从 `y = 10` 起步的全屏 `10px` 边距大卡片体系（`bottom_y = height - 54` 有音乐条 / `height - 10` 无音乐条）：
-
-1. **A1 上下文分布 & 预警（`_render_ai_a1_context`）**：
-   - 上卡 `(10, 10, width - 10, 120)` + `top_accent_color`（正常 `theme.accent`，高占用 `theme.warn`）：
-     - 首行 `y=26`：`repo_label`（`15pt Bold` `#CBD5E1`）+ 内联模型胶囊（`12pt Bold`）+ 右侧 `used / max`（`15pt Bold`）。
-     - 核心区：超大占比 **`44pt Bold`**；中间双行 `14pt Bold`（上行 `剩余 + 最新速度`，下行 `缓存命中` 绿或 `缓存骤降` 红）；右侧 `28px` 高状态胶囊（`14pt Bold`）。
-     - 分段条：`16px` 高（`y = 93..109`）。
-   - 下卡 `(10, 128, width - 10, bottom_y)`：有音乐条时 `row_h=33`、`15pt/14pt Bold`；无音乐条时 `row_h=44`、`17pt/15pt Bold`；`10px` 圆点 + `10px` 高进度条。
-2. **A2 步骤进度（`_render_ai_a2_steps`）**：
-   - 上卡 `(10, 10, width - 10, 88)` + `top_accent_color`：首行 `repo_only`（`15pt`）+ 子代理/模型胶囊 + 耗时（`16pt`）；次行 `总进度 XX% · M/N`（`17pt Bold`）+ `phase_hint`（`14pt Bold`）；`10px` 进度条。
-   - 下卡 `(10, 96, width - 10, bottom_y)`：**有音乐条时自动切换为 4 行滑动窗口**（`_select_visible_tasks(..., limit=4 if show_music else 5)`），保持 `15–16pt` 大字行与 `40–41px` 舒展行高，矢量化加粗状态图标（`radius=5`）。
-3. **A2 工具轨迹兜底（`_render_ai_a2_activity`）**：
-   - 上卡 `(10, 10, width - 10, 94)` + 左侧 `accent_color`：首行 `repo_only` + 胶囊 + 耗时；次行阶段主标题（`19pt Bold`）+ 本阶段耗时（`14pt Bold`）；第三行详情（`14pt` `#CBD5E1`）。
-   - 下卡 `(10, 102, width - 10, bottom_y)`：去掉冗余小标题行，直接排 4 行工具轨迹（有音乐条 `row_h=39, 15pt`，无音乐条 `row_h=50, 17pt`），比肩第 2 屏时间线密度。
-4. **A3 增强告警（`_render_enhanced_notice_overlay`）**：
-   - 来源胶囊 `17pt Bold`（`h=36`）、副 Tag `15pt Bold`、右侧数字 `24pt Bold`、标题 `(30, 26, 22)` 自适应、正文 `19pt`（行距 `28px`）、底注 `15pt`。
-5. **Demo 8 会话体检趋势（`_render_ai_trends_overlay`）**：
-   - 无顶栏：顶部 4 格 KPI 卡片 `(y=10..96)` 带 `top_accent_color`（标签 `14pt Bold` + 数值 `24pt Bold`，过宽自动降 `20pt`）。
-   - 下方曲线卡 `(10, 104, width - 10, height - 10)`：标题 `16pt Bold` + 内联 `N 请求` 胶囊 + 右侧区间范围（`16pt Bold`）+ `3px` 加粗 `draw_sparkline` + 底部 `13pt Bold` 轴刻度与累计时长。
-
-### 9.3 V2 视觉参考验证
-- `4×2` 总览验证图：本地校验生成的 `480×320` × 8（`demo_all_v2_overview.png`）
-- 真实 `PageRenderer` 验证：直接驱动 `PageRenderer` 渲染 8 帧并与 [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md) 对齐像素坐标与字阶。
+1. **天蓝-紫+灰蓝四桶（避开顶栏 `#38BDF8`、DSH 靛蓝与告警琥珀）**：[ai_context.py](../src/turing_screen/collectors/ai_context.py) `_BUCKET_SPECS` 调整为 `对话消息 #7DD3FC`、`系统与规则 #7C93C9`（D4 避免与 `AGY` 品牌角标同卡撞色）、`工具与 MCP #A78BFA`、`技能与插件 #C4B5FD`，将 `#34D399` / `#FBBF24` / `#F87171` 严格留给状态语义。
+2. **统一顶行来源骨架与胶囊丢弃序**：A1 / A2 / Demo 8 统一使用实心 `#38BDF8` **`AGY`** 角标（不计入胶囊上限）+ 仓库/分支 + 中性深底 `#1E293B` 模型胶囊 + 并发 `DSH 等待中` 琥珀状态胶囊；一行 ≤ 3 胶囊，超出时按 `N 子代理 → 模型 → DSH 等待中` 顺序丢弃；仓库名将被截到约 12 字符以内时先丢 `N 子代理` 再截仓库名。
+3. **A2 已完成项降灰**：已完成勾号与「已完成」文字统一为 `#64748B`（历史工具耗时为 `#94A3B8`），聚焦 `#38BDF8` 进行中行。
+4. **Demo 8 & A3 告警协同与 v1.1 对齐**：Demo 8 4 格 KPI 顶条统一收束为 `#38BDF8`（缓存跌破阈值转红），小标题改用 `3×11px` 竖条与绿色 `✓`，趋势曲线按合并公式（`max(0, min - 10% span, min × 0.8)`）缩放并展示 3 个 Y 刻度与末点圆点（`<3` 点显示「数据不足」，`<1K` 波动画居中平线并标「无明显变化」）；A3 危险告警角标改为实心 `#DC2626` + 白字（4.83:1），`sub_tag` 使用状态底色，等待/重试隐藏假进度条，完成页保留 5s 倒计时条；HUD 底部 `36px` 迷你音乐条使用柔玫红 `#F472B6` 配深色 `#0D111C` 律动柱，全屏 `now_playing` 保留经典红 `#EF4444`。

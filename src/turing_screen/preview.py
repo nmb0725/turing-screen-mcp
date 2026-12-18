@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import io
 import json
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -91,8 +92,15 @@ class SettingsRequest(BaseModel):
     media_return_delay_sec: int | None = Field(default=None, ge=0, le=300)
     camera_auto_overlay: bool | None = None
     camera_overlay_duration_sec: int | None = Field(default=None, ge=3, le=300)
+    ai_hud_enabled: bool | None = None
     ai_hud_auto_switch: bool | None = None
     ai_hud_idle_return_sec: int | None = Field(default=None, ge=0, le=3600)
+    ai_hud_auto_show_trends: bool | None = None
+    ai_hud_auto_trends_duration_sec: int | None = Field(default=None, ge=3, le=300)
+    dsh_hud_enabled: bool | None = None
+    dsh_hud_auto_switch: bool | None = None
+    dsh_hud_idle_return_sec: int | None = Field(default=None, ge=0, le=3600)
+    dsh_hud_bot_mode: Literal["deprioritize", "ignore", "include"] | None = None
     notice_duration_sec: int | None = Field(default=None, ge=1, le=300)
 
 
@@ -107,8 +115,15 @@ def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
         "media_return_delay_sec": int(round(float(cfg.media.return_delay_sec))),
         "camera_auto_overlay": bool(cfg.camera.auto_overlay),
         "camera_overlay_duration_sec": int(round(float(cfg.camera.duration_sec))),
+        "ai_hud_enabled": bool(cfg.ai_hud.enabled),
         "ai_hud_auto_switch": bool(cfg.ai_hud.auto_switch),
         "ai_hud_idle_return_sec": int(round(float(cfg.ai_hud.idle_return_sec))),
+        "ai_hud_auto_show_trends": bool(cfg.ai_hud.auto_show_trends),
+        "ai_hud_auto_trends_duration_sec": int(round(float(cfg.ai_hud.auto_trends_duration_sec))),
+        "dsh_hud_enabled": bool(cfg.dsh_hud.enabled),
+        "dsh_hud_auto_switch": bool(cfg.dsh_hud.auto_switch),
+        "dsh_hud_idle_return_sec": int(round(float(cfg.dsh_hud.idle_return_sec))),
+        "dsh_hud_bot_mode": str(cfg.dsh_hud.bot_mode or "deprioritize"),
         "notice_duration_sec": int(round(float(cfg.notice.duration_sec))),
     }
 
@@ -155,11 +170,17 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         val = max(3, min(300, int(values["camera_overlay_duration_sec"])))
         cfg.camera.duration_sec = float(val)
         updates[("camera", "duration_sec")] = float(val)
+    if "ai_hud_enabled" in values:
+        val = bool(values["ai_hud_enabled"])
+        cfg.ai_hud.enabled = val
+        updates[("ai_hud", "enabled")] = val
+        needs_wake = True
     if "ai_hud_auto_switch" in values:
         val = bool(values["ai_hud_auto_switch"])
         cfg.ai_hud.auto_switch = val
         if not val:
             runtime.state.ai_auto_suppressed = False
+            runtime.state.dsh_auto_suppressed = False
         updates[("ai_hud", "auto_switch")] = val
         needs_render = True
         needs_wake = True
@@ -168,6 +189,40 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         cfg.ai_hud.idle_return_sec = float(val)
         updates[("ai_hud", "idle_return_sec")] = float(val)
         needs_wake = True
+    if "ai_hud_auto_show_trends" in values:
+        val = bool(values["ai_hud_auto_show_trends"])
+        cfg.ai_hud.auto_show_trends = val
+        updates[("ai_hud", "auto_show_trends")] = val
+        needs_wake = True
+    if "ai_hud_auto_trends_duration_sec" in values:
+        val = max(3, min(300, int(values["ai_hud_auto_trends_duration_sec"])))
+        cfg.ai_hud.auto_trends_duration_sec = float(val)
+        updates[("ai_hud", "auto_trends_duration_sec")] = float(val)
+        needs_wake = True
+    if "dsh_hud_auto_switch" in values:
+        val = bool(values["dsh_hud_auto_switch"])
+        cfg.dsh_hud.auto_switch = val
+        if not val:
+            runtime.state.dsh_auto_suppressed = False
+        updates[("dsh_hud", "auto_switch")] = val
+        needs_wake = True
+    if "dsh_hud_idle_return_sec" in values:
+        val = max(0, min(3600, int(values["dsh_hud_idle_return_sec"])))
+        cfg.dsh_hud.idle_return_sec = float(val)
+        updates[("dsh_hud", "idle_return_sec")] = float(val)
+        needs_wake = True
+    if "dsh_hud_enabled" in values:
+        val = bool(values["dsh_hud_enabled"])
+        cfg.dsh_hud.enabled = val
+        updates[("dsh_hud", "enabled")] = val
+        needs_wake = True
+    if "dsh_hud_bot_mode" in values:
+        val = str(values["dsh_hud_bot_mode"] or "deprioritize").strip().lower()
+        if val in ("deprioritize", "ignore", "include"):
+            cfg.dsh_hud.bot_mode = val
+            updates[("dsh_hud", "bot_mode")] = val
+            needs_render = True
+            needs_wake = True
     if "notice_duration_sec" in values:
         val = max(1, min(300, int(values["notice_duration_sec"])))
         cfg.notice.duration_sec = float(val)
@@ -182,6 +237,12 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         update_yaml_config_file(target, updates, seed_from=seed_from)
         cfg.source_path = Path(target)
 
+    if "ai_hud_enabled" in values:
+        runtime.set_ai_hud_enabled(bool(values["ai_hud_enabled"]))
+    if "dsh_hud_enabled" in values:
+        runtime.set_dsh_hud_enabled(bool(values["dsh_hud_enabled"]))
+    if "dsh_hud_bot_mode" in values:
+        runtime.set_dsh_bot_mode(str(values["dsh_hud_bot_mode"]))
     if "to_black_patch" in values:
         runtime.apply_to_black_patch(bool(values["to_black_patch"]))
     if "brightness" in values:
@@ -718,6 +779,21 @@ _SETTINGS_HTML = """<!doctype html>
       gap: 16px;
       padding: 12px 16px;
     }
+    .item.sub-item {
+      position: relative;
+      padding-left: 38px;
+      background: rgba(13, 17, 28, 0.35);
+    }
+    .item.sub-item::before {
+      content: "";
+      position: absolute;
+      left: 22px;
+      top: 10px;
+      bottom: 10px;
+      width: 2px;
+      border-radius: 2px;
+      background: #26324E;
+    }
     .item + .item { border-top: 1px solid #1D273E; }
     .info { min-width: 0; flex: 1; }
     .name {
@@ -776,6 +852,29 @@ _SETTINGS_HTML = """<!doctype html>
     .num-field input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
     .num-field.disabled { opacity: 0.4; }
     .num-field.disabled input { pointer-events: none; }
+    .select-field {
+      display: inline-flex;
+      align-items: center;
+      background: #0D111C;
+      border: 1px solid #26324E;
+      border-radius: 8px;
+      padding: 4px 8px;
+      transition: border-color .15s, opacity .15s;
+    }
+    .select-field:focus-within { border-color: #38BDF8; }
+    .select-field select {
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: #F8FAFC;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .select-field select option { background: #151B2B; color: #F8FAFC; }
+    .select-field.disabled { opacity: 0.45; }
+    .select-field.disabled select { pointer-events: none; }
     .range-wrap { display: flex; align-items: center; gap: 10px; }
     .range-wrap input[type="range"] {
       width: 136px;
@@ -791,6 +890,7 @@ _SETTINGS_HTML = """<!doctype html>
       font-variant-numeric: tabular-nums;
     }
     .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex: 0 0 auto; cursor: pointer; }
+    .switch.disabled { opacity: 0.4; pointer-events: none; }
     .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
     .track {
       position: absolute;
@@ -915,8 +1015,8 @@ _SETTINGS_HTML = """<!doctype html>
 
       <div class="item">
         <div class="info">
-          <div class="name"><span class="dot" style="background:#A78BFA"></span>AI HUD 自动插屏</div>
-          <div class="desc">会话运行时自动接管，空闲超时退回主页</div>
+          <div class="name"><span class="dot" style="background:#A78BFA"></span>AI HUD 自动插屏（总开关）</div>
+          <div class="desc">允许 AGY / DSH 执行时自动接管主屏，任务结束后按设定秒数展示柱状复盘页并退回主页</div>
         </div>
         <div class="controls">
           <label class="num-field" id="field-ai_hud_idle_return_sec">
@@ -925,6 +1025,56 @@ _SETTINGS_HTML = """<!doctype html>
           </label>
           <label class="switch">
             <input type="checkbox" id="opt-ai_hud_auto_switch" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#38BDF8"></span>AGY 会话监控（独立开关）</div>
+          <div class="desc">监控 Antigravity 会话状态，关闭后零采集且清空状态</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-ai_hud_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#7C8CFF"></span>DSH 会话监控（独立开关）</div>
+          <div class="desc">独立读取 ~/.dsh/sessions，关闭后零后台扫描且清空状态</div>
+        </div>
+        <div class="controls">
+          <label class="select-field" id="field-dsh_hud_bot_mode" title="Bot 会话显示策略">
+            <select id="opt-dsh_hud_bot_mode" data-enable-by="dsh_hud_enabled">
+              <option value="deprioritize">仅主任务 Bot</option>
+              <option value="ignore">忽略全部 Bot</option>
+              <option value="include">显示全部 Bot</option>
+            </select>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="opt-dsh_hud_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#A5B4FC"></span>任务结束自动显示趋势图</div>
+          <div class="desc">任务完成后先显示增长趋势图，再展示柱状复盘页；关闭则直接展示柱状图</div>
+        </div>
+        <div class="controls">
+          <label class="num-field" id="field-ai_hud_auto_trends_duration_sec">
+            <input type="number" id="opt-ai_hud_auto_trends_duration_sec" min="3" max="300" step="1" data-enable-by="ai_hud_auto_show_trends" />
+            <span>秒</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="opt-ai_hud_auto_show_trends" />
             <span class="track"><span class="thumb"></span></span>
           </label>
         </div>
@@ -1061,6 +1211,8 @@ _SETTINGS_HTML = """<!doctype html>
           if (!input) return;
           if (typeof INITIAL[key] === 'boolean') {
             if (input.checked !== Boolean(INITIAL[key])) changed += 1;
+          } else if (typeof INITIAL[key] === 'string') {
+            if (String(input.value || '') !== String(INITIAL[key])) changed += 1;
           } else {
             var raw = String(input.value || '').trim();
             if (raw === '' || Number(raw) !== Number(INITIAL[key])) changed += 1;
@@ -1099,6 +1251,10 @@ _SETTINGS_HTML = """<!doctype html>
           if (!input) continue;
           if (typeof INITIAL[key] === 'boolean') {
             payload[key] = input.checked;
+            continue;
+          }
+          if (typeof INITIAL[key] === 'string') {
+            payload[key] = String(input.value || '');
             continue;
           }
           var raw = String(input.value || '').trim();
@@ -1141,7 +1297,7 @@ _SETTINGS_HTML = """<!doctype html>
       keys.forEach(function (key) {
         var input = document.getElementById('opt-' + key);
         if (!input) return;
-        var evt = typeof INITIAL[key] === 'boolean' ? 'change' : 'input';
+        var evt = (typeof INITIAL[key] === 'boolean' || typeof INITIAL[key] === 'string') ? 'change' : 'input';
         input.addEventListener(evt, function () {
           refreshFieldStates();
           refreshChanges();
@@ -1284,7 +1440,7 @@ _KIOSK_HTML = """<!doctype html>
       <button type="button" class="hud-btn" data-page="night_clock">极简夜钟</button>
       <button type="button" class="hud-btn" data-url="/api/sd/page/next">切页</button>
       <button type="button" class="hud-btn" data-url="/api/sd/ai/cycle">AI 轮切</button>
-      <button type="button" class="hud-btn" data-url="/api/sd/page/desk_home">主页</button>
+      <button type="button" class="hud-btn" data-url="/api/sd/page/peek/desk_home">主页</button>
       <button type="button" class="hud-btn" data-url="/api/sd/overlay/clear">清插播</button>
       <button type="button" class="hud-btn hud-btn-warn" data-url="/api/sd/power/toggle">亮/息屏</button>
       <button type="button" class="hud-btn" data-action="refresh">刷新</button>
@@ -1681,6 +1837,23 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     def api_status() -> dict[str, object]:
         return _status_payload(runtime)
 
+    @app.get("/api/dsh/state")
+    def api_dsh_state(refresh: bool = False) -> dict[str, object]:
+        if refresh and runtime.config.dsh_hud.enabled:
+            try:
+                runtime.poll_dsh_context_once(force=True)
+            except Exception:
+                pass
+        cfg = runtime.config.dsh_hud
+        return {
+            "enabled": bool(cfg.enabled),
+            "auto_switch": bool(cfg.auto_switch),
+            "bot_mode": str(cfg.bot_mode),
+            "collector_ok": runtime.state.dsh_collector_ok,
+            "last_error": runtime.state.dsh_last_error,
+            "dsh": runtime.state.get_dsh_context().to_dict(),
+        }
+
     @app.get("/api/frame.png")
     def api_frame(request: Request) -> Response:
         return _build_frame_response(runtime, request)
@@ -1792,6 +1965,7 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
             "ai_auto_suppressed": runtime.state.ai_auto_suppressed,
             "overlay_active": runtime.state.get_active_overlay() is not None,
             "peeking": runtime.state.return_snapshot is not None,
+            "peek_remaining_sec": runtime.state.get_peek_remaining_sec(),
         }
 
     @app.get("/api/sd/page/{page_id}")
@@ -1943,15 +2117,15 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         title: str = "传感器趋势",
         label1: str = "数值1",
         unit1: str = "",
-        color1: str = "#FBBF24",
+        color1: str = "#38BDF8",
         decimals1: int = 1,
         label2: str = "数值2",
         unit2: str = "",
-        color2: str = "#38BDF8",
+        color2: str = "#2DD4BF",
         decimals2: int = 0,
         label3: str = "数值3",
         unit3: str = "",
-        color3: str = "#34D399",
+        color3: str = "#A78BFA",
         decimals3: int = 1,
         hours: float = 24.0,
         duration_sec: float = 30.0,
@@ -2086,6 +2260,13 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         toggle: bool = True,
     ) -> dict[str, object]:
         return runtime.show_ai_trends(duration_sec=duration_sec, toggle=toggle)
+
+    @app.get("/api/sd/dsh/trends")
+    def sd_dsh_trends(
+        duration_sec: float = 30.0,
+        toggle: bool = True,
+    ) -> dict[str, object]:
+        return runtime.show_dsh_trends(duration_sec=duration_sec, toggle=toggle)
 
     @app.get("/api/sd/ai/cycle")
     def sd_ai_cycle(duration_sec: float = 30.0) -> dict[str, object]:

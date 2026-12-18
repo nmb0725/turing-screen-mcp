@@ -63,7 +63,9 @@ ai_hud:
   enabled: false
   auto_switch: true
   poll_interval_sec: 3.0
-  idle_return_sec: 90.0
+  idle_return_sec: 20.0
+  auto_show_trends: true
+  auto_trends_duration_sec: 10.0
   long_task_notify_sec: 30.0
   cache_warn_threshold: 40.0
   context_warn_threshold: 80.0
@@ -75,6 +77,17 @@ ai_hud:
   node_path: "node"
   powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
   conversations_dir: "~/.gemini/antigravity/conversations"
+
+dsh_hud:
+  enabled: false
+  auto_switch: true
+  poll_interval_sec: 2.0
+  idle_return_sec: 20.0
+  bot_mode: "deprioritize"
+  sessions_dir: "~/.dsh/sessions"
+  # exclude_cwd_globs:
+  #   - "*acp-tool-free-run*"
+  #   - "*acp-listing-sessions*"
 
 camera:
   auto_overlay: true

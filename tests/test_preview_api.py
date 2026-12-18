@@ -2,6 +2,7 @@
 
 import base64
 import io
+import json
 import threading
 import time
 from unittest.mock import MagicMock
@@ -291,12 +292,24 @@ def test_page_switch_clears_active_overlay():
     assert t_music.json()["overlay_active"] is False
     assert t_music.json()["peeking"] is True
 
-    # Pressing /peek/desk_home while covered by chart enters raw desk_home cleanly
+    # Pressing /peek/desk_home from event_feed returns cleanly to automatic desk_home without locking
     p_desk = client.get("/api/sd/page/peek/desk_home")
     assert p_desk.status_code == 200
     assert p_desk.json()["active_page_id"] == "desk_home"
-    assert p_desk.json()["media_auto_suppressed"] is True
+    assert p_desk.json()["media_auto_suppressed"] is False
+    assert p_desk.json()["ai_auto_suppressed"] is False
+    assert p_desk.json()["peeking"] is False
     assert p_desk.json()["overlay_active"] is False
+
+    # Pressing /peek/desk_home while desk_home is covered by chart peeks raw desk_home cleanly
+    _show_chart()
+    p_desk_cover = client.get("/api/sd/page/peek/desk_home")
+    assert p_desk_cover.status_code == 200
+    assert p_desk_cover.json()["active_page_id"] == "desk_home"
+    assert p_desk_cover.json()["media_auto_suppressed"] is True
+    assert p_desk_cover.json()["peeking"] is True
+    assert p_desk_cover.json()["peek_remaining_sec"] > 0
+    assert p_desk_cover.json()["overlay_active"] is False
 
     # 6. Invalid page requests (404) do NOT clear active overlay
     _show_chart()
@@ -832,6 +845,7 @@ def test_kiosk_page_and_frame_seq_etag_caching():
     assert "/api/sd/camera/door" in html
     assert 'data-page="night_clock"' in html
     assert "极简夜钟" in html
+    assert 'data-url="/api/sd/page/peek/desk_home"' in html
     assert "/api/sd/page/" in html
 
     script_match = re.search(r"<script>([\s\S]*?)</script>", html)
@@ -985,3 +999,157 @@ def test_kiosk_nav_buttons_camera_door_and_prev_page():
     assert prev_res.json()["active_page_id"] == "night_clock"
     assert client.get("/api/sd/page/prev").json()["active_page_id"] == "now_playing"
     assert client.get("/api/sd/page/next").json()["active_page_id"] == "night_clock"
+
+
+def test_desk_home_peek_auto_bounce_and_smart_return():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.media.auto_switch = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_sleep_sync=False,
+    )
+    app = create_app(rt, manage_lifecycle=False)
+    client = TestClient(app)
+
+    # 1. On desk_home covered by music: peek suppresses temporarily with 30s TTL and auto-bounces back
+    rt.state.set_media(
+        MediaPlaybackState(is_playing=True, title="Test Song", artist="Artist", duration_sec=120.0, elapsed_sec=10.0)
+    )
+    rt.state.media_auto_active = True
+    rt.toggle_page("desk_home", "desk_home", now_mono=100.0)
+    assert rt.state.media_auto_suppressed is True
+    assert rt.state.ai_auto_suppressed is True
+    assert rt.state.return_snapshot is not None
+    assert rt.maybe_expire_peek(now_mono=129.0) is False
+    assert rt.state.return_snapshot is not None
+
+    assert rt.maybe_expire_peek(now_mono=130.1) is True
+    assert rt.state.return_snapshot is None
+    assert rt.state.media_auto_suppressed is False
+    assert rt.state.ai_auto_suppressed is False
+
+    # 2. From manually pinned pages (now_playing / night_clock), /peek/desk_home returns cleanly unlocked
+    for src_page in ("now_playing", "night_clock"):
+        client.get(f"/api/sd/page/{src_page}")
+        res = client.get("/api/sd/page/peek/desk_home")
+        assert res.status_code == 200
+        data = res.json()
+        assert data["active_page_id"] == "desk_home"
+        assert data["peeking"] is False
+        assert data["media_auto_suppressed"] is False
+        assert data["ai_auto_suppressed"] is False
+        assert data["peek_remaining_sec"] is None
+
+    # 3. next_page() clears lingering media_auto_suppressed
+    rt.state.media_auto_suppressed = True
+    rt.next_page()
+    assert rt.state.media_auto_suppressed is False
+
+
+def test_dsh_settings_toggle_and_state_endpoint(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        """
+display:
+  brightness: 30
+ai_hud:
+  enabled: false
+""",
+        encoding="utf-8",
+    )
+    sessions_dir = tmp_path / "dsh_sessions"
+    sdir = sessions_dir / "--tmp-demo--" / "sess-api-1"
+    sdir.mkdir(parents=True)
+    now_ms = int(time.time() * 1000) - 1000
+    (sdir / "session.v4.jsonl").write_text(
+        json.dumps({"type": "session", "id": "sess-api-1", "createdAt": now_ms, "cwd": "/tmp/demo"})
+        + "\n"
+        + json.dumps({"type": "turn/start", "seq": 1, "time": now_ms + 100, "data": {"turn": 1}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(cfg_path)
+    cfg.dsh_hud.sessions_dir = str(sessions_dir)
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_sleep_sync=False,
+    )
+    app = create_app(rt, manage_lifecycle=False)
+    client = TestClient(app)
+
+    settings_html = client.get("/settings").text
+    assert "AI HUD 自动插屏" in settings_html
+    assert "opt-ai_hud_auto_switch" in settings_html
+    assert ".item.sub-item" in settings_html
+    assert "AGY 会话监控" in settings_html
+    assert "opt-ai_hud_enabled" in settings_html
+    assert "DSH 会话监控" in settings_html
+    assert "opt-dsh_hud_enabled" in settings_html
+    assert "opt-dsh_hud_bot_mode" in settings_html
+    assert "仅主任务 Bot" in settings_html
+    assert "任务结束自动显示趋势图" in settings_html
+    assert "opt-ai_hud_auto_show_trends" in settings_html
+    assert "opt-ai_hud_auto_trends_duration_sec" in settings_html
+
+    res0 = client.get("/api/dsh/state")
+    assert res0.status_code == 200
+    assert res0.json()["enabled"] is False
+    assert res0.json()["dsh"]["session_id"] == ""
+
+    # Turn on via /api/settings -> persists to tmp config.yaml and starts scanning
+    res_on = client.post(
+        "/api/settings",
+        json={
+            "dsh_hud_enabled": True,
+            "dsh_hud_auto_switch": False,
+            "dsh_hud_idle_return_sec": 45,
+            "dsh_hud_bot_mode": "include",
+        },
+    )
+    assert res_on.status_code == 200
+    assert res_on.json()["settings"]["dsh_hud_enabled"] is True
+    assert res_on.json()["settings"]["dsh_hud_auto_switch"] is False
+    assert res_on.json()["settings"]["dsh_hud_idle_return_sec"] == 45
+    assert res_on.json()["settings"]["dsh_hud_bot_mode"] == "include"
+
+    reloaded = load_config(cfg_path)
+    assert reloaded.dsh_hud.enabled is True
+    assert reloaded.dsh_hud.auto_switch is False
+    assert reloaded.dsh_hud.idle_return_sec == 45.0
+    assert reloaded.dsh_hud.bot_mode == "include"
+
+    res1 = client.get("/api/dsh/state?refresh=true")
+    assert res1.status_code == 200
+    payload1 = res1.json()
+    assert payload1["enabled"] is True
+    assert payload1["dsh"]["session_id"] == "sess-api-1"
+    assert payload1["dsh"]["status"] == "running"
+
+    # Toggle DSH trends overlay on/off via /api/sd/dsh/trends
+    tr_on = client.get("/api/sd/dsh/trends?duration_sec=20&toggle=true")
+    assert tr_on.status_code == 200
+    assert tr_on.json()["action"] == "shown"
+    assert client.get("/api/status").json()["overlay_type"] == "dsh_trends"
+    tr_off = client.get("/api/sd/dsh/trends?duration_sec=20&toggle=true")
+    assert tr_off.status_code == 200
+    assert tr_off.json()["action"] == "cleared"
+    assert client.get("/api/status").json()["overlay_active"] is False
+
+    # Turn off via /api/settings -> clears state and persists disabled
+    res_off = client.post("/api/settings", json={"dsh_hud_enabled": False})
+    assert res_off.status_code == 200
+    assert load_config(cfg_path).dsh_hud.enabled is False
+    assert client.get("/api/dsh/state").json()["dsh"]["session_id"] == ""
