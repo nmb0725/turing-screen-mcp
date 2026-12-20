@@ -1,7 +1,7 @@
 # PR: AI HUD 覆盖 Orca 托管的 Antigravity (agy) 会话
 
 > **建议分支**：`feat/orca-agy-hud`
-> **状态**：调研完成 · 方案草稿（本文件只记录调研与计划，尚未改主程序）
+> **状态**：**已实现并合并（2026-12-20 同步）**。配置项、多来源采集、缺失 `maxTokens` 降级与单测均已落地；Orca journal 与 push 事件仍不在范围。
 > **关联**：`docs/AI_HUD_DESIGN.md`（现有 A1/A2/A3 HUD 设计）
 
 ---
@@ -93,49 +93,52 @@ node --input-type=module -e <_NODE_EXTRACT_SCRIPT> \
 
 ---
 
-## 3. 计划改动
+## 3. 已实现改动（2026-12-20 同步）
 
 ### 3.1 配置（`renderer/config.py` 的 `AiHudConfig` + `config.yaml`）
 
-新增可选扫描来源（默认关闭，兼容现有行为）：
+已新增可选扫描来源（默认关闭，兼容现有行为）：
 
 ```yaml
 ai_hud:
   # 现有：
   conversations_dir: "~/.gemini/antigravity/conversations"
   powertools_parser_path: "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
-  # 新增（计划）：
+  # 已实现：
   extra_conversations_globs:
     - "~/Library/Application Support/Orca/agy-sessions/*/conversations"
 ```
 
-- 每个来源目录的「会话数据根目录」（即 `conversations` 的父目录）就是传给
-  `parseSessionData` 的 `appDataDir`；现有桌面链路传的就是 `conversations_dir.parent`，天然兼容。
-- 未配置或目录不存在时静默跳过，不影响现有桌面链路。
+- `AiHudConfig.extra_conversations_globs` 已落地于 `renderer/config.py`，加载时兼容**字符串**与**列表**两种写法，默认空列表；`config/config.example.yaml` 已提供注释示例，Mac 上的 `config.yaml` 已启用 Orca 路径。
+- 每个来源目录的「会话数据根目录」（即 `conversations` 的父目录）就是传给 `parseSessionData` 的 `appDataDir`。
+- 未配置、通配符无匹配或目录不存在时静默跳过，不影响现有桌面链路。
 
 ### 3.2 采集器（`collectors/ai_context.py`）
 
-- `_scan_latest_session`：在现有的单 `conversations_dir` 之外，展开 `extra_conversations_globs`，
-  对每个目录用同样的「扫后缀 + 取最新 mtime」逻辑；候选项带上 `(app_data_dir, conv_id, stamp)`。
-- 跨来源选最新：按 mtime 候选里取最新；`stamp` 里加入 `app_data_dir`，避免同名会话误判。
-- `_invoke_parser`：`appDataDir` 改为按候选传入（不再固定用 `conversations_dir.parent`）。
-- 成本：当前 10 个 pane 目录 / 15 个文件，`os.scandir` + `stat` 实测约 0ms；
-  解析仍由 mtime 门控触发，running 时 3s 重解析（沿用现有节奏）。
+- `AiContextCollector._iter_conversation_dirs()`：返回主 `conversations_dir` + `extra_conversations_globs` 展开后实际存在的目录；按 `resolve()` + `normcase` 去重，避免软链/重复匹配重复扫描。
+- `_scan_latest_session()`：跨所有来源目录扫描，候选统一带上 `(conversation_id, app_data_dir, stamp)`，按文件 `mtime_ns` 选全局最新；返回类型已是 `(conversation_id, app_data_dir, stamp)`。
+- `stamp` 首位加入 `app_data_dir` 字符串，再拼接会话文件与 `brain/<convId>` 的 mtime/size，避免不同来源的同名会话互相误判。
+- `_invoke_parser(conversation_id, app_data_dir)`：`appDataDir` 改为按候选传入（不再固定用 `conversations_dir.parent`），Node 子进程最后一个参数即该来源根目录。
+- 目录级 mtime 快速门控保留：活跃会话不重新 `os.scandir`，仅在 15s 全量扫描周期到达或目录 mtime 变化时重新展开来源。
+- 成本：当前 10 个 pane 目录 / 15 个文件，`os.scandir` + `stat` 实测约 0ms；解析仍由 mtime 门控触发，running 时 3s 重解析。
 
 ### 3.3 缺失 `maxTokens` 的优雅降级（重点）
 
+已实现并测试：
+
 - `used_percent = None` 时：
   - A1：不显示百分比/分段占比（或显示 `--`），保留 `used_tokens` 与「容量未知」提示；
-  - A3 完成提示已兼容：`max_tokens <= 0` 时显示 `--`、文案「当前已用上下文 xx」（见 `app.py` 现有逻辑）。
-- `repo_label` 为空时回落「Antigravity」（现有逻辑已兼容）。
-- 不要在 UI 上伪造 `maxTokens`（除非后续能从别处拿到模型窗口）。
+  - A3 完成提示兼容：`max_tokens <= 0` 时显示 `--`、文案「当前已用上下文 xx」。
+- `repo_label` 为空时回落「Antigravity」。
+- UI 不伪造 `maxTokens`；采集层将 `null` 归一为 `max_tokens = 0`、`used_percent = None`。
 
 ### 3.4 测试（`tests/test_ai_context.py`）
 
-- 多来源扫描：同一/不同来源下取 mtime 最新；`app_data_dir` 正确传给 parser（mock node 调用参数）。
-- `maxTokens=null` 的 fixture：`used_percent is None`、`max_tokens == 0`、`parse_session_payload` 不抛错。
-- `tasks`/`recent_activity` 的解析（用本次实测的字段样本）。
-- 现有单目录扫描测试保持通过。
+已落地：
+
+- `test_multi_source_extra_conversations_globs_picks_latest`：桌面目录与 Orca pane 目录同时存在时取 mtime 最新；断言传给 parser 的 `app_data_dir` 正确；桌面会话更新后能切回并传回桌面根目录。
+- `maxTokens=null` fixture：断言 `max_tokens == 0`、`used_percent is None`、`repo_label == "Antigravity"`，且 `tasks` / `recent_activity` / `cache_hit_percent` 正常解析。
+- 现有单目录扫描与 mtime 门控测试保持通过；2026-12-20 全量 `pytest` 为 **142 passed**。
 
 ---
 
@@ -170,11 +173,11 @@ PY
 
 ---
 
-## 6. 风险 / 待确认
+## 6. 风险 / 结论（2026-12-20 状态）
 
-1. **跨平台路径**：macOS 是 `~/Library/Application Support/Orca/agy-sessions`；Windows/Linux 路径不同，配置项需可覆盖。
-2. **pane 目录与 convId 唯一性**：convId 是 UUID，理论上跨 pane 唯一；`stamp` 已带 `app_data_dir` 防冲突。
-3. **Orca agy 未登录**：会话仍能写出数据（实测可解析），但若 Orca 升级改变目录结构需重新验证。
-4. **`maxTokens` 缺失**：HUD 的核心卖点（占比）在这条链路上打折；是否值得接入需产品判断——
-   目前可用信息为：已用 tokens、任务清单、缓存命中、工具数、上下文增长曲线（3 点）。
-5. **多会话并发**：Orca agy 可能有多个 pane 同时 running；选择「最新 mtime」会只跟随最新一个（与现有桌面逻辑一致）。
+1. **跨平台路径（已缓解）**：macOS 是 `~/Library/Application Support/Orca/agy-sessions`；Windows/Linux 路径不同，已通过 `extra_conversations_globs` 配置覆盖，代码内不硬编码路径。
+2. **pane 目录与 convId 唯一性（已解决）**：convId 是 UUID；`stamp` 已带 `app_data_dir` 防冲突。
+3. **Orca agy 未登录（已实测）**：会话仍能写出数据并可解析；若 Orca 升级改变目录结构需重新验证。
+4. **`maxTokens` 缺失（已接受并降级）**：HUD 的占比在这条链路上显示为 `--`，保留已用 tokens、任务清单、缓存命中、工具数、上下文增长曲线（3 点）；不在 UI 上伪造窗口大小。
+5. **多会话并发（已接受）**：多个 pane 同时 running 时只跟随 mtime 最新的一个，与桌面 Antigravity 现有逻辑一致。
+6. **Orca 其他会话（仍不在范围）**：Orca journal（`agent-session-domain.db`）驱动 HUD 与 Orca push 事件接入均未采用，后续需要时单独评估。
