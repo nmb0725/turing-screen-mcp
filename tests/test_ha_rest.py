@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from unittest.mock import MagicMock, patch
 import pytest
 
+from turing_screen.app import DisplayRuntime
 from turing_screen.collectors.ha_rest import (
     HaRestCollector,
     clean_ha_friendly_name,
@@ -12,7 +15,8 @@ from turing_screen.collectors.ha_rest import (
     extract_ha_value,
     format_ha_state_event,
 )
-from turing_screen.renderer.config import HaApiConfig, HaEntityBinding
+from turing_screen.renderer.config import HaApiConfig, HaEntityBinding, load_config
+from turing_screen.state import WeatherForecastDay
 
 
 def test_extract_ha_value_variants():
@@ -338,3 +342,113 @@ def test_ha_rest_collector_reuses_persistent_client_and_closes():
         collector.close()
         mock_client.close.assert_called_once()
         assert collector._client is None
+
+
+def test_ha_rest_poll_error_dedup_recovery_and_throttle(caplog):
+    cfg = load_config(prefer_local=False)
+    cfg.ha_api = HaApiConfig(
+        enabled=True,
+        url="http://192.168.1.10:8123",
+        token="dummy-token",
+        poll_interval_sec=30.0,
+        entities=[HaEntityBinding(key="pi_temp", entity_id="sensor.raspinfo")],
+    )
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=True,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_dsh_hud=False,
+        enable_sleep_sync=False,
+    )
+    ok_payload = (
+        {"pi_temp": "48.0"},
+        {"sensor.raspinfo": {"state": "48.0", "attributes": {}}},
+    )
+    assert rt._ha_collector is not None
+    with (
+        caplog.at_level(logging.INFO, logger="turing_screen.app"),
+        patch.object(
+            rt._ha_collector,
+            "fetch_all_with_states",
+            side_effect=[
+                RuntimeError("connection refused"),
+                RuntimeError("connection refused"),
+                RuntimeError("timed out"),
+                ok_payload,
+                ok_payload,
+                RuntimeError("boom"),
+                ok_payload,
+            ],
+        ),
+    ):
+        assert rt.poll_ha_once(render=False) == 0
+        first_poll_at = rt._last_ha_poll
+        assert first_poll_at > 0
+        assert rt._ha_poll_fail_count == 1
+        assert [r.getMessage() for r in caplog.records] == [
+            "HA REST poll failed: connection refused"
+        ]
+
+        assert rt.poll_ha_once(render=False) == 0
+        assert rt._last_ha_poll >= first_poll_at
+        assert rt._ha_poll_fail_count == 2
+        assert len(caplog.records) == 1
+
+        assert rt.poll_ha_once(render=False) == 0
+        assert rt._ha_poll_fail_count == 3
+        assert [r.getMessage() for r in caplog.records] == [
+            "HA REST poll failed: connection refused",
+            "HA REST poll failed: timed out",
+        ]
+
+        assert rt.poll_ha_once(render=False) == 1
+        assert rt._ha_poll_fail_count == 0
+        assert rt._last_ha_poll_error is None
+        assert caplog.records[-1].levelno == logging.INFO
+        assert caplog.records[-1].getMessage() == "HA REST poll recovered (after 3 failed attempts)"
+
+        count_before = len(caplog.records)
+        assert rt.poll_ha_once(render=False) == 1
+        assert len(caplog.records) == count_before
+
+        assert rt.poll_ha_once(render=False) == 0
+        assert caplog.records[-1].levelno == logging.WARNING
+        assert caplog.records[-1].getMessage() == "HA REST poll failed: boom"
+
+        assert rt.poll_ha_once(render=False) == 1
+        assert caplog.records[-1].levelno == logging.INFO
+        assert caplog.records[-1].getMessage() == "HA REST poll recovered"
+
+
+def test_ha_forecast_poll_failure_backoff():
+    cfg = load_config(prefer_local=False)
+    cfg.ha_api = HaApiConfig(
+        enabled=True,
+        url="http://192.168.1.10:8123",
+        token="dummy-token",
+        poll_interval_sec=15.0,
+        weather_entity_id="weather.home",
+    )
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=True,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_dsh_hud=False,
+        enable_sleep_sync=False,
+    )
+    assert rt._ha_collector is not None
+    before = time.monotonic()
+    with patch.object(rt._ha_collector, "fetch_weather_forecast", side_effect=RuntimeError("down")):
+        assert rt.poll_ha_forecast_once() == 0
+    assert rt._forecast_backoff_until >= before + 29.0
+
+    sample_day = WeatherForecastDay(label="今天", condition="sunny", temp_low=10.0, temp_high=18.0)
+    with patch.object(rt._ha_collector, "fetch_weather_forecast", return_value=[sample_day]):
+        assert rt.poll_ha_forecast_once() == 1
+    assert rt._forecast_backoff_until == 0.0

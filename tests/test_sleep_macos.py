@@ -268,3 +268,246 @@ def test_connect_hardware_deduplicates_repeated_failure_warnings(caplog):
             assert rt.connect_hardware() is True
         infos = [r.message for r in caplog.records if r.levelno == logging.INFO]
         assert any("after 3 failed attempts" in msg for msg in infos)
+
+
+def test_schedule_streamdeck_recovery_waits_for_usb_and_clears_offset(monkeypatch):
+    import sys
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.display.streamdeck_auto_wake = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=True,
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    presence = iter([False, False, True])
+    seen_offsets: list[int | None] = []
+
+    def fake_needs_reset(*, min_offset=None):
+        return True
+
+    def fake_present():
+        try:
+            return next(presence)
+        except StopIteration:
+            return True
+
+    def fake_maybe_reset(*, min_offset=None):
+        seen_offsets.append(min_offset)
+        return True
+
+    monkeypatch.setattr("turing_screen.app.streamdeck_log_needs_reset", fake_needs_reset)
+    monkeypatch.setattr("turing_screen.app.is_streamdeck_usb_present", fake_present)
+    monkeypatch.setattr("turing_screen.app.maybe_reset_streamdeck_usb", fake_maybe_reset)
+
+    rt._schedule_streamdeck_recovery(
+        min_offset=1234,
+        initial_delay_sec=0.0,
+        wait_for_usb_sec=2.0,
+        max_attempts=2,
+        usb_poll_sec=0.01,
+        usb_grace_sec=0.01,
+        retry_delay_sec=0.01,
+    )
+    thread = rt._sd_recovery_thread
+    assert thread is not None
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+    # First recovery uses original offset; retry clears offset to survive log rotation
+    assert seen_offsets == [1234, None]
+
+
+def test_run_loop_reconnect_schedules_streamdeck_recovery(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    # Enabled -> reconnect schedules Stream Deck recovery
+    cfg_on = load_config(DEFAULT_CONFIG_PATH)
+    cfg_on.display.streamdeck_auto_wake = True
+    rt_on = DisplayRuntime(
+        config=cfg_on,
+        enable_hardware=True,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=True,
+    )
+    rt_on.reconnect_interval_sec = 0.0
+    scheduled: list[dict] = []
+
+    def fake_connect():
+        rt_on.state.hardware_connected = True
+        rt_on._stop_event.set()
+        return True
+
+    monkeypatch.setattr(rt_on, "connect_hardware", fake_connect)
+    monkeypatch.setattr(rt_on, "render_once", lambda **kwargs: None)
+    monkeypatch.setattr(
+        rt_on,
+        "_schedule_streamdeck_recovery",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    rt_on._run_loop()
+    assert len(scheduled) == 1
+    assert scheduled[0]["min_offset"] is None
+
+    # Disabled -> _schedule_streamdeck_recovery does not spawn a thread
+    cfg_off = load_config(DEFAULT_CONFIG_PATH)
+    cfg_off.display.streamdeck_auto_wake = False
+    rt_off = DisplayRuntime(
+        config=cfg_off,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=True,
+    )
+    rt_off._schedule_streamdeck_recovery(min_offset=None, initial_delay_sec=0.0, wait_for_usb_sec=0.0)
+    assert rt_off._sd_recovery_thread is None
+
+
+def test_start_schedules_streamdeck_recovery_when_enabled(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.display.streamdeck_auto_wake = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_dsh_hud=False,
+        enable_sleep_sync=True,
+    )
+    scheduled: list[dict] = []
+    monkeypatch.setattr(rt, "_sleep_watcher", None)
+    monkeypatch.setattr(rt, "connect_hardware", lambda: False)
+    monkeypatch.setattr(rt, "start_mqtt", lambda: None)
+    monkeypatch.setattr(rt, "poll_ha_once", lambda **kwargs: False)
+    monkeypatch.setattr(rt, "poll_ha_forecast_once", lambda: False)
+    monkeypatch.setattr(rt, "poll_ha_events_once", lambda: False)
+    monkeypatch.setattr(rt, "poll_media_once", lambda: False)
+    monkeypatch.setattr(rt, "poll_ai_context_once", lambda: False)
+    monkeypatch.setattr(rt, "poll_dsh_context_once", lambda: False)
+    monkeypatch.setattr(rt, "render_once", lambda **kwargs: None)
+    monkeypatch.setattr(rt, "_run_loop", lambda: None)
+    monkeypatch.setattr(
+        rt,
+        "_schedule_streamdeck_recovery",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    rt.start()
+    rt.stop()
+    assert scheduled == [
+        {
+            "min_offset": None,
+            "initial_delay_sec": 3.0,
+            "wait_for_usb_sec": 30.0,
+        }
+    ]
+
+
+def test_handle_host_wake_schedules_streamdeck_recovery_even_when_started_asleep(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.display.streamdeck_auto_wake = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=True,
+    )
+    assert rt._host_sleeping is False
+    scheduled: list[dict] = []
+    power_calls: list[bool] = []
+    monkeypatch.setattr(rt, "set_power", lambda on, **kwargs: power_calls.append(on) or on)
+    monkeypatch.setattr(
+        rt,
+        "_schedule_streamdeck_recovery",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+    rt.handle_host_wake()
+    assert power_calls == []
+    assert scheduled == [
+        {
+            "min_offset": None,
+            "initial_delay_sec": 8.0,
+            "wait_for_usb_sec": 180.0,
+        }
+    ]
+
+
+def test_periodic_streamdeck_health_check_recovers_and_backs_off(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.display.streamdeck_auto_wake = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=True,
+    )
+    needs = False
+    present = False
+    usb_checks = 0
+    scheduled: list[dict] = []
+
+    def fake_present() -> bool:
+        nonlocal usb_checks
+        usb_checks += 1
+        return present
+
+    monkeypatch.setattr("turing_screen.app.streamdeck_log_needs_reset", lambda **kwargs: needs)
+    monkeypatch.setattr("turing_screen.app.is_streamdeck_usb_present", fake_present)
+    monkeypatch.setattr(
+        rt,
+        "_schedule_streamdeck_recovery",
+        lambda **kwargs: scheduled.append(kwargs),
+    )
+
+    # Healthy log -> fast path skips USB probe
+    rt._check_streamdeck_health_periodic(100.0)
+    assert usb_checks == 0
+    assert scheduled == []
+
+    # Stuck log + USB absent -> no recovery, no backoff
+    needs = True
+    present = False
+    rt._check_streamdeck_health_periodic(120.0)
+    assert usb_checks == 1
+    assert scheduled == []
+    assert rt._sd_recovery_backoff_until == 0.0
+
+    # Stuck log + USB present -> schedules recovery and sets backoff
+    present = True
+    rt._check_streamdeck_health_periodic(140.0, backoff_sec=300.0)
+    assert usb_checks == 2
+    assert len(scheduled) == 1
+    assert scheduled[0]["min_offset"] is None
+    assert rt._sd_recovery_backoff_until == 440.0
+
+    # Inside backoff window -> does not reschedule
+    rt._check_streamdeck_health_periodic(200.0, backoff_sec=300.0)
+    assert len(scheduled) == 1
+
+    # Log becomes healthy -> backoff resets
+    needs = False
+    rt._check_streamdeck_health_periodic(220.0, backoff_sec=300.0)
+    assert rt._sd_recovery_backoff_until == 0.0

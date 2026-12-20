@@ -27,6 +27,7 @@ from .collectors.media_macos import MacOsMediaCollector
 from .collectors.sleep_macos import MacOsSleepWatcher
 from .collectors.streamdeck_recovery import (
     get_log_size,
+    is_streamdeck_usb_present,
     maybe_reset_streamdeck_usb,
     streamdeck_log_needs_reset,
 )
@@ -126,6 +127,9 @@ class DisplayRuntime:
         self._last_reconnect_attempt: float = 0.0
         self._last_ha_poll: float = 0.0
         self._last_forecast_poll: float = 0.0
+        self._last_ha_poll_error: str | None = None
+        self._ha_poll_fail_count: int = 0
+        self._forecast_backoff_until: float = 0.0
         self._last_watched_states: dict[str, str] = {}
         self._entity_labels_seeded: bool = False
         self._last_ai_conv_id: str = ""
@@ -168,6 +172,8 @@ class DisplayRuntime:
         self._sd_recovery_lock = threading.Lock()
         self._sd_recovery_thread: threading.Thread | None = None
         self._sd_log_offset_before_sleep: int | None = None
+        self._last_sd_health_check: float = 0.0
+        self._sd_recovery_backoff_until: float = 0.0
         self._camera_fetch_lock = threading.Lock()
         self._camera_fetch_seq: int = 0
         self._chart_fetch_lock = threading.Lock()
@@ -445,12 +451,27 @@ class DisplayRuntime:
                 self._entity_labels_seeded = True
             if values or raw_states:
                 self.state.ha_connected = True
+            if self._ha_poll_fail_count > 0:
+                if self._ha_poll_fail_count > 1:
+                    _LOGGER.info(
+                        "HA REST poll recovered (after %d failed attempts)",
+                        self._ha_poll_fail_count,
+                    )
+                else:
+                    _LOGGER.info("HA REST poll recovered")
+                self._last_ha_poll_error = None
+                self._ha_poll_fail_count = 0
             self._last_ha_poll = time.monotonic()
             if render:
                 self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
             return len(values)
         except Exception as exc:
-            _LOGGER.warning("HA REST poll failed: %s", exc)
+            err_msg = str(exc) or exc.__class__.__name__
+            self._ha_poll_fail_count += 1
+            if err_msg != self._last_ha_poll_error:
+                _LOGGER.warning("HA REST poll failed: %s", err_msg)
+                self._last_ha_poll_error = err_msg
+            self._last_ha_poll = time.monotonic()
             if self._mqtt_bridge is None or not self._mqtt_bridge._client.is_connected():
                 self.state.ha_connected = False
             return 0
@@ -464,8 +485,10 @@ class DisplayRuntime:
             if days:
                 self.state.set_weather_forecast(days)
                 self._last_forecast_poll = time.monotonic()
+                self._forecast_backoff_until = 0.0
             return len(days)
         except Exception:
+            self._forecast_backoff_until = time.monotonic() + max(self.config.ha_api.poll_interval_sec, 30.0)
             return 0
 
     def poll_ha_events_once(self) -> int:
@@ -1449,6 +1472,11 @@ class DisplayRuntime:
                     self._dsh_thread.start()
         if self._sleep_watcher is not None:
             self._sleep_watcher.start()
+        self._schedule_streamdeck_recovery(
+            min_offset=None,
+            initial_delay_sec=3.0,
+            wait_for_usb_sec=30.0,
+        )
 
     def stop(self) -> None:
         """Stop background loop, MQTT bridge, and close hardware port."""
@@ -1471,6 +1499,11 @@ class DisplayRuntime:
             self._dsh_thread.join(timeout=2.0)
         if self._present_thread is not None and self._present_thread.is_alive():
             self._present_thread.join(timeout=3.0)
+        with self._sd_recovery_lock:
+            sd_thread = self._sd_recovery_thread
+            self._sd_recovery_thread = None
+        if sd_thread is not None and sd_thread.is_alive():
+            sd_thread.join(timeout=1.0)
         self._thread = None
         self._media_thread = None
         self._ai_thread = None
@@ -1546,10 +1579,21 @@ class DisplayRuntime:
                 if t0 - self._last_reconnect_attempt >= self.reconnect_interval_sec:
                     self._last_reconnect_attempt = t0
                     reconnected = self.connect_hardware()
+                    if reconnected:
+                        self._schedule_streamdeck_recovery(
+                            min_offset=None,
+                            initial_delay_sec=4.0,
+                            wait_for_usb_sec=30.0,
+                        )
+            if not reconnected:
+                self._check_streamdeck_health_periodic(t0)
             if self._ha_collector is not None and self.state.screen_on:
                 if t0 - self._last_ha_poll >= self.config.ha_api.poll_interval_sec:
                     self.poll_ha_once(render=False)
-                if t0 - self._last_forecast_poll >= self.config.ha_api.forecast_interval_sec:
+                if (
+                    t0 >= self._forecast_backoff_until
+                    and t0 - self._last_forecast_poll >= self.config.ha_api.forecast_interval_sec
+                ):
                     self.poll_ha_forecast_once()
             if self._media_collector is not None and self.state.media_auto_active:
                 media = self.state.get_media()
@@ -1652,6 +1696,13 @@ class DisplayRuntime:
             rem_peek = self.state.get_peek_remaining_sec()
             if rem_peek is not None:
                 wait = min(wait, max(0.05, rem_peek + 0.05))
+            if (
+                self.enable_hardware
+                and not self.state.hardware_connected
+                and not self._host_sleeping
+                and self.state.screen_on
+            ):
+                wait = min(wait, max(0.2, self.reconnect_interval_sec))
             if not self.state.screen_on:
                 wait = max(wait, 30.0)
             self._wake_event.wait(timeout=wait)
@@ -1913,9 +1964,126 @@ class DisplayRuntime:
         if self.state.screen_on:
             self.set_power(False, _from_host_sleep=True)
 
+    def _schedule_streamdeck_recovery(
+        self,
+        *,
+        min_offset: int | None,
+        initial_delay_sec: float = 8.0,
+        wait_for_usb_sec: float = 180.0,
+        max_attempts: int = 3,
+        usb_poll_sec: float = 5.0,
+        usb_grace_sec: float = 2.5,
+        retry_delay_sec: float = 16.0,
+    ) -> None:
+        if not (
+            self.enable_sleep_sync
+            and sys.platform == "darwin"
+            and self.config.display.streamdeck_auto_wake
+        ):
+            return
+        with self._sd_recovery_lock:
+            if self._sd_recovery_thread is not None and self._sd_recovery_thread.is_alive():
+                return
+
+            def _recover() -> None:
+                if self._stop_event.wait(initial_delay_sec) or self._host_sleeping:
+                    return
+                effective_offset = min_offset
+                wait_deadline = time.monotonic() + max(0.0, wait_for_usb_sec)
+                attempts = 0
+                waited_for_usb = False
+                while attempts < max_attempts:
+                    if self._stop_event.is_set() or self._host_sleeping:
+                        return
+                    try:
+                        if not streamdeck_log_needs_reset(min_offset=effective_offset):
+                            self._sd_recovery_backoff_until = 0.0
+                            return
+                        if not is_streamdeck_usb_present():
+                            if time.monotonic() >= wait_deadline:
+                                return
+                            waited_for_usb = True
+                            if self._stop_event.wait(usb_poll_sec) or self._host_sleeping:
+                                return
+                            continue
+                        if waited_for_usb:
+                            waited_for_usb = False
+                            if self._stop_event.wait(usb_grace_sec) or self._host_sleeping:
+                                return
+                            if not streamdeck_log_needs_reset(min_offset=effective_offset):
+                                self._sd_recovery_backoff_until = 0.0
+                                return
+                        maybe_reset_streamdeck_usb(min_offset=effective_offset)
+                        effective_offset = None
+                    except Exception:
+                        pass
+                    attempts += 1
+                    if attempts < max_attempts:
+                        if self._stop_event.wait(retry_delay_sec) or self._host_sleeping:
+                            return
+
+            thread = threading.Thread(
+                target=_recover,
+                name="turing-streamdeck-recovery",
+                daemon=True,
+            )
+            self._sd_recovery_thread = thread
+            thread.start()
+
+    def _check_streamdeck_health_periodic(
+        self,
+        now_mono: float,
+        *,
+        check_interval_sec: float = 15.0,
+        backoff_sec: float = 300.0,
+    ) -> None:
+        if not (
+            self.enable_sleep_sync
+            and sys.platform == "darwin"
+            and self.config.display.streamdeck_auto_wake
+            and not self._host_sleeping
+            and self.state.screen_on
+        ):
+            return
+        if now_mono - self._last_sd_health_check < check_interval_sec:
+            return
+        with self._sd_recovery_lock:
+            if self._sd_recovery_thread is not None and self._sd_recovery_thread.is_alive():
+                return
+        self._last_sd_health_check = now_mono
+        try:
+            needs_reset = streamdeck_log_needs_reset(min_offset=None)
+        except Exception:
+            return
+        if not needs_reset:
+            self._sd_recovery_backoff_until = 0.0
+            return
+        if now_mono < self._sd_recovery_backoff_until:
+            return
+        try:
+            present = is_streamdeck_usb_present()
+        except Exception:
+            return
+        if not present:
+            self._sd_recovery_backoff_until = 0.0
+            return
+        self._sd_recovery_backoff_until = now_mono + backoff_sec
+        self._schedule_streamdeck_recovery(
+            min_offset=None,
+            initial_delay_sec=2.5,
+            wait_for_usb_sec=15.0,
+        )
+
     def handle_host_wake(self) -> None:
         """Restore screen power on host wake only if it was on before sleep (or turned on manually)."""
         if not self._host_sleeping:
+            # Daemon may have started while the host display was already asleep;
+            # still schedule Stream Deck recovery without toggling display power.
+            self._schedule_streamdeck_recovery(
+                min_offset=None,
+                initial_delay_sec=8.0,
+                wait_for_usb_sec=180.0,
+            )
             return
         self._host_sleeping = False
         should_restore = bool(self._power_before_host_sleep)
@@ -1932,38 +2100,13 @@ class DisplayRuntime:
             if self.connect_hardware():
                 self.render_once(push_hardware=True, sample_system=False, force_full=True)
                 self.wake_loop()
-        if (
-            self.enable_sleep_sync
-            and sys.platform == "darwin"
-            and self.config.display.streamdeck_auto_wake
-        ):
-            # Give the monitor USB hub / Elgato app a moment to re-enumerate,
-            # then recover both USB devices if their connection did not come back.
-            with self._sd_recovery_lock:
-                if self._sd_recovery_thread is None or not self._sd_recovery_thread.is_alive():
-                    def _recover_after_wake() -> None:
-                        if self._stop_event.wait(8.0) or self._host_sleeping:
-                            return
-                        for idx in range(4):
-                            if self._stop_event.is_set() or self._host_sleeping:
-                                return
-                            try:
-                                if not streamdeck_log_needs_reset(min_offset=log_offset):
-                                    return
-                                maybe_reset_streamdeck_usb(min_offset=log_offset)
-                            except Exception:
-                                pass
-                            if idx < 3:
-                                if self._stop_event.wait(16.0) or self._host_sleeping:
-                                    return
-
-                    thread = threading.Thread(
-                        target=_recover_after_wake,
-                        name="turing-streamdeck-recovery",
-                        daemon=True,
-                    )
-                    self._sd_recovery_thread = thread
-                    thread.start()
+        # Give the monitor USB hub / Elgato app a moment to re-enumerate,
+        # then recover Stream Deck once its USB device is actually on the bus.
+        self._schedule_streamdeck_recovery(
+            min_offset=log_offset,
+            initial_delay_sec=8.0,
+            wait_for_usb_sec=180.0,
+        )
 
     def set_power(self, on: bool, *, _from_host_sleep: bool = False) -> bool:
         if not _from_host_sleep and self._host_sleeping:

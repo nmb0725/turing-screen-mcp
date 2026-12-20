@@ -7,8 +7,8 @@ import argparse
 import sys
 
 from turing_screen.collectors.streamdeck_recovery import (
+    force_recover_streamdeck,
     maybe_reset_streamdeck_usb,
-    _usb_reset_streamdeck,
 )
 
 
@@ -17,7 +17,7 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="Reset Stream Deck USB regardless of app log state")
     args = parser.parse_args()
     if args.force:
-        ok = _usb_reset_streamdeck()
+        ok = force_recover_streamdeck()
     else:
         ok = maybe_reset_streamdeck_usb()
     print("Stream Deck USB reset performed" if ok else "Stream Deck USB reset skipped/failed")
