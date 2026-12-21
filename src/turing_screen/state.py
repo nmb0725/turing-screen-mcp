@@ -495,6 +495,7 @@ class AiTrendsOverlay:
     auto_triggered: bool = False
     expires_at: float | None = None
     source: str = "agy"
+    compaction_count: int = 0
 
 
 @dataclass(slots=True)
@@ -997,6 +998,7 @@ class AppState:
         auto_triggered: bool = False,
         duration_sec: float | None = 30.0,
         source: str = "agy",
+        compaction_count: int = 0,
     ) -> None:
         with self._lock:
             self.return_snapshot = None
@@ -1015,6 +1017,7 @@ class AppState:
                 auto_triggered=bool(auto_triggered),
                 expires_at=exp,
                 source=str(source or "agy"),
+                compaction_count=max(0, int(compaction_count)),
             )
 
     def show_dsh_trends(

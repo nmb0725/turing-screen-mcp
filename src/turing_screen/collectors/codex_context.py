@@ -179,31 +179,272 @@ def estimate_input_buckets(
     return result
 
 
+def _extract_quoted_literal(text: str, start: int = 0) -> tuple[str, int] | None:
+    """Extract the first JS string/template literal starting at or after `start`."""
+    n = len(text)
+    i = start
+    while i < n and text[i] not in ("`", "'", '"'):
+        i += 1
+    if i >= n:
+        return None
+    quote = text[i]
+    i += 1
+    buf: list[str] = []
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "n":
+                buf.append("\n")
+            elif nxt == "t":
+                buf.append("\t")
+            elif nxt == "r":
+                buf.append("\r")
+            else:
+                buf.append(nxt)
+            i += 2
+            continue
+        if ch == quote:
+            return "".join(buf), i + 1
+        buf.append(ch)
+        i += 1
+    return "".join(buf), n
+
+
+def _extract_all_cmd_strings(text: str) -> list[str]:
+    cmds: list[str] = []
+    for m in re.finditer(r"cmd\s*:\s*", text):
+        lit = _extract_quoted_literal(text, m.end())
+        if lit and lit[0].strip():
+            cmds.append(lit[0].strip())
+    return cmds
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Split a shell command on top-level `;` or `&&` outside quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and quote != "'" and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf.clear()
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf.clear()
+            i += 2
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _shorten_path_token(tok: str) -> str:
+    stripped = tok.strip("'\"")
+    if "/" not in stripped or stripped.startswith(("http://", "https://")):
+        return tok
+    if stripped.startswith("./") or stripped.startswith("/") or stripped.startswith("~") or stripped.startswith("$"):
+        base = stripped.rstrip("/").rsplit("/", 1)[-1]
+        return base or tok
+    # Relative multi-segment path like src/turing_screen/app.py
+    if re.search(r"\.[A-Za-z0-9]{1,8}$", stripped):
+        return stripped.rsplit("/", 1)[-1]
+    return tok
+
+
+def _clean_shell_segment(seg: str) -> str:
+    s = seg.strip()
+    # Replace heredoc bodies with marker so display stays single-line
+    s = re.split(r"<<['\"]?\w+['\"]?", s, maxsplit=1)[0].strip()
+    # Normalize known dynamic placeholders
+    s = re.sub(r'"?\$ORCA_CLI_COMMAND"?', "orca", s)
+    s = re.sub(r"\$\{load\([^)]*\)\}/[^\s]*?/bin/([A-Za-z0-9._-]+)", r"\1", s)
+    s = re.sub(r"\$\{load\([^)]*\)\}(?:/[^\s]*)?", lambda m: _shorten_path_token(m.group(0)), s)
+    # Strip trailing redirections and common truncation pipes
+    s = re.sub(r"\s*\|\s*(?:head|tail)(?:\s+-n?\s*\d+)?\s*$", "", s)
+    s = re.sub(r"\s*(?:2>&1|1>&2|>/dev/null|2>/dev/null)\s*$", "", s)
+    # Strip leading env var assignments like FOO="bar" cmd ...
+    while True:
+        m = re.match(r"""^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+(.*)$""", s)
+        if not m:
+            break
+        s = m.group(1).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _summarize_shell_command(raw_cmd: str) -> tuple[str, str]:
+    """Turn a raw shell command (possibly compound) into `(action, detail)`."""
+    first_line = str(raw_cmd or "").strip()
+    if not first_line:
+        return ("sh", "")
+    # Keep first line if multiline unless compound statements are on line 1
+    segments = _split_shell_segments(first_line.splitlines()[0] if "\n" in first_line and "&&" not in first_line.splitlines()[0] and ";" not in first_line.splitlines()[0] else first_line)
+    meaningful: list[str] = []
+    for seg in segments:
+        cleaned = _clean_shell_segment(seg)
+        if not cleaned:
+            continue
+        # Drop pure env assignments (VAR=...) and bare `cd ...`
+        if re.match(r"""^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)$""", cleaned):
+            continue
+        if re.match(r"^cd\s+\S+$", cleaned):
+            continue
+        meaningful.append(cleaned)
+    if not meaningful:
+        return ("sh", first_line.splitlines()[0][:120])
+
+    primary = meaningful[0]
+    extra = len(meaningful) - 1
+    suffix = f" +{extra}" if extra > 0 else ""
+
+    # 1. sed -n '397,425p' path/to/file.ts
+    m_sed = re.match(r"""^sed\s+-n\s+['"]?(\d+(?:,\d+)?)p(?:;[^'"]*)?['"]?\s+(\S+)""", primary)
+    if m_sed:
+        rng = m_sed.group(1).replace(",", "–")
+        fname = _shorten_path_token(m_sed.group(2))
+        return ("读", f"{fname} {rng}{suffix}"[:120])
+
+    # 2. cat / head / tail <file>
+    m_read = re.match(r"^(?:cat|head|tail)(?:\s+-\S+(?:\s+\d+)?)*\s+(\S+)", primary)
+    if m_read and not m_read.group(1).startswith("|"):
+        fname = _shorten_path_token(m_read.group(1))
+        return ("读", f"{fname}{suffix}"[:120])
+
+    # 3. rg / grep search
+    if re.match(r"^(?:rg|grep)\b", primary):
+        tokens = primary.split()
+        pat = ""
+        skip_next = False
+        for tok in tokens[1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in ("-e", "-g", "-m", "-A", "-B", "-C", "--glob", "--max-count"):
+                if tok == "-e":
+                    skip_next = False
+                    continue
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            pat = tok.strip("'\"")
+            break
+        if pat:
+            return ("搜", f'"{pat}"{suffix}'[:120])
+        return ("搜", f"{primary}{suffix}"[:120])
+
+    # 4. General shell command: shorten path tokens
+    compact_toks = [_shorten_path_token(t) for t in primary.split()]
+    compact = " ".join(compact_toks)
+    return ("sh", f"{compact}{suffix}"[:120])
+
+
+def _summarize_apply_patch(text: str) -> tuple[str, str]:
+    files: list[str] = []
+    for m in re.finditer(r"\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*([^\r\n`]+)", text):
+        fp = m.group(1).strip().replace("\\", "/")
+        if fp:
+            files.append(fp.rsplit("/", 1)[-1])
+    if len(files) > 1:
+        return ("改", f"{len(files)} 文件")
+    if len(files) == 1:
+        added = sum(
+            1
+            for ln in text.splitlines()
+            if ln.startswith("+") and not ln.startswith("+++")
+        )
+        detail = f"{files[0]} +{added}" if added > 0 else files[0]
+        return ("改", detail[:120])
+    return ("改", "patch")
+
+
 def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
     item_type = str(item.get("type") or "")
     name = str(item.get("name") or item_type or "tool").strip()
     raw_args = item.get("arguments")
     if raw_args is None:
         raw_args = item.get("input")
-    if isinstance(raw_args, str) and raw_args.strip():
-        detail = summarize_tool_args(name, raw_args)
-    elif isinstance(raw_args, dict):
-        detail = summarize_tool_args(name, raw_args)
-    elif item_type == "web_search_call":
+
+    if item_type == "web_search_call":
         action = item.get("action")
-        detail = str(action.get("query") or "")[:60] if isinstance(action, dict) else ""
-    elif item_type == "local_shell_call":
+        q = str(action.get("query") or "") if isinstance(action, dict) else ""
+        return ("搜", f'"{q}"'[:120] if q else "web")
+
+    if item_type == "local_shell_call":
         action = item.get("action")
         cmd = action.get("command") if isinstance(action, dict) else None
-        if isinstance(cmd, list):
-            detail = " ".join(str(x) for x in cmd)[:60]
-        elif isinstance(cmd, str):
-            detail = cmd[:60]
-        else:
-            detail = ""
-    else:
-        detail = ""
-    return name[:40], detail[:60]
+        cmd_str = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd or "")
+        return _summarize_shell_command(cmd_str)
+
+    if isinstance(raw_args, str) and raw_args.strip():
+        text = raw_args.strip()
+        if "tools.apply_patch" in text or "*** Begin Patch" in text:
+            return _summarize_apply_patch(text)
+        if "tools.web__run" in text:
+            m_q = re.search(r"""q\s*:\s*['"]([^'"]+)['"]""", text)
+            if m_q:
+                return ("搜", f'"{m_q.group(1)}"'[:120])
+            m_ref = re.search(r"""ref_id\s*:\s*['"]([^'"]+)['"]""", text)
+            if m_ref:
+                ref = re.sub(r"^https?://", "", m_ref.group(1)).rstrip("/")
+                return ("网", ref[:120])
+        cmds = _extract_all_cmd_strings(text)
+        if cmds:
+            lbl, det = _summarize_shell_command(cmds[0])
+            if len(cmds) > 1 and not re.search(r"\+\d+$", det):
+                det = f"{det} +{len(cmds) - 1}"
+            return (lbl, det[:120])
+        m_eval = re.search(r"eval\s*\(\s*load\([^)]*\)\s*\)\s*\(", text)
+        if m_eval:
+            lit = _extract_quoted_literal(text, m_eval.end())
+            if lit and lit[0].strip():
+                return _summarize_shell_command(lit[0])
+        if name in ("exec", "bash", "shell", "exec_command"):
+            if "write_stdin" in text and len(text) < 120:
+                return ("sh", "write_stdin")
+            return _summarize_shell_command(text)
+        detail = summarize_tool_args(name, text)
+        return (name[:40], detail[:120])
+
+    if isinstance(raw_args, dict):
+        if name in ("exec", "bash", "shell", "exec_command"):
+            cmd = raw_args.get("cmd") or raw_args.get("command") or ""
+            if isinstance(cmd, list):
+                cmd = " ".join(str(x) for x in cmd)
+            return _summarize_shell_command(str(cmd))
+        detail = summarize_tool_args(name, raw_args)
+        return (name[:40], detail[:120])
+
+    return (name[:40], "")
 
 
 @dataclass(slots=True)
@@ -331,7 +572,7 @@ class CodexSessionFolder:
         if len(self.activity_entries) > 8:
             self.activity_entries = self.activity_entries[-8:]
         self.phase = "tool"
-        self.phase_detail = label if not detail else f"{label}: {detail}"[:60]
+        self.phase_detail = f"{label} · {detail}" if detail else label
         if ev_ms > 0:
             self.phase_since_ms = ev_ms
 

@@ -646,6 +646,7 @@ class DisplayRuntime:
             auto_triggered=auto_triggered,
             duration_sec=clamped_duration,
             source=ai.source or "agy",
+            compaction_count=ai.compaction_count,
         )
 
     def _show_dsh_trends_from_context(

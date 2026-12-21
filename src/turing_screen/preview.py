@@ -1082,7 +1082,7 @@ _SETTINGS_HTML = """<!doctype html>
 
       <div class="item sub-item">
         <div class="info">
-          <div class="name"><span class="dot" style="background:#2DD4BF"></span>Codex 会话监控（独立开关）</div>
+          <div class="name"><span class="dot" style="background:#E2E8F0"></span>Codex 会话监控（独立开关）</div>
           <div class="desc">增量读取 ~/.codex/sessions，关闭后零扫描且清空状态</div>
         </div>
         <div class="controls">

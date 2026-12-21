@@ -146,7 +146,7 @@ class PageRenderer:
     """Renders active dashboard pages or temporary overlays into 480x320 / 320x480 RGB images."""
 
     _DSH_BRAND = "#7C8CFF"
-    _CODEX_BRAND = "#2DD4BF"
+    _CODEX_BRAND = "#E2E8F0"
     _DSH_BRAND_SOFT = "#A5B4FC"
     _DSH_TOOL_TIME = "#2DD4BF"
     _DSH_OK = "#34D399"
@@ -260,13 +260,14 @@ class PageRenderer:
         return target
 
     def _other_hud_waiting_label(self, state: AppState, active_source: str) -> str | None:
-        """Return a short cue when a non-displayed primary HUD source is concurrently waiting for input."""
+        """Return a short cue when one or more non-displayed primary HUD sources are waiting."""
         if not self.config.ai_hud.auto_switch:
             return None
+        waiting_names: list[str] = []
         if active_source != "agy" and self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed:
             ai = state.get_ai_context()
             if ai.status == "running" and ai.phase == "waiting":
-                return "AGY 等待中"
+                waiting_names.append("AGY")
         if (
             active_source != "codex"
             and self.config.codex_hud.enabled
@@ -278,7 +279,7 @@ class PageRenderer:
             c_bot_mode = str(getattr(self.config.codex_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
             c_demoted_bot = bool(cdx.is_bot and c_bot_mode != "include")
             if not c_demoted_bot and cdx.status == "running" and cdx.phase == "waiting":
-                return "CDX 等待中"
+                waiting_names.append("CDX")
         if (
             active_source != "dsh"
             and self.config.dsh_hud.enabled
@@ -290,8 +291,10 @@ class PageRenderer:
             bot_mode = str(getattr(self.config.dsh_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
             dsh_is_demoted_bot = bool(dsh.is_bot and bot_mode != "include")
             if not dsh_is_demoted_bot and dsh.status == "running" and dsh.phase == "waiting":
-                return "DSH 等待中"
-        return None
+                waiting_names.append("DSH")
+        if not waiting_names:
+            return None
+        return f"{'·'.join(waiting_names)} 等待中"
 
     def render(self, state: AppState, now: datetime | None = None) -> Image.Image:
         dt = now or datetime.now()
@@ -966,7 +969,7 @@ class PageRenderer:
             badge_fg = (11, 16, 32)
         elif badge_up in ("CDX", "CODEX"):
             badge_bg = parse_color(self._CODEX_BRAND)
-            badge_fg = (11, 16, 32)
+            badge_fg = (13, 17, 28)
         elif badge_up in ("AGY", "ANTIGRAVITY"):
             badge_bg = parse_color(theme.accent)
             badge_fg = (11, 16, 32)
@@ -2537,7 +2540,7 @@ class PageRenderer:
         font_size: int = 12,
         pad_x: int = 12,
         height: int = 20,
-        fg_rgb: tuple[int, int, int] = (11, 16, 32),
+        fg_rgb: tuple[int, int, int] = (13, 17, 28),
         radius: int = 6,
     ) -> int:
         f_pill = get_font(font_size, bold=True)
@@ -3097,12 +3100,22 @@ class PageRenderer:
             else:
                 if idx > 0 and (acts[idx - 1].status or "").lower() != "running":
                     draw.line((24, y0 - 1, width - 24, y0 - 1), fill=parse_color("#1D273E"), width=1)
-                lcol, rcol, lf = parse_color("#94A3B8"), parse_color("#94A3B8"), f_row
+                lcol, rcol, lf = parse_color("#64748B"), parse_color("#64748B"), f_row
                 rt = self._format_duration_short(act.duration_ms) or "完成"
                 icon_st = "complete"
             self._draw_step_status_icon(draw, 37, cy, icon_st, theme)
-            lbl = f"{act.label} · {act.detail}" if act.detail else act.label
-            fit_lbl = _truncate_text_to_width(draw, lbl, lf, float(width - 144))
+            rt_w, _ = text_size(draw, rt, f_meta)
+            avail_lbl_w = max(60.0, float((width - 26 - rt_w - 10) - 54))
+            if act.detail:
+                prefix = f"{act.label} · "
+                pref_w, _ = text_size(draw, prefix, lf)
+                rem_det_w = avail_lbl_w - pref_w
+                if rem_det_w >= 28.0:
+                    fit_lbl = prefix + _truncate_middle_to_width(draw, act.detail, lf, rem_det_w)
+                else:
+                    fit_lbl = _truncate_text_to_width(draw, f"{act.label} · {act.detail}", lf, avail_lbl_w)
+            else:
+                fit_lbl = _truncate_text_to_width(draw, act.label, lf, avail_lbl_w)
             draw_text_exact(draw, 54, cy, fit_lbl, lf, lcol, anchor="lm")
             draw_text_exact(draw, width - 26, cy, rt, f_meta, rcol, anchor="rm")
 
@@ -3121,7 +3134,7 @@ class PageRenderer:
 
         norm_src = (overlay.source or "agy").strip().lower()
         badge_txt_src, brand_hex, _ = self._ai_brand(norm_src)
-        hi_text_hex = "#5EEAD4" if norm_src == "codex" else "#7DD3FC"
+        hi_text_hex = "#E2E8F0" if norm_src == "codex" else "#7DD3FC"
         cache_warn_th = float(
             self.config.codex_hud.cache_warn_threshold
             if norm_src == "codex"
@@ -3132,12 +3145,22 @@ class PageRenderer:
             overlay.cache_hit_percent is not None
             and overlay.cache_hit_percent < cache_warn_th
         )
-        kpis = [
-            ("最新速度", tps_val, brand_hex, brand_hex, False),
-            ("平均 TTFT", ttft_val, brand_hex, brand_hex, False),
-            ("缓存命中", cache_val, theme.danger if cache_bad else brand_hex, theme.ok, True),
-            ("思考占比", think_val, brand_hex, "#A78BFA", False),
-        ]
+        if norm_src == "codex":
+            req_val = f"{overlay.request_count}" if overlay.request_count > 0 else "--"
+            comp_val = f"{overlay.compaction_count} 次"
+            kpis = [
+                ("请求数", req_val, brand_hex, brand_hex, False),
+                ("缓存命中", cache_val, theme.danger if cache_bad else brand_hex, theme.ok, True),
+                ("压缩次数", comp_val, brand_hex, "#7C93C9", False),
+                ("思考占比", think_val, brand_hex, "#A78BFA", False),
+            ]
+        else:
+            kpis = [
+                ("最新速度", tps_val, brand_hex, brand_hex, False),
+                ("平均 TTFT", ttft_val, brand_hex, brand_hex, False),
+                ("缓存命中", cache_val, theme.danger if cache_bad else brand_hex, theme.ok, True),
+                ("思考占比", think_val, brand_hex, "#A78BFA", False),
+            ]
         gap = 8
         f_kl = get_font(13, bold=True)
         if narrow:
@@ -3193,7 +3216,12 @@ class PageRenderer:
         if hist:
             first_str = self._format_tokens_short(int(hist[0]))
             last_str = self._format_tokens_short(int(hist[-1]))
-            range_str = f"{first_str} → {last_str}" if turn_n > 1 else last_str
+            base_range = f"{first_str} → {last_str}" if turn_n > 1 else last_str
+            if overlay.max_tokens > 0:
+                pct_now = f"{hist[-1] / overlay.max_tokens * 100.0:.0f}%"
+                range_str = f"{base_range} · {pct_now}"
+            else:
+                range_str = base_range
             range_w, _ = text_size(draw, range_str, get_font(14 if narrow else 15, bold=True))
 
         req_x = cx + ct_w + 8
@@ -3258,13 +3286,8 @@ class PageRenderer:
                 if turn_n >= 3:
                     mid_t = f"T{(turn_n + 1) // 2}"
                     draw_text_exact(draw, width / 2, height - 26, mid_t, f_ax, parse_color(theme.text_muted), anchor="cm")
-                cur_pct = (
-                    f"{hist[-1] / overlay.max_tokens * 100.0:.0f}% / {self._format_tokens_short(overlay.max_tokens)}"
-                    if overlay.max_tokens > 0
-                    else last_str
-                )
-                right_ax = f"现在 ({cur_pct}) · {overlay.elapsed_text}"
-                draw_text_exact(draw, width - 22, height - 26, right_ax, f_ax, parse_color(hi_text_hex), anchor="rm")
+                if turn_n >= 2:
+                    draw_text_exact(draw, width - 22, height - 26, f"T{turn_n}", f_ax, parse_color(hi_text_hex), anchor="rm")
         else:
             draw_centered_text(
                 draw,
@@ -3313,7 +3336,7 @@ class PageRenderer:
         font_size: int = 12,
         pad_x: int = 7,
         height: int = 22,
-        fg_rgb: tuple[int, int, int] = (11, 16, 32),
+        fg_rgb: tuple[int, int, int] = (13, 17, 28),
         radius: int = 5,
     ) -> int:
         f_pill = get_font(font_size, bold=True)
@@ -3658,6 +3681,10 @@ class PageRenderer:
 
         min_repo_reserve = 48.0
         avail_after_repo = max(0.0, right_bound - cx - min_repo_reserve)
+        if extra_warn_pill and "·" in extra_warn_pill and width < 400:
+            n_src = extra_warn_pill.split(" ", 1)[0].count("·") + 1
+            extra_warn_pill = f"{n_src} 源等待"
+            warn_w = text_size(draw, extra_warn_pill, get_font(12, bold=True))[0] + 14
         keep_status, keep_warn, keep_model, keep_subagent = self._select_header_pills(
             avail_after_repo,
             status_w=float(status_w),
@@ -3667,6 +3694,23 @@ class PageRenderer:
             status_solid=status_pill_solid,
             max_pills=3,
         )
+        if extra_warn_pill and "·" in extra_warn_pill and not keep_warn:
+            n_src = extra_warn_pill.split(" ", 1)[0].count("·") + 1
+            compact_warn = f"{n_src} 源等待"
+            compact_w = text_size(draw, compact_warn, get_font(12, bold=True))[0] + 14
+            k_st, k_w, k_m, k_sa = self._select_header_pills(
+                avail_after_repo,
+                status_w=float(status_w),
+                warn_w=float(compact_w),
+                model_w=float(pill_w),
+                subagent_w=float(subagent_w),
+                status_solid=status_pill_solid,
+                max_pills=3,
+            )
+            if k_w:
+                extra_warn_pill = compact_warn
+                warn_w = compact_w
+                keep_status, keep_warn, keep_model, keep_subagent = k_st, k_w, k_m, k_sa
         used_pills = (
             (status_w + 6.0 if keep_status else 0.0)
             + (warn_w + 6.0 if keep_warn else 0.0)

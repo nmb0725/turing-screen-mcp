@@ -509,11 +509,18 @@ def draw_sparkline(
     n = len(pts_src)
 
     if markers:
-        marker_col = (165, 180, 252)
+        marker_col = parse_color("#7C93C9")
         for m_idx in markers:
             if 0 <= m_idx < n:
                 mx = int(round(plot_x0 + (w * m_idx / (n - 1))))
-                cy = y0
+                # Top vector down-arrow (↓) + D4 1px dashed line below it
+                ay0 = y0 + 2
+                ay1 = min(y1, y0 + 8)
+                draw.line((mx, ay0, mx, ay1), fill=marker_col, width=1)
+                if ay1 - ay0 >= 3:
+                    draw.line((mx - 2, ay1 - 2, mx, ay1), fill=marker_col, width=1)
+                    draw.line((mx + 2, ay1 - 2, mx, ay1), fill=marker_col, width=1)
+                cy = min(y1, ay1 + 2)
                 while cy < y1:
                     ny = min(y1, cy + 3)
                     draw.line((mx, cy, mx, ny), fill=marker_col, width=1)

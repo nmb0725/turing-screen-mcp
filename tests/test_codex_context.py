@@ -298,19 +298,24 @@ def test_three_source_priority_pyramid_rendering_and_cycle_view():
     rt.state.codex_auto_active = True
     rt.state.dsh_auto_active = True
 
-    # AGY > Codex > DSH
+    # AGY > Codex > DSH (both CDX and DSH waiting merge into one cue)
     assert renderer._resolve_active_hud_source(rt.state) == "agy"
-    assert renderer._other_hud_waiting_label(rt.state, "agy") == "CDX 等待中"
+    assert renderer._other_hud_waiting_label(rt.state, "agy") == "CDX·DSH 等待中"
 
     # When AGY is idle/not active, Codex beats DSH
     rt.state.ai_auto_active = False
     assert renderer._resolve_active_hud_source(rt.state) == "codex"
     assert renderer._other_hud_waiting_label(rt.state, "codex") == "DSH 等待中"
 
-    # Render Codex A2 & A1 & Trends smoke + brand teal pixel present
+    # Render Codex A2 & A1 & Trends smoke + silver brand #E2E8F0 present
     im_a2 = renderer.render(rt.state)
     assert im_a2.size == (480, 320)
-    assert (45, 212, 191) in [im_a2.getpixel((x, y)) for x in range(10, 470, 2) for y in range(10, 96, 2)]
+    assert (226, 232, 240) in [im_a2.getpixel((x, y)) for x in range(10, 470, 2) for y in range(10, 96, 2)]
+
+    # Multi-source concurrent waiting label merges CDX + DSH on AGY
+    rt.state.ai_auto_active = True
+    assert renderer._other_hud_waiting_label(rt.state, "agy") == "CDX·DSH 等待中"
+    rt.state.ai_auto_active = False
 
     cyc1 = rt.cycle_ai_view()
     assert cyc1["view"] == "codex_trends"
@@ -337,3 +342,93 @@ def test_three_source_priority_pyramid_rendering_and_cycle_view():
     body = resp.json()
     assert body["enabled"] is True
     assert body["codex"]["conversation_id"] == "cdx-bot"
+
+
+def test_codex_tool_summary_unwrapping_and_trends_d4_marker():
+    from turing_screen.collectors.codex_context import _summarize_codex_tool
+
+    # apply_patch single file (+2 added lines) & multi-file
+    patch_single = (
+        "text(await tools.apply_patch(`*** Begin Patch\n"
+        "*** Update File: src/turing_screen/codex_context.py\n"
+        "@@\n-old\n+new1\n+new2\n*** End Patch`))"
+    )
+    assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": patch_single}) == (
+        "改",
+        "codex_context.py +2",
+    )
+    patch_multi = "*** Begin Patch\n*** Update File: a.py\n*** Add File: b.py\n*** End Patch"
+    assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": patch_multi}) == (
+        "改",
+        "2 文件",
+    )
+
+    # eval(load('r')) unwrap + sed line range + extra commands + env/cd stripping
+    sed_js = "await eval(load('r'))(`FOO=1 && cd /tmp && sed -n '397,425p' path/to/shared.ts; git diff --stat`)"
+    assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": sed_js}) == (
+        "读",
+        "shared.ts 397–425 +1",
+    )
+
+    # rg search extraction
+    rg_js = "await eval(load('r'))(`rg -n 'latestTps' src/ 2>&1 | head -20`)"
+    assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": rg_js}) == (
+        "搜",
+        '"latestTps"',
+    )
+
+    # Promise.allSettled exec_command
+    multi_cmd = 'await Promise.allSettled([tools.exec_command({cmd:"git diff --check && tsc"}),tools.exec_command({cmd:"ls -la"})])'
+    lbl, det = _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": multi_cmd})
+    assert lbl == "sh" and det.startswith("git diff --check") and det.endswith("+1")
+
+    # web__run search
+    web_js = 'const r=await tools.web__run({search_query:[{q:"Codex GPT-6 models"}]});'
+    assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": web_js}) == (
+        "搜",
+        '"Codex GPT-6 models"',
+    )
+
+    # Trends D4 compaction marker (#7C93C9) + silver brand curve (#E2E8F0)
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    renderer = PageRenderer(cfg)
+    from turing_screen.state import AppState
+
+    st = AppState(page_ids=[p.id for p in cfg.pages], active_page_id="desk_home")
+    st.show_ai_trends(
+        model_badge="GPT-6.3 Astra",
+        request_count=218,
+        elapsed_text="02:30",
+        cache_hit_percent=97.9,
+        thinking_percent=15.0,
+        context_history=[29_779, 106_629, 203_698, 19_196, 88_855, 73_345],
+        max_tokens=258_400,
+        source="codex",
+        compaction_count=2,
+    )
+    im = renderer.render(st)
+    plot_px = [im.getpixel((x, y)) for x in range(40, 455) for y in range(148, 280)]
+    assert (124, 147, 201) in plot_px  # D4 #7C93C9 compaction dashed line + down arrow
+    assert (226, 232, 240) in plot_px  # silver #E2E8F0 curve
+    assert (45, 212, 191) not in plot_px  # old teal #2DD4BF completely removed
+
+    # Narrow header shrinks multi-source waiting cue to "2 源等待"
+    from PIL import Image, ImageDraw
+
+    canvas = Image.new("RGB", (320, 48), (13, 17, 28))
+    draw = ImageDraw.Draw(canvas)
+    renderer._draw_hud_header_row(
+        draw,
+        cy=24,
+        width=320,
+        source_badge="AGY",
+        brand_hex=cfg.theme.accent,
+        repo_label="repo",
+        pill_text="",
+        pill_dot_hex=cfg.theme.accent,
+        status_pill=None,
+        extra_warn_pill="CDX·DSH 等待中",
+        right_text="01:00",
+    )
+    # Amber warn border/text (#FBBF24) should still render after shrinking
+    assert (251, 191, 36) in [canvas.getpixel((x, y)) for x in range(0, 320) for y in range(0, 48)]
