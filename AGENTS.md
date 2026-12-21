@@ -11,3 +11,8 @@
 - 共享目录中已存在 macOS 的 `.venv/`，Windows 端不要改动或删除它；如需在 Windows 运行代码请先与维护者确认，不要自行在共享目录创建 `.venv`。
 - 换行符由 `.gitattributes` 锁定为 LF（`* text=auto eol=lf`）；Windows 端编辑时保持 LF，不要把脚本或代码改成 CRLF。
 - 大依赖/构建目录由 `.gitignore` 排除（`build/`、`node_modules/`、`Pods/`、`.venv/` 等）；不要在共享目录内生成或索引这类目录，以免跨网扫描卡顿。
+
+## Git 流程约定
+
+- **新功能一律走分支 + PR**：从 `main` 切 feature 分支开发，完成后开 PR 到 `main` 审查合并，不直接 push `main`。
+- 例外：纯文档/杂务类小改动（docs、chore）允许直接提交 `main`。
