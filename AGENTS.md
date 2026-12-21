@@ -14,5 +14,5 @@
 
 ## Git 流程约定
 
-- **新功能一律走分支 + PR**：从 `main` 切 feature 分支开发，完成后开 PR 到 `main` 审查合并，不直接 push `main`。
-- 例外：纯文档/杂务类小改动（docs、chore）允许直接提交 `main`。
+- **所有改动（含新功能）直接提交并 push 到 `main`**，不切分支、不开 PR。
+- 提交前确保 macOS 端验证通过（`pytest` 等）。
