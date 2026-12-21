@@ -97,6 +97,10 @@ class SettingsRequest(BaseModel):
     ai_hud_idle_return_sec: int | None = Field(default=None, ge=0, le=3600)
     ai_hud_auto_show_trends: bool | None = None
     ai_hud_auto_trends_duration_sec: int | None = Field(default=None, ge=3, le=300)
+    codex_hud_enabled: bool | None = None
+    codex_hud_auto_switch: bool | None = None
+    codex_hud_idle_return_sec: int | None = Field(default=None, ge=0, le=3600)
+    codex_hud_bot_mode: Literal["deprioritize", "ignore", "include"] | None = None
     dsh_hud_enabled: bool | None = None
     dsh_hud_auto_switch: bool | None = None
     dsh_hud_idle_return_sec: int | None = Field(default=None, ge=0, le=3600)
@@ -120,6 +124,10 @@ def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
         "ai_hud_idle_return_sec": int(round(float(cfg.ai_hud.idle_return_sec))),
         "ai_hud_auto_show_trends": bool(cfg.ai_hud.auto_show_trends),
         "ai_hud_auto_trends_duration_sec": int(round(float(cfg.ai_hud.auto_trends_duration_sec))),
+        "codex_hud_enabled": bool(cfg.codex_hud.enabled),
+        "codex_hud_auto_switch": bool(cfg.codex_hud.auto_switch),
+        "codex_hud_idle_return_sec": int(round(float(cfg.codex_hud.idle_return_sec))),
+        "codex_hud_bot_mode": str(cfg.codex_hud.bot_mode or "deprioritize"),
         "dsh_hud_enabled": bool(cfg.dsh_hud.enabled),
         "dsh_hud_auto_switch": bool(cfg.dsh_hud.auto_switch),
         "dsh_hud_idle_return_sec": int(round(float(cfg.dsh_hud.idle_return_sec))),
@@ -180,6 +188,7 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         cfg.ai_hud.auto_switch = val
         if not val:
             runtime.state.ai_auto_suppressed = False
+            runtime.state.codex_auto_suppressed = False
             runtime.state.dsh_auto_suppressed = False
         updates[("ai_hud", "auto_switch")] = val
         needs_render = True
@@ -199,6 +208,30 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         cfg.ai_hud.auto_trends_duration_sec = float(val)
         updates[("ai_hud", "auto_trends_duration_sec")] = float(val)
         needs_wake = True
+    if "codex_hud_auto_switch" in values:
+        val = bool(values["codex_hud_auto_switch"])
+        cfg.codex_hud.auto_switch = val
+        if not val:
+            runtime.state.codex_auto_suppressed = False
+        updates[("codex_hud", "auto_switch")] = val
+        needs_wake = True
+    if "codex_hud_idle_return_sec" in values:
+        val = max(0, min(3600, int(values["codex_hud_idle_return_sec"])))
+        cfg.codex_hud.idle_return_sec = float(val)
+        updates[("codex_hud", "idle_return_sec")] = float(val)
+        needs_wake = True
+    if "codex_hud_enabled" in values:
+        val = bool(values["codex_hud_enabled"])
+        cfg.codex_hud.enabled = val
+        updates[("codex_hud", "enabled")] = val
+        needs_wake = True
+    if "codex_hud_bot_mode" in values:
+        val = str(values["codex_hud_bot_mode"] or "deprioritize").strip().lower()
+        if val in ("deprioritize", "ignore", "include"):
+            cfg.codex_hud.bot_mode = val
+            updates[("codex_hud", "bot_mode")] = val
+            needs_render = True
+            needs_wake = True
     if "dsh_hud_auto_switch" in values:
         val = bool(values["dsh_hud_auto_switch"])
         cfg.dsh_hud.auto_switch = val
@@ -239,6 +272,10 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
 
     if "ai_hud_enabled" in values:
         runtime.set_ai_hud_enabled(bool(values["ai_hud_enabled"]))
+    if "codex_hud_enabled" in values:
+        runtime.set_codex_hud_enabled(bool(values["codex_hud_enabled"]))
+    if "codex_hud_bot_mode" in values:
+        runtime.set_codex_bot_mode(str(values["codex_hud_bot_mode"]))
     if "dsh_hud_enabled" in values:
         runtime.set_dsh_hud_enabled(bool(values["dsh_hud_enabled"]))
     if "dsh_hud_bot_mode" in values:
@@ -1045,6 +1082,26 @@ _SETTINGS_HTML = """<!doctype html>
 
       <div class="item sub-item">
         <div class="info">
+          <div class="name"><span class="dot" style="background:#2DD4BF"></span>Codex 会话监控（独立开关）</div>
+          <div class="desc">增量读取 ~/.codex/sessions，关闭后零扫描且清空状态</div>
+        </div>
+        <div class="controls">
+          <label class="select-field" id="field-codex_hud_bot_mode" title="Bot 会话显示策略">
+            <select id="opt-codex_hud_bot_mode" data-enable-by="codex_hud_enabled">
+              <option value="deprioritize">Bot 降权</option>
+              <option value="ignore">忽略全部 Bot</option>
+              <option value="include">显示全部 Bot</option>
+            </select>
+          </label>
+          <label class="switch">
+            <input type="checkbox" id="opt-codex_hud_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
           <div class="name"><span class="dot" style="background:#7C8CFF"></span>DSH 会话监控（独立开关）</div>
           <div class="desc">独立读取 ~/.dsh/sessions，关闭后零后台扫描且清空状态</div>
         </div>
@@ -1836,6 +1893,61 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     @app.get("/api/status")
     def api_status() -> dict[str, object]:
         return _status_payload(runtime)
+
+    @app.get("/api/codex/state")
+    def api_codex_state(refresh: bool = False) -> dict[str, object]:
+        if refresh and runtime.config.codex_hud.enabled:
+            try:
+                runtime.poll_codex_context_once(force=True)
+            except Exception:
+                pass
+        cfg = runtime.config.codex_hud
+        ctx = runtime.state.get_codex_context()
+        return {
+            "enabled": bool(cfg.enabled),
+            "auto_switch": bool(cfg.auto_switch),
+            "bot_mode": str(cfg.bot_mode),
+            "collector_ok": runtime.state.codex_collector_ok,
+            "last_error": runtime.state.codex_last_error,
+            "codex": {
+                "conversation_id": ctx.conversation_id,
+                "repo_label": ctx.repo_label,
+                "model_badge": ctx.model_badge,
+                "used_tokens": ctx.used_tokens,
+                "max_tokens": ctx.max_tokens,
+                "used_percent": ctx.used_percent,
+                "cache_hit_percent": ctx.cache_hit_percent,
+                "thinking_ratio_percent": ctx.thinking_ratio_percent,
+                "request_count": ctx.request_count,
+                "tool_count": ctx.tool_count,
+                "turn_count": ctx.turn_count,
+                "compaction_count": ctx.compaction_count,
+                "status": ctx.status,
+                "phase": ctx.phase,
+                "phase_detail": ctx.phase_detail,
+                "is_bot": ctx.is_bot,
+                "bot_name": ctx.bot_name,
+                "context_history": list(ctx.context_history),
+                "categories": [
+                    {
+                        "label": c.label,
+                        "tokens": c.tokens,
+                        "percent": c.percent,
+                        "color": c.color,
+                    }
+                    for c in ctx.categories
+                ],
+                "recent_activity": [
+                    {
+                        "label": a.label,
+                        "detail": a.detail,
+                        "status": a.status,
+                        "duration_ms": a.duration_ms,
+                    }
+                    for a in ctx.recent_activity
+                ],
+            },
+        }
 
     @app.get("/api/dsh/state")
     def api_dsh_state(refresh: bool = False) -> dict[str, object]:

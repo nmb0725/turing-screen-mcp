@@ -166,6 +166,25 @@ class AiHudConfig:
     powertools_parser_path: str = "~/.gemini/config/plugins/agy-powertools/lib/session-parser.mjs"
     conversations_dir: str = "~/.gemini/antigravity/conversations"
     extra_conversations_globs: list[str] = field(default_factory=list)
+    persistent_worker: bool = True
+    worker_idle_timeout_sec: float = 120.0
+    running_reparse_interval_sec: float = 30.0
+
+
+@dataclass(slots=True)
+class CodexHudConfig:
+    enabled: bool = False
+    auto_switch: bool = True
+    poll_interval_sec: float = 2.0
+    idle_return_sec: float = 20.0
+    long_task_notify_sec: float = 30.0
+    stale_running_sec: float = 180.0
+    cache_warn_threshold: float = 40.0
+    context_warn_threshold: float = 80.0
+    alert_on_task_done: bool = True
+    sessions_dir: str = "~/.codex/sessions"
+    bot_mode: str = "deprioritize"  # deprioritize | include | ignore
+    lookback_days: int = 3
 
 
 @dataclass(slots=True)
@@ -212,6 +231,7 @@ class AppConfig:
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
     ai_hud: AiHudConfig = field(default_factory=AiHudConfig)
+    codex_hud: CodexHudConfig = field(default_factory=CodexHudConfig)
     dsh_hud: DshHudConfig = field(default_factory=DshHudConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
     notice: NoticeConfig = field(default_factory=NoticeConfig)
@@ -472,6 +492,28 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
             or "~/.gemini/antigravity/conversations"
         ),
         extra_conversations_globs=extra_conversations_globs,
+        persistent_worker=bool(ai_raw.get("persistent_worker", True)),
+        worker_idle_timeout_sec=max(10.0, float(ai_raw.get("worker_idle_timeout_sec", 120.0))),
+        running_reparse_interval_sec=max(3.0, float(ai_raw.get("running_reparse_interval_sec", 30.0))),
+    )
+
+    codex_raw = raw_data.get("codex_hud", {}) or {}
+    raw_codex_bot_mode = str(codex_raw.get("bot_mode", "deprioritize") or "deprioritize").strip().lower()
+    if raw_codex_bot_mode not in ("deprioritize", "include", "ignore"):
+        raw_codex_bot_mode = "deprioritize"
+    codex_hud = CodexHudConfig(
+        enabled=bool(codex_raw.get("enabled", False)),
+        auto_switch=bool(codex_raw.get("auto_switch", True)),
+        poll_interval_sec=max(0.5, float(codex_raw.get("poll_interval_sec", 2.0))),
+        idle_return_sec=max(0.0, float(codex_raw.get("idle_return_sec", 20.0))),
+        long_task_notify_sec=max(0.0, float(codex_raw.get("long_task_notify_sec", 30.0))),
+        stale_running_sec=max(15.0, float(codex_raw.get("stale_running_sec", 180.0))),
+        cache_warn_threshold=max(0.0, min(100.0, float(codex_raw.get("cache_warn_threshold", 40.0)))),
+        context_warn_threshold=max(0.0, min(100.0, float(codex_raw.get("context_warn_threshold", 80.0)))),
+        alert_on_task_done=bool(codex_raw.get("alert_on_task_done", True)),
+        sessions_dir=str(codex_raw.get("sessions_dir", "~/.codex/sessions") or "~/.codex/sessions"),
+        bot_mode=raw_codex_bot_mode,
+        lookback_days=max(1, int(codex_raw.get("lookback_days", 3))),
     )
 
     dsh_raw = raw_data.get("dsh_hud", {}) or {}
@@ -535,6 +577,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         ha_api=ha_api,
         media=media,
         ai_hud=ai_hud,
+        codex_hud=codex_hud,
         dsh_hud=dsh_hud,
         camera=camera,
         notice=notice,

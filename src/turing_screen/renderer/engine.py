@@ -146,6 +146,7 @@ class PageRenderer:
     """Renders active dashboard pages or temporary overlays into 480x320 / 320x480 RGB images."""
 
     _DSH_BRAND = "#7C8CFF"
+    _CODEX_BRAND = "#2DD4BF"
     _DSH_BRAND_SOFT = "#A5B4FC"
     _DSH_TOOL_TIME = "#2DD4BF"
     _DSH_OK = "#34D399"
@@ -153,6 +154,11 @@ class PageRenderer:
     _DSH_DANGER = "#F87171"
     _DSH_COMPLETE_ICON = "#64748B"
     _DSH_COMPLETE_TEXT = "#94A3B8"
+
+    def _ai_brand(self, source: str) -> tuple[str, str, str]:
+        if (source or "agy").strip().lower() == "codex":
+            return ("CDX", self._CODEX_BRAND, "Codex")
+        return ("AGY", self.config.theme.accent, "Antigravity")
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
@@ -162,61 +168,86 @@ class PageRenderer:
         self._hud_hold_sec: float = 6.0
 
     def _resolve_active_hud_source(self, state: AppState) -> str | None:
-        """Select active HUD source enforcing AGY > DSH non-bot > L3 Bot (with review tie hysteresis)."""
+        """Select active HUD source enforcing AGY > Codex non-bot > DSH non-bot > Bot."""
         if not self.config.ai_hud.auto_switch:
             self._hud_last_source = None
             return None
         agy_ready = bool(self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed)
+        codex_ready = bool(
+            self.config.codex_hud.enabled
+            and self.config.codex_hud.auto_switch
+            and state.codex_auto_active
+            and not state.codex_auto_suppressed
+        )
         dsh_ready = bool(
             self.config.dsh_hud.enabled
             and self.config.dsh_hud.auto_switch
             and state.dsh_auto_active
             and not state.dsh_auto_suppressed
         )
-        if not agy_ready and not dsh_ready:
+        candidates: dict[str, tuple[int, float]] = {}
+        if agy_ready:
+            ai = state.get_ai_context()
+            a_st = (ai.status or "").lower()
+            a_ph = (ai.phase or "").lower()
+            if a_st == "running" and a_ph == "waiting":
+                a_tier = 10
+            elif a_st == "running":
+                a_tier = 9
+            else:
+                a_tier = 4
+            candidates["agy"] = (a_tier, float(state.ai_last_updated_at or 0.0))
+
+        if codex_ready:
+            cdx = state.get_codex_context()
+            c_bot_mode = str(getattr(self.config.codex_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
+            c_demoted_bot = bool(cdx.is_bot and c_bot_mode != "include")
+            c_st = (cdx.status or "").lower()
+            c_ph = (cdx.phase or "").lower()
+            if c_demoted_bot:
+                c_tier = 3 if c_st == "running" else 1
+            elif c_st == "running" and c_ph == "waiting":
+                c_tier = 8
+            elif c_st == "running":
+                c_tier = 7
+            else:
+                c_tier = 4
+            candidates["codex"] = (c_tier, float(state.codex_last_updated_at or 0.0))
+
+        if dsh_ready:
+            dsh = state.get_dsh_context()
+            d_bot_mode = str(getattr(self.config.dsh_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
+            d_demoted_bot = bool(dsh.is_bot and d_bot_mode != "include")
+            d_st = (dsh.status or "").lower()
+            d_ph = (dsh.phase or "").lower()
+            if d_demoted_bot:
+                d_tier = 2 if d_st == "running" else 0
+            elif d_st == "running" and d_ph == "waiting":
+                d_tier = 6
+            elif d_st == "running":
+                d_tier = 5
+            else:
+                d_tier = 4
+            candidates["dsh"] = (d_tier, float(state.dsh_last_updated_at or 0.0))
+
+        if not candidates:
             self._hud_last_source = None
             return None
 
         now_m = time.monotonic()
-        if dsh_ready and not agy_ready:
-            target = "dsh"
-        elif agy_ready and not dsh_ready:
-            target = "agy"
+        if len(candidates) == 1:
+            target = next(iter(candidates))
         else:
-            ai = state.get_ai_context()
-            dsh = state.get_dsh_context()
-            bot_mode = str(getattr(self.config.dsh_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
-            dsh_is_demoted_bot = bool(dsh.is_bot and bot_mode != "include")
-
-            a_st = (ai.status or "").lower()
-            a_ph = (ai.phase or "").lower()
-            if a_st == "running" and a_ph == "waiting":
-                a_tier = 6
-            elif a_st == "running":
-                a_tier = 5
+            best_tier = max(tier for tier, _ in candidates.values())
+            tied = [(src, upd) for src, (tier, upd) in candidates.items() if tier == best_tier]
+            if len(tied) == 1:
+                target = tied[0][0]
             else:
-                a_tier = 2
-
-            d_st = (dsh.status or "").lower()
-            d_ph = (dsh.phase or "").lower()
-            if dsh_is_demoted_bot:
-                d_tier = 1 if d_st == "running" else 0
-            else:
-                if d_st == "running" and d_ph == "waiting":
-                    d_tier = 4
-                elif d_st == "running":
-                    d_tier = 3
-                else:
-                    d_tier = 2
-
-            if a_tier != d_tier:
-                target = "agy" if a_tier > d_tier else "dsh"
-            else:
-                a_upd = float(state.ai_last_updated_at or 0.0)
-                d_upd = float(state.dsh_last_updated_at or 0.0)
-                natural = "agy" if a_upd >= d_upd else "dsh"
+                order = {"agy": 3, "codex": 2, "dsh": 1}
+                natural = max(tied, key=lambda item: (item[1], order.get(item[0], 0)))[0]
+                tied_names = {src for src, _ in tied}
                 if (
-                    self._hud_last_source in ("agy", "dsh")
+                    self._hud_last_source in tied_names
                     and (now_m - self._hud_source_switched_at) < self._hud_hold_sec
                 ):
                     target = self._hud_last_source
@@ -229,15 +260,27 @@ class PageRenderer:
         return target
 
     def _other_hud_waiting_label(self, state: AppState, active_source: str) -> str | None:
-        """Return a short cue when the non-displayed primary HUD source is concurrently waiting for input."""
+        """Return a short cue when a non-displayed primary HUD source is concurrently waiting for input."""
         if not self.config.ai_hud.auto_switch:
             return None
-        if active_source == "dsh" and self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed:
+        if active_source != "agy" and self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed:
             ai = state.get_ai_context()
             if ai.status == "running" and ai.phase == "waiting":
                 return "AGY 等待中"
         if (
-            active_source == "agy"
+            active_source != "codex"
+            and self.config.codex_hud.enabled
+            and self.config.codex_hud.auto_switch
+            and state.codex_auto_active
+            and not state.codex_auto_suppressed
+        ):
+            cdx = state.get_codex_context()
+            c_bot_mode = str(getattr(self.config.codex_hud, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
+            c_demoted_bot = bool(cdx.is_bot and c_bot_mode != "include")
+            if not c_demoted_bot and cdx.status == "running" and cdx.phase == "waiting":
+                return "CDX 等待中"
+        if (
+            active_source != "dsh"
             and self.config.dsh_hud.enabled
             and self.config.dsh_hud.auto_switch
             and state.dsh_auto_active
@@ -278,13 +321,17 @@ class PageRenderer:
             hud_src = self._resolve_active_hud_source(state)
             if hud_src == "dsh":
                 return self._render_dsh_hud_page(page, state, dt, width, height)
+            if hud_src == "codex":
+                return self._render_ai_hud_page(page, state, dt, width, height, source="codex")
             if hud_src == "agy":
-                return self._render_ai_hud_page(page, state, dt, width, height)
+                return self._render_ai_hud_page(page, state, dt, width, height, source="agy")
             if state.media_auto_active and not state.media_auto_suppressed and self.config.media.auto_switch:
                 return self._render_now_playing_page(page, state, dt, width, height)
             return self._render_desk_home_page(page, state, dt, width, height)
         if page.type == "ai_hud":
-            return self._render_ai_hud_page(page, state, dt, width, height)
+            return self._render_ai_hud_page(page, state, dt, width, height, source="agy")
+        if page.type == "codex_hud":
+            return self._render_ai_hud_page(page, state, dt, width, height, source="codex")
         if page.type == "dsh_hud":
             return self._render_dsh_hud_page(page, state, dt, width, height)
         if page.type == "event_feed":
@@ -916,6 +963,9 @@ class PageRenderer:
         badge_up = pill_txt.strip().upper()
         if badge_up == "DSH":
             badge_bg = parse_color(self._DSH_BRAND)
+            badge_fg = (11, 16, 32)
+        elif badge_up in ("CDX", "CODEX"):
+            badge_bg = parse_color(self._CODEX_BRAND)
             badge_fg = (11, 16, 32)
         elif badge_up in ("AGY", "ANTIGRAVITY"):
             badge_bg = parse_color(theme.accent)
@@ -1566,17 +1616,26 @@ class PageRenderer:
     ) -> tuple[str, str, str | None] | None:
         theme = self.config.theme
         agy_auto_mode = bool(self.config.ai_hud.enabled and self.config.ai_hud.auto_switch)
+        codex_auto_mode = bool(
+            self.config.codex_hud.enabled
+            and self.config.ai_hud.auto_switch
+            and self.config.codex_hud.auto_switch
+        )
         dsh_auto_mode = bool(
             self.config.dsh_hud.enabled
             and self.config.ai_hud.auto_switch
             and self.config.dsh_hud.auto_switch
         )
-        any_auto_mode = agy_auto_mode or dsh_auto_mode
-        any_running = (agy_auto_mode and state.get_ai_context().status == "running") or (
-            dsh_auto_mode and state.get_dsh_context().status == "running"
+        any_auto_mode = agy_auto_mode or codex_auto_mode or dsh_auto_mode
+        any_running = (
+            (agy_auto_mode and state.get_ai_context().status == "running")
+            or (codex_auto_mode and state.get_codex_context().status == "running")
+            or (dsh_auto_mode and state.get_dsh_context().status == "running")
         )
-        any_suppressed = (agy_auto_mode and state.ai_auto_suppressed) or (
-            dsh_auto_mode and state.dsh_auto_suppressed
+        any_suppressed = (
+            (agy_auto_mode and state.ai_auto_suppressed)
+            or (codex_auto_mode and state.codex_auto_suppressed)
+            or (dsh_auto_mode and state.dsh_auto_suppressed)
         )
         if page.type == "now_playing":
             return ("AI", "#94A3B8", theme.ok) if (any_auto_mode and any_running) else None
@@ -1588,17 +1647,26 @@ class PageRenderer:
         self, page: PageConfig, state: AppState
     ) -> tuple[str, str | None] | None:
         agy_auto_mode = bool(self.config.ai_hud.enabled and self.config.ai_hud.auto_switch)
+        codex_auto_mode = bool(
+            self.config.codex_hud.enabled
+            and self.config.ai_hud.auto_switch
+            and self.config.codex_hud.auto_switch
+        )
         dsh_auto_mode = bool(
             self.config.dsh_hud.enabled
             and self.config.ai_hud.auto_switch
             and self.config.dsh_hud.auto_switch
         )
-        any_auto_mode = agy_auto_mode or dsh_auto_mode
-        any_running = (agy_auto_mode and state.get_ai_context().status == "running") or (
-            dsh_auto_mode and state.get_dsh_context().status == "running"
+        any_auto_mode = agy_auto_mode or codex_auto_mode or dsh_auto_mode
+        any_running = (
+            (agy_auto_mode and state.get_ai_context().status == "running")
+            or (codex_auto_mode and state.get_codex_context().status == "running")
+            or (dsh_auto_mode and state.get_dsh_context().status == "running")
         )
-        any_suppressed = (agy_auto_mode and state.ai_auto_suppressed) or (
-            dsh_auto_mode and state.dsh_auto_suppressed
+        any_suppressed = (
+            (agy_auto_mode and state.ai_auto_suppressed)
+            or (codex_auto_mode and state.codex_auto_suppressed)
+            or (dsh_auto_mode and state.dsh_auto_suppressed)
         )
         if state.return_snapshot is not None and state.return_target_page_id == page.id:
             return ("临时查看", self.config.theme.ok if (any_auto_mode and any_running) else None)
@@ -2446,14 +2514,17 @@ class PageRenderer:
         dt: datetime,
         width: int,
         height: int,
+        *,
+        source: str = "agy",
     ) -> Image.Image:
-        """Render AI HUD A1 (context distribution) or A2 (live execution progress)."""
-        ai = state.get_ai_context()
+        """Render AI HUD A1 (context distribution) or A2 (live execution progress) for AGY or Codex."""
+        norm_src = (source or "agy").strip().lower()
+        ai = state.get_codex_context() if norm_src == "codex" else state.get_ai_context()
         if ai.status == "running":
             if ai.tasks and not ai.tasks_stale:
-                return self._render_ai_a2_steps(ai, state, width, height)
-            return self._render_ai_a2_activity(ai, state, width, height)
-        return self._render_ai_a1_context(ai, state, width, height)
+                return self._render_ai_a2_steps(ai, state, width, height, source=norm_src)
+            return self._render_ai_a2_activity(ai, state, width, height, source=norm_src)
+        return self._render_ai_a1_context(ai, state, width, height, source=norm_src)
 
     @staticmethod
     def _draw_inline_pill(
@@ -2484,8 +2555,13 @@ class PageRenderer:
         state: AppState,
         width: int,
         height: int,
+        *,
+        source: str = "agy",
     ) -> Image.Image:
         theme = self.config.theme
+        norm_src = (source or ai.source or "agy").strip().lower()
+        badge_txt_src, brand_hex, default_name = self._ai_brand(norm_src)
+        collector_ok = state.codex_collector_ok if norm_src == "codex" else state.ai_collector_ok
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -2493,13 +2569,13 @@ class PageRenderer:
         bottom_y = height - 54 if show_music else height - 10
 
         if not ai.conversation_id and ai.used_tokens <= 0 and not ai.categories:
-            draw_card(draw, (10, 10, width - 10, bottom_y), theme, top_accent_color=parse_color(theme.accent))
+            draw_card(draw, (10, 10, width - 10, bottom_y), theme, top_accent_color=parse_color(brand_hex))
             cy_mid = (10 + bottom_y) / 2
             draw_centered_text(
                 draw,
                 width / 2,
                 cy_mid - 16,
-                "等待 Antigravity 活跃会话",
+                f"等待 {default_name} 活跃会话",
                 get_font(22, bold=True),
                 parse_color(theme.text_primary),
             )
@@ -2513,8 +2589,9 @@ class PageRenderer:
             )
             return img
 
-        ctx_warn_th = float(self.config.ai_hud.context_warn_threshold)
-        cache_warn_th = float(self.config.ai_hud.cache_warn_threshold)
+        ctx_cfg = self.config.codex_hud if norm_src == "codex" else self.config.ai_hud
+        ctx_warn_th = float(ctx_cfg.context_warn_threshold)
+        cache_warn_th = float(ctx_cfg.cache_warn_threshold)
         narrow = width < 430
         is_ctx_warn = ai.used_percent is not None and ai.used_percent >= ctx_warn_th
         cache_drop = (
@@ -2529,23 +2606,23 @@ class PageRenderer:
         # Upper Hero card matching Screens 1-3 card style
         hero_y1 = 152 if narrow else 124
         hero_accent = parse_color(
-            theme.danger if not state.ai_collector_ok else (theme.warn if is_ctx_warn else theme.accent)
+            theme.danger if not collector_ok else (theme.warn if is_ctx_warn else brand_hex)
         )
         draw_card(draw, (10, 10, width - 10, hero_y1), theme, top_accent_color=hero_accent)
 
         used_str = self._format_tokens_short(ai.used_tokens)
         max_str = self._format_tokens_short(ai.max_tokens) if ai.max_tokens > 0 else "--"
         right_top = f"{used_str} / {max_str}"
-        other_wait = self._other_hud_waiting_label(state, "agy")
+        other_wait = self._other_hud_waiting_label(state, norm_src)
         self._draw_hud_header_row(
             draw,
             cy=29,
             width=width,
-            source_badge="AGY",
-            brand_hex=theme.accent,
-            repo_label=ai.repo_label or "Antigravity",
+            source_badge=badge_txt_src,
+            brand_hex=brand_hex,
+            repo_label=ai.repo_label or default_name,
             pill_text=ai.model_badge or "",
-            pill_dot_hex=theme.accent,
+            pill_dot_hex=brand_hex,
             status_pill=None,
             extra_warn_pill=other_wait,
             right_text=right_top,
@@ -2562,14 +2639,14 @@ class PageRenderer:
         draw_text_exact(draw, 22, 44 if narrow else 45, pct_str, f_big, pct_color, anchor="lt")
         bw, _ = text_size(draw, pct_str, f_big)
 
-        if not state.ai_collector_ok:
+        if not collector_ok:
             pill_txt, pill_col, pill_fg = "采集中断", parse_color(theme.danger), (11, 16, 32)
         elif ai.used_percent is None:
             pill_txt, pill_col, pill_fg = "容量未知", parse_color("#475569"), (248, 250, 252)
         elif is_ctx_warn:
             pill_txt, pill_col, pill_fg = "建议压缩", parse_color(theme.warn), (11, 16, 32)
         elif ai.used_percent >= 55.0:
-            pill_txt, pill_col, pill_fg = "上下文适中", parse_color(theme.accent), (11, 16, 32)
+            pill_txt, pill_col, pill_fg = "上下文适中", parse_color(brand_hex), (11, 16, 32)
         else:
             pill_txt, pill_col, pill_fg = "上下文充裕", parse_color(theme.ok), (11, 16, 32)
 
@@ -2770,8 +2847,12 @@ class PageRenderer:
         state: AppState,
         width: int,
         height: int,
+        *,
+        source: str = "agy",
     ) -> Image.Image:
         theme = self.config.theme
+        norm_src = (source or ai.source or "agy").strip().lower()
+        badge_txt_src, brand_hex, default_name = self._ai_brand(norm_src)
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -2781,19 +2862,19 @@ class PageRenderer:
         elapsed_txt = self._format_elapsed_mmss(ai.elapsed_ms)
         subagent_txt = f"{ai.active_subagents} 子代理" if ai.active_subagents > 0 else None
         badge_txt = ai.model_badge or ("" if subagent_txt else "执行中")
-        pill_dot = theme.accent
+        pill_dot = brand_hex
 
-        repo_only = (ai.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
-        other_wait = self._other_hud_waiting_label(state, "agy")
+        repo_only = (ai.repo_label or default_name).split(" · ")[0].strip() or default_name
+        other_wait = self._other_hud_waiting_label(state, norm_src)
 
         # Upper Progress card (10, 10, width - 10, 92)
-        draw_card(draw, (10, 10, width - 10, 92), theme, top_accent_color=parse_color(theme.accent))
+        draw_card(draw, (10, 10, width - 10, 92), theme, top_accent_color=parse_color(brand_hex))
         self._draw_hud_header_row(
             draw,
             cy=29,
             width=width,
-            source_badge="AGY",
-            brand_hex=theme.accent,
+            source_badge=badge_txt_src,
+            brand_hex=brand_hex,
             repo_label=repo_only,
             pill_text=badge_txt,
             pill_dot_hex=pill_dot,
@@ -2818,8 +2899,8 @@ class PageRenderer:
             pt_w, _ = text_size(draw, prog_title, f_prog)
             max_hint_w = max(60.0, float((width - 22) - (22 + pt_w + 12)))
             fit_hint = _truncate_text_to_width(draw, phase_hint, f_hint, max_hint_w)
-            draw_text_exact(draw, width - 22, 54, fit_hint, f_hint, parse_color(theme.accent), anchor="rm")
-        draw_progress_bar(draw, (22, 72, width - 22, 82), pct, parse_color(theme.accent), theme, radius=5)
+            draw_text_exact(draw, width - 22, 54, fit_hint, f_hint, parse_color(brand_hex), anchor="rm")
+        draw_progress_bar(draw, (22, 72, width - 22, 82), pct, parse_color(brand_hex), theme, radius=5)
 
         # Lower Steps card (10, 100, width - 10, bottom_y)
         draw_card(draw, (10, 100, width - 10, bottom_y), theme)
@@ -2924,8 +3005,12 @@ class PageRenderer:
         state: AppState,
         width: int,
         height: int,
+        *,
+        source: str = "agy",
     ) -> Image.Image:
         theme = self.config.theme
+        norm_src = (source or ai.source or "agy").strip().lower()
+        badge_txt_src, brand_hex, default_name = self._ai_brand(norm_src)
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -2935,19 +3020,19 @@ class PageRenderer:
         elapsed_txt = self._format_elapsed_mmss(ai.elapsed_ms)
         subagent_txt = f"{ai.active_subagents} 子代理" if ai.active_subagents > 0 else None
         badge_txt = ai.model_badge or ("" if subagent_txt else "执行中")
-        pill_dot = theme.accent
+        pill_dot = brand_hex
 
-        repo_only = (ai.repo_label or "Antigravity").split(" · ")[0].strip() or "Antigravity"
-        other_wait = self._other_hud_waiting_label(state, "agy")
+        repo_only = (ai.repo_label or default_name).split(" · ")[0].strip() or default_name
+        other_wait = self._other_hud_waiting_label(state, norm_src)
 
         # Upper Phase Hero Card (10, 10, width - 10, 98)
-        draw_card(draw, (10, 10, width - 10, 98), theme, top_accent_color=parse_color(theme.accent))
+        draw_card(draw, (10, 10, width - 10, 98), theme, top_accent_color=parse_color(brand_hex))
         self._draw_hud_header_row(
             draw,
             cy=29,
             width=width,
-            source_badge="AGY",
-            brand_hex=theme.accent,
+            source_badge=badge_txt_src,
+            brand_hex=brand_hex,
             repo_label=repo_only,
             pill_text=badge_txt,
             pill_dot_hex=pill_dot,
@@ -2965,7 +3050,7 @@ class PageRenderer:
         if ai.phase_elapsed_ms is not None:
             pe_txt = f"本阶段 {self._format_duration_short(ai.phase_elapsed_ms)}"
             pe_w = text_size(draw, pe_txt, get_font(14, bold=True))[0] + 10
-            draw_text_exact(draw, width - 22, 55, pe_txt, get_font(14, bold=True), parse_color(theme.accent), anchor="rm")
+            draw_text_exact(draw, width - 22, 55, pe_txt, get_font(14, bold=True), parse_color(brand_hex), anchor="rm")
         fit_phase = _truncate_text_to_width(draw, phase_title, f_phase, max(80.0, float(width - 44 - pe_w)))
         draw_text_exact(draw, 22, 55, fit_phase, f_phase, parse_color(theme.text_primary), anchor="lm")
 
@@ -3034,16 +3119,24 @@ class PageRenderer:
         cache_val = f"{overlay.cache_hit_percent:.1f}%" if overlay.cache_hit_percent is not None else "--"
         think_val = f"{overlay.thinking_percent:.0f}%" if overlay.thinking_percent is not None else "--"
 
+        norm_src = (overlay.source or "agy").strip().lower()
+        badge_txt_src, brand_hex, _ = self._ai_brand(norm_src)
+        hi_text_hex = "#5EEAD4" if norm_src == "codex" else "#7DD3FC"
+        cache_warn_th = float(
+            self.config.codex_hud.cache_warn_threshold
+            if norm_src == "codex"
+            else self.config.ai_hud.cache_warn_threshold
+        )
         narrow = width < 430
         cache_bad = (
             overlay.cache_hit_percent is not None
-            and overlay.cache_hit_percent < float(self.config.ai_hud.cache_warn_threshold)
+            and overlay.cache_hit_percent < cache_warn_th
         )
         kpis = [
-            ("最新速度", tps_val, theme.accent, theme.accent, False),
-            ("平均 TTFT", ttft_val, theme.accent, theme.accent, False),
-            ("缓存命中", cache_val, theme.danger if cache_bad else theme.accent, theme.ok, True),
-            ("思考占比", think_val, theme.accent, "#A78BFA", False),
+            ("最新速度", tps_val, brand_hex, brand_hex, False),
+            ("平均 TTFT", ttft_val, brand_hex, brand_hex, False),
+            ("缓存命中", cache_val, theme.danger if cache_bad else brand_hex, theme.ok, True),
+            ("思考占比", think_val, brand_hex, "#A78BFA", False),
         ]
         gap = 8
         f_kl = get_font(13, bold=True)
@@ -3089,7 +3182,7 @@ class PageRenderer:
         f_ct = get_font(15, bold=True)
         title_y = card_y0 + 22
         cx = 22
-        agy_w = self._draw_solid_badge(draw, cx, title_y, "AGY", parse_color(theme.accent), font_size=12, pad_x=7, height=22)
+        agy_w = self._draw_solid_badge(draw, cx, title_y, badge_txt_src, parse_color(brand_hex), font_size=12, pad_x=7, height=22)
         cx += agy_w + 7
         self._draw_aligned_text(draw, cx, title_y, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
         ct_w, _ = text_size(draw, card_title, f_ct)
@@ -3112,11 +3205,11 @@ class PageRenderer:
         if overlay.model_badge:
             mb_w = text_size(draw, overlay.model_badge, get_font(12, bold=True))[0] + 24
             if req_x + mb_w < max_pill_x:
-                self._draw_dot_pill(draw, req_x, title_y, overlay.model_badge, theme.accent, font_size=12, pad_x=7, height=22)
+                self._draw_dot_pill(draw, req_x, title_y, overlay.model_badge, brand_hex, font_size=12, pad_x=7, height=22)
 
         if hist:
             self._draw_aligned_text(
-                draw, width - 22, title_y, range_str, get_font(14 if narrow else 15, bold=True), parse_color("#7DD3FC"), anchor="rm"
+                draw, width - 22, title_y, range_str, get_font(14 if narrow else 15, bold=True), parse_color(hi_text_hex), anchor="rm"
             )
             if self._is_sparkline_insufficient(hist):
                 draw_centered_text(
@@ -3140,7 +3233,7 @@ class PageRenderer:
                     draw,
                     (22, card_y0 + 46, width - 22, height - 44),
                     hist,
-                    parse_color(theme.accent),
+                    parse_color(brand_hex),
                     theme,
                     max_val=chart_max,
                     min_val=chart_min,
@@ -3171,7 +3264,7 @@ class PageRenderer:
                     else last_str
                 )
                 right_ax = f"现在 ({cur_pct}) · {overlay.elapsed_text}"
-                draw_text_exact(draw, width - 22, height - 26, right_ax, f_ax, parse_color("#7DD3FC"), anchor="rm")
+                draw_text_exact(draw, width - 22, height - 26, right_ax, f_ax, parse_color(hi_text_hex), anchor="rm")
         else:
             draw_centered_text(
                 draw,

@@ -1515,7 +1515,12 @@ class DshContextCollector:
         self._automations_by_bot: dict[str, list[str]] = {}
         self._automations_all: list[str] = []
         self._automations_next_refresh_mono: float = 0.0
-        self._automations_ttl_sec: float = 120.0
+        self._automations_ttl_sec: float = 300.0
+        self._last_root_mtime_ns: int = -1
+        self._last_ws_mtimes: dict[Path, int] = {}
+        self._last_candidates_meta: list[tuple[Path, str]] = []
+        self._last_full_scan_mono: float = 0.0
+        self._full_scan_interval_sec: float = 15.0
 
     @property
     def fail_streak(self) -> int:
@@ -1561,13 +1566,55 @@ class DshContextCollector:
                 return True
         return False
 
-    def _discover_candidate_files(self) -> list[tuple[Path, str, os.stat_result]]:
+    def _discover_candidate_files(
+        self,
+        *,
+        now_mono: float | None = None,
+        force_full: bool = False,
+    ) -> list[tuple[Path, str, os.stat_result]]:
         root = self.sessions_dir
         if not root.is_dir():
+            self._last_root_mtime_ns = -1
+            self._last_ws_mtimes = {}
+            self._last_candidates_meta = []
             return []
+
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        try:
+            root_mtime_ns = root.stat().st_mtime_ns
+        except OSError:
+            return []
+
+        if (
+            not force_full
+            and self._last_candidates_meta
+            and root_mtime_ns == self._last_root_mtime_ns
+            and (now_m - self._last_full_scan_mono) < self._full_scan_interval_sec
+        ):
+            dirs_ok = True
+            for ws_path, prev_mtime in self._last_ws_mtimes.items():
+                try:
+                    if ws_path.stat().st_mtime_ns != prev_mtime:
+                        dirs_ok = False
+                        break
+                except OSError:
+                    dirs_ok = False
+                    break
+            if dirs_ok:
+                fast: list[tuple[Path, str, os.stat_result]] = []
+                for fpath, ws_name in self._last_candidates_meta:
+                    try:
+                        fast.append((fpath, ws_name, fpath.stat(follow_symlinks=False)))
+                    except OSError:
+                        dirs_ok = False
+                        break
+                if dirs_ok:
+                    fast.sort(key=lambda item: item[2].st_mtime_ns, reverse=True)
+                    return fast[: self._MAX_CANDIDATES]
 
         bot_mode = str(getattr(self.config, "bot_mode", "deprioritize") or "deprioritize").strip().lower()
         found: list[tuple[Path, str, os.stat_result]] = []
+        ws_mtimes: dict[Path, int] = {}
 
         try:
             with os.scandir(root) as ws_it:
@@ -1583,6 +1630,11 @@ class DshContextCollector:
                         _, _, is_bot, _ = detect_dsh_workspace("", ws_name)
                         if is_bot:
                             continue
+                    ws_path = Path(ws_entry.path)
+                    try:
+                        ws_mtimes[ws_path] = ws_entry.stat(follow_symlinks=False).st_mtime_ns
+                    except OSError:
+                        continue
                     try:
                         with os.scandir(ws_entry.path) as sess_it:
                             for sess_entry in sess_it:
@@ -1604,7 +1656,12 @@ class DshContextCollector:
             return []
 
         found.sort(key=lambda item: item[2].st_mtime_ns, reverse=True)
-        return found[: self._MAX_CANDIDATES]
+        picked = found[: self._MAX_CANDIDATES]
+        self._last_root_mtime_ns = root_mtime_ns
+        self._last_ws_mtimes = ws_mtimes
+        self._last_candidates_meta = [(p, ws) for p, ws, _ in picked]
+        self._last_full_scan_mono = now_m
+        return picked
 
     @staticmethod
     def _pick_session_log_file(session_dir: Path) -> Path | None:
@@ -1840,7 +1897,7 @@ class DshContextCollector:
         if not force and now_m < self._backoff_until:
             return None
 
-        candidates_meta = self._discover_candidate_files()
+        candidates_meta = self._discover_candidate_files(now_mono=now_m, force_full=force)
         active_paths = {p for p, _, _ in candidates_meta}
         for stale_p in [k for k in self._cache if k not in active_paths]:
             del self._cache[stale_p]

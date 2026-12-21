@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import replace
 import glob
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
+import queue
 import re
 import stat
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -35,7 +39,7 @@ _NODE_EXTRACT_SCRIPT = """
 import { pathToFileURL } from 'node:url';
 const [, parserFile, convId, appDataDir] = process.argv;
 const mod = await import(pathToFileURL(parserFile).href);
-const opts = { includeSessions: false, includeToolDetails: true };
+const opts = { includeSessions: false, includeToolDetails: false };
 if (appDataDir) opts.appDataDir = appDataDir;
 const data = mod.parseSessionData(convId || '', opts);
 const turns = Array.isArray(data?.turns) ? data.turns : [];
@@ -67,6 +71,65 @@ const out = {
   progress: data?.progress || null,
 };
 process.stdout.write(JSON.stringify(out));
+""".strip()
+
+_NODE_WORKER_SCRIPT = """
+import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+const parserFile = process.argv[1];
+const mod = await import(pathToFileURL(parserFile).href);
+const extract = (data, convId) => {
+  const turns = Array.isArray(data?.turns) ? data.turns : [];
+  const requests = Array.isArray(data?.requests) ? data.requests : [];
+  const lastReq = requests.length ? requests[requests.length - 1] : null;
+  return {
+    conversationId: data?.conversationId || convId || '',
+    modelName: data?.modelName || '',
+    latestResponseModel: data?.latestResponseModel || '',
+    workspace: data?.workspace || null,
+    workspaceDetails: data?.workspaceDetails || null,
+    contextWindow: data?.contextWindow ? {
+      usedTokens: data.contextWindow.usedTokens ?? 0,
+      maxTokens: data.contextWindow.maxTokens ?? null,
+      usedPercent: data.contextWindow.usedPercent ?? null,
+      categories: Array.isArray(data.contextWindow.categories)
+        ? data.contextWindow.categories.map(c => ({
+            key: c?.key || '',
+            label: c?.label || '',
+            tokens: c?.tokens ?? 0,
+            percent: c?.percent ?? 0,
+            tone: c?.tone || '',
+          }))
+        : [],
+    } : null,
+    telemetry: data?.telemetry || null,
+    latestRequestCacheHitPercent: lastReq?.cacheHitPercent ?? null,
+    contextHistory: turns.map(t => Number(t?.contextTokens || 0)).filter(v => v > 0).slice(-24),
+    progress: data?.progress || null,
+  };
+};
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  if (!line.trim()) continue;
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ id: null, ok: false, error: `Invalid request JSON: ${err?.message || err}` }) + '\\n');
+    continue;
+  }
+  const id = req?.id ?? null;
+  try {
+    const convId = String(req?.convId || '');
+    const appDataDir = String(req?.appDataDir || '');
+    const opts = { includeSessions: false, includeToolDetails: false };
+    if (appDataDir) opts.appDataDir = appDataDir;
+    const data = mod.parseSessionData(convId, opts);
+    process.stdout.write(JSON.stringify({ id, ok: true, data: extract(data, convId) }) + '\\n');
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ id, ok: false, error: String(err?.message || err) }) + '\\n');
+  }
+}
 """.strip()
 
 _VALID_SESSION_SUFFIXES = (".db-wal", ".db", ".pb", ".sqlite")
@@ -508,6 +571,16 @@ class AiContextCollector:
         self._last_dir_mtimes: dict[Path, int] = {}
         self._last_full_scan_at: float = 0.0
         self._full_scan_interval_sec: float = 15.0
+        self._last_state: AiContextState | None = None
+        self._last_parse_mono: float = 0.0
+        self._last_tick_mono: float = 0.0
+        self._worker_lock = threading.Lock()
+        self._worker_proc: subprocess.Popen[str] | None = None
+        self._worker_rx_queue: queue.Queue[str | None] | None = None
+        self._worker_stderr_tail: deque[str] = deque(maxlen=20)
+        self._worker_req_id: int = 0
+        self._worker_parser_key: tuple[str, int] | None = None
+        self._worker_last_used_mono: float = 0.0
         self._translate_cache = PowertoolsTranslateCache(
             self.app_data_dir / "plugin_data" / "agy-powertools"
         )
@@ -579,8 +652,11 @@ class AiContextCollector:
         parts: list[int] = []
         base_app_dir = self.app_data_dir if app_data_dir is None else app_data_dir
         brain_dir = base_app_dir / "brain" / conv_id
+        logs_dir = brain_dir / ".system_generated" / "logs"
         for extra in (
-            brain_dir / ".system_generated" / "logs" / "transcript.jsonl",
+            logs_dir / "transcript.jsonl",
+            logs_dir / "telemetry.jsonl",
+            logs_dir / "powertools-telemetry.jsonl",
             brain_dir / "task.md",
         ):
             try:
@@ -686,7 +762,234 @@ class AiContextCollector:
         stamp_parts.extend(self._build_brain_stamp(best_id, best_app_dir))
         return (best_id, best_app_dir, tuple(stamp_parts))
 
-    def _invoke_parser(self, conversation_id: str, app_data_dir: Path | None = None) -> dict[str, Any] | None:
+    def _close_worker_locked(self) -> None:
+        proc = self._worker_proc
+        self._worker_proc = None
+        self._worker_rx_queue = None
+        self._worker_parser_key = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            else:
+                proc.wait(timeout=0.5)
+        except OSError:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        """Terminate the persistent Node parser worker if running."""
+        with self._worker_lock:
+            self._close_worker_locked()
+
+    def _maybe_reap_idle_worker(self, now_mono: float) -> None:
+        idle_limit = float(getattr(self.config, "worker_idle_timeout_sec", 120.0) or 120.0)
+        if self._worker_proc is None or self._worker_last_used_mono <= 0.0:
+            return
+        if (now_mono - self._worker_last_used_mono) >= idle_limit:
+            self.close()
+
+    def _ensure_worker_locked(self, parser: Path) -> bool:
+        try:
+            resolved_str = str(parser.resolve())
+            mtime_ns = parser.stat().st_mtime_ns
+        except OSError as exc:
+            self._last_error = f"agy-powertools session-parser.mjs stat failed: {exc}"
+            self._warn_once("missing_parser", self._last_error)
+            self._close_worker_locked()
+            return False
+
+        key = (resolved_str, mtime_ns)
+        if (
+            self._worker_proc is not None
+            and self._worker_proc.poll() is None
+            and self._worker_parser_key == key
+            and self._worker_rx_queue is not None
+        ):
+            return True
+
+        self._close_worker_locked()
+        self._worker_stderr_tail.clear()
+        cmd = [
+            self.config.node_path or "node",
+            "--input-type=module",
+            "-e",
+            _NODE_WORKER_SCRIPT,
+            resolved_str,
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except FileNotFoundError:
+            self._last_error = f"Node binary not found: {self.config.node_path!r}"
+            self._warn_once("missing_node", self._last_error)
+            return False
+        except OSError as exc:
+            self._last_error = f"Failed to start parseSessionData worker: {exc}"
+            self._warn_once("os_error", self._last_error)
+            return False
+
+        rx_queue: queue.Queue[str | None] = queue.Queue()
+        stderr_tail = self._worker_stderr_tail
+
+        def _stdout_reader(stdout_pipe: Any, q: queue.Queue[str | None]) -> None:
+            try:
+                for line in stdout_pipe:
+                    q.put(line)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        def _stderr_drainer(stderr_pipe: Any, tail: deque[str]) -> None:
+            try:
+                for line in stderr_pipe:
+                    stripped = line.strip()
+                    if stripped:
+                        tail.append(stripped)
+            except Exception:
+                pass
+
+        if proc.stdout is not None:
+            threading.Thread(
+                target=_stdout_reader,
+                args=(proc.stdout, rx_queue),
+                name="turing-agy-worker-out",
+                daemon=True,
+            ).start()
+        if proc.stderr is not None:
+            threading.Thread(
+                target=_stderr_drainer,
+                args=(proc.stderr, stderr_tail),
+                name="turing-agy-worker-err",
+                daemon=True,
+            ).start()
+
+        self._worker_proc = proc
+        self._worker_rx_queue = rx_queue
+        self._worker_parser_key = key
+        return True
+
+    def _invoke_parser_worker(
+        self,
+        conversation_id: str,
+        app_data_dir: Path | None = None,
+        *,
+        now_mono: float | None = None,
+    ) -> dict[str, Any] | None:
+        parser = self.parser_path
+        if not parser.is_file():
+            self.close()
+            self._last_error = f"agy-powertools session-parser.mjs not found: {parser}"
+            self._warn_once("missing_parser", self._last_error)
+            return None
+
+        target_app_dir = self.app_data_dir if app_data_dir is None else app_data_dir
+        app_dir_str = str(target_app_dir.resolve()) if target_app_dir.exists() else ""
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+
+        with self._worker_lock:
+            if not self._ensure_worker_locked(parser):
+                return None
+            proc = self._worker_proc
+            rx_queue = self._worker_rx_queue
+            if proc is None or proc.stdin is None or rx_queue is None:
+                self._close_worker_locked()
+                return None
+
+            self._worker_req_id += 1
+            req_id = self._worker_req_id
+            req_line = json.dumps(
+                {"id": req_id, "convId": conversation_id, "appDataDir": app_dir_str},
+                ensure_ascii=False,
+            ) + "\n"
+            try:
+                proc.stdin.write(req_line)
+                proc.stdin.flush()
+            except OSError as exc:
+                self._last_error = f"parseSessionData worker write failed: {exc}"
+                self._warn_once("worker_write_error", self._last_error)
+                self._close_worker_locked()
+                return None
+
+            deadline = time.monotonic() + 5.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._last_error = "parseSessionData worker timed out after 5s"
+                    self._warn_once("timeout", self._last_error)
+                    self._close_worker_locked()
+                    return None
+                try:
+                    raw_line = rx_queue.get(timeout=remaining)
+                except queue.Empty:
+                    self._last_error = "parseSessionData worker timed out after 5s"
+                    self._warn_once("timeout", self._last_error)
+                    self._close_worker_locked()
+                    return None
+                if raw_line is None:
+                    err_tail = self._worker_stderr_tail[-1] if self._worker_stderr_tail else "unexpected EOF"
+                    self._last_error = f"parseSessionData worker exited: {err_tail}"
+                    self._warn_once("worker_eof", self._last_error)
+                    self._close_worker_locked()
+                    return None
+                try:
+                    resp = json.loads(raw_line)
+                except json.JSONDecodeError as exc:
+                    self._last_error = f"Invalid JSON from parseSessionData worker: {exc}"
+                    self._warn_once("bad_json", self._last_error)
+                    self._close_worker_locked()
+                    return None
+                if not isinstance(resp, dict):
+                    self._last_error = "Invalid payload type from parseSessionData worker"
+                    self._warn_once("bad_type", self._last_error)
+                    self._close_worker_locked()
+                    return None
+                if resp.get("id") != req_id:
+                    continue
+                self._worker_last_used_mono = now_m
+                if not resp.get("ok"):
+                    err_msg = str(resp.get("error") or "unknown error")
+                    self._last_error = f"parseSessionData failed: {err_msg}"
+                    self._warn_once("worker_error", self._last_error)
+                    return None
+                parsed = resp.get("data")
+                if not isinstance(parsed, dict):
+                    self._last_error = "Invalid payload type from parseSessionData"
+                    self._warn_once("bad_type", self._last_error)
+                    return None
+                self._warned_reason = ""
+                self._last_error = ""
+                return parsed
+
+    def _invoke_parser_oneshot(self, conversation_id: str, app_data_dir: Path | None = None) -> dict[str, Any] | None:
         parser = self.parser_path
         if not parser.is_file():
             self._last_error = f"agy-powertools session-parser.mjs not found: {parser}"
@@ -751,9 +1054,21 @@ class AiContextCollector:
         self._last_error = ""
         return parsed
 
+    def _invoke_parser(
+        self,
+        conversation_id: str,
+        app_data_dir: Path | None = None,
+        *,
+        now_mono: float | None = None,
+    ) -> dict[str, Any] | None:
+        if getattr(self.config, "persistent_worker", True):
+            return self._invoke_parser_worker(conversation_id, app_data_dir=app_data_dir, now_mono=now_mono)
+        return self._invoke_parser_oneshot(conversation_id, app_data_dir=app_data_dir)
+
     def poll(self, *, force: bool = False, now_mono: float | None = None) -> AiContextState | None:
-        """Check for session changes and parse only when mtime changed or status is running."""
+        """Check for session changes and parse only when mtime changed or periodic reparse expires."""
         now_m = time.monotonic() if now_mono is None else float(now_mono)
+        self._maybe_reap_idle_worker(now_m)
         if not force and now_m < self._backoff_until:
             return None
 
@@ -762,16 +1077,34 @@ class AiContextCollector:
             return None
 
         conv_id, app_data_dir, stamp = scanned
-        unchanged = (
+        same_stamp = (
             conv_id == self._last_conv_id
             and app_data_dir == self._last_app_data_dir
             and stamp == self._last_stamp
-            and self._last_status != "running"
         )
-        if unchanged and not force:
-            return None
+        if same_stamp and not force:
+            if self._last_status != "running":
+                self._maybe_reap_idle_worker(now_m)
+                return None
+            reparse_sec = max(3.0, float(getattr(self.config, "running_reparse_interval_sec", 30.0) or 30.0))
+            if (
+                self._last_state is not None
+                and (now_m - self._last_parse_mono) < reparse_sec
+            ):
+                delta_ms = max(0.0, (now_m - self._last_tick_mono) * 1000.0)
+                self._last_tick_mono = now_m
+                st = self._last_state
+                ticked = replace(
+                    st,
+                    elapsed_ms=None if st.elapsed_ms is None else st.elapsed_ms + delta_ms,
+                    phase_elapsed_ms=None if st.phase_elapsed_ms is None else st.phase_elapsed_ms + delta_ms,
+                    silent_ms=None if st.silent_ms is None else st.silent_ms + delta_ms,
+                    updated_at=now_m,
+                )
+                self._last_state = ticked
+                return ticked
 
-        payload = self._invoke_parser(conv_id, app_data_dir=app_data_dir)
+        payload = self._invoke_parser(conv_id, app_data_dir=app_data_dir, now_mono=now_m)
         if payload is None:
             self._record_failure(now_m)
             return None
@@ -795,4 +1128,7 @@ class AiContextCollector:
         self._last_app_data_dir = app_data_dir
         self._last_stamp = stamp
         self._last_status = state.status
+        self._last_state = state
+        self._last_parse_mono = now_m
+        self._last_tick_mono = now_m
         return state

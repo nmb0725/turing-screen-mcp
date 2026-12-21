@@ -235,6 +235,8 @@ def test_ai_context_collector_mtime_gating_and_degradation(tmp_path, monkeypatch
     cfg.enabled = True
     cfg.conversations_dir = str(conv_dir)
     cfg.powertools_parser_path = str(parser_file)
+    cfg.persistent_worker = False
+    cfg.running_reparse_interval_sec = 3.0
 
     collector = AiContextCollector(cfg)
 
@@ -884,6 +886,7 @@ def test_windows_utf8_subprocess_encoding_and_decode_error(tmp_path, monkeypatch
     cfg.enabled = True
     cfg.conversations_dir = str(conv_dir)
     cfg.powertools_parser_path = str(parser_file)
+    cfg.persistent_worker = False
     collector = AiContextCollector(cfg)
 
     seen_kwargs: dict[str, object] = {}
@@ -1005,6 +1008,7 @@ def test_collector_consecutive_failures_degrade_running_to_stale(tmp_path, monke
     cfg.ai_hud.idle_return_sec = 90.0
     cfg.ai_hud.conversations_dir = str(conv_dir)
     cfg.ai_hud.powertools_parser_path = str(parser_file)
+    cfg.ai_hud.persistent_worker = False
 
     rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=True)
     monkeypatch.setattr(
@@ -1121,6 +1125,8 @@ def test_powertools_translate_cache_ai_and_free_keys(tmp_path, monkeypatch):
     cfg.enabled = True
     cfg.conversations_dir = str(conv_dir)
     cfg.powertools_parser_path = str(parser_file)
+    cfg.persistent_worker = False
+    cfg.running_reparse_interval_sec = 3.0
     collector = AiContextCollector(cfg)
 
     payload = _sample_payload(status="running")
@@ -1201,6 +1207,7 @@ def test_collector_fast_path_avoids_full_scandir(tmp_path, monkeypatch):
     cfg.enabled = True
     cfg.conversations_dir = str(conv_dir)
     cfg.powertools_parser_path = str(parser_file)
+    cfg.persistent_worker = False
     collector = AiContextCollector(cfg)
 
     scandir_calls = 0
@@ -1263,6 +1270,7 @@ def test_multi_source_extra_conversations_globs_picks_latest(tmp_path, monkeypat
     cfg.conversations_dir = str(desktop_conv)
     cfg.extra_conversations_globs = [str(tmp_path / "orca" / "agy-sessions" / "*" / "conversations")]
     cfg.powertools_parser_path = str(parser_file)
+    cfg.persistent_worker = False
     collector = AiContextCollector(cfg)
 
     seen_cmds: list[list[str]] = []
@@ -1691,3 +1699,114 @@ def test_v1_1_danger_badge_and_ai_trends_q7_scaling_and_insufficient_data():
     assert PageRenderer._select_header_pills(
         30.0, status_w=60, warn_w=70, model_w=75, subagent_w=65, status_solid=False, max_pills=3
     ) == (False, False, False, False)
+
+
+def test_ai_context_persistent_worker_reuse_hot_reload_and_idle_reap(tmp_path):
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    db_file = conv_dir / "conv-w1.db"
+    db_file.write_bytes(b"v1")
+    parser_file = tmp_path / "session-parser.mjs"
+    parser_file.write_text(
+        """
+let count = 0;
+export function parseSessionData(convId, opts) {
+  count += 1;
+  return {
+    conversationId: convId,
+    modelName: `Test-${count}-${opts.includeToolDetails ? 'detail' : 'slim'}`,
+    contextWindow: { usedTokens: 1000 * count, maxTokens: 10000, usedPercent: 10 * count, categories: [] },
+    telemetry: { requestCount: count, toolCount: 0, turnCount: 1 },
+    progress: { status: 'complete', tasks: [], recentActivity: [] },
+  };
+}
+""".strip(),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(DEFAULT_CONFIG_PATH).ai_hud
+    cfg.enabled = True
+    cfg.conversations_dir = str(conv_dir)
+    cfg.powertools_parser_path = str(parser_file)
+    cfg.persistent_worker = True
+    cfg.worker_idle_timeout_sec = 20.0
+    collector = AiContextCollector(cfg)
+    try:
+        r1 = collector.poll(force=True, now_mono=10.0)
+        assert r1 is not None and r1.used_tokens == 1000
+        assert "slim" in r1.model_badge
+        pid1 = collector._worker_proc.pid
+
+        # Same worker process reused; internal JS counter increments to 2
+        r2 = collector.poll(force=True, now_mono=15.0)
+        assert r2 is not None and r2.used_tokens == 2000
+        assert collector._worker_proc.pid == pid1
+
+        # Updating parser file mtime triggers worker restart (counter resets to 1)
+        new_ns = parser_file.stat().st_mtime_ns + 2_000_000_000
+        os.utime(parser_file, ns=(new_ns, new_ns))
+        r3 = collector.poll(force=True, now_mono=18.0)
+        assert r3 is not None and r3.used_tokens == 1000
+        assert collector._worker_proc is not None and collector._worker_proc.pid != pid1
+
+        # Idle timeout reaps worker cleanly without error
+        assert collector.poll(now_mono=50.0) is None
+        assert collector._worker_proc is None
+    finally:
+        collector.close()
+
+
+def test_ai_context_running_local_tick_and_telemetry_stamp(tmp_path, monkeypatch):
+    app_dir = tmp_path / "antigravity"
+    conv_dir = app_dir / "conversations"
+    conv_dir.mkdir(parents=True)
+    db_file = conv_dir / "conv-tick.db"
+    db_file.write_bytes(b"v1")
+    logs_dir = app_dir / "brain" / "conv-tick" / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    telem_file = logs_dir / "telemetry.jsonl"
+    telem_file.write_text('{"ok":1}\n', encoding="utf-8")
+    parser_file = tmp_path / "session-parser.mjs"
+    parser_file.write_text("export function parseSessionData() { return {}; }", encoding="utf-8")
+
+    cfg = load_config(DEFAULT_CONFIG_PATH).ai_hud
+    cfg.enabled = True
+    cfg.conversations_dir = str(conv_dir)
+    cfg.powertools_parser_path = str(parser_file)
+    cfg.running_reparse_interval_sec = 30.0
+    collector = AiContextCollector(cfg)
+
+    calls = 0
+
+    def _fake_invoke(conv_id, app_data_dir=None, now_mono=None):
+        nonlocal calls
+        calls += 1
+        p = _sample_payload(status="running")
+        p["progress"]["elapsedMs"] = 10000
+        p["progress"]["phaseElapsedMs"] = 2000
+        p["progress"]["silentMs"] = 1000
+        return p
+
+    monkeypatch.setattr(collector, "_invoke_parser", _fake_invoke)
+
+    r1 = collector.poll(now_mono=10.0)
+    assert r1 is not None and calls == 1
+    assert r1.elapsed_ms == 10000.0
+
+    # Unchanged files inside running_reparse_interval_sec: tick locally without calling worker
+    r2 = collector.poll(now_mono=13.0)
+    assert r2 is not None and calls == 1
+    assert r2.elapsed_ms == 13000.0
+    assert r2.phase_elapsed_ms == 5000.0
+    assert r2.silent_ms == 4000.0
+
+    # Touching telemetry.jsonl invalidates brain stamp and triggers immediate reparse
+    telem_file.write_text('{"ok":1}\n{"ok":2}\n', encoding="utf-8")
+    os.utime(telem_file, ns=(telem_file.stat().st_mtime_ns + 1_000_000_000, telem_file.stat().st_mtime_ns + 1_000_000_000))
+    r3 = collector.poll(now_mono=16.0)
+    assert r3 is not None and calls == 2
+    assert r3.elapsed_ms == 10000.0
+
+    # Crossing running_reparse_interval_sec forces safety reparse
+    r4 = collector.poll(now_mono=47.0)
+    assert r4 is not None and calls == 3

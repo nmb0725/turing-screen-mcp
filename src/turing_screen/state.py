@@ -241,6 +241,11 @@ class AiContextState:
     active_subagents: int = 0
     task_title: str = ""
     updated_at: float = 0.0
+    source: str = "agy"
+    is_bot: bool = False
+    bot_name: str = ""
+    compaction_count: int = 0
+    last_event_time_ms: int = 0
 
 
 @dataclass(slots=True)
@@ -489,6 +494,7 @@ class AiTrendsOverlay:
     max_tokens: int = 0
     auto_triggered: bool = False
     expires_at: float | None = None
+    source: str = "agy"
 
 
 @dataclass(slots=True)
@@ -520,6 +526,7 @@ class PageReturnSnapshot:
     page_id: str
     media_auto_suppressed: bool = False
     ai_auto_suppressed: bool = False
+    codex_auto_suppressed: bool = False
     dsh_auto_suppressed: bool = False
     overlay: NoticeOverlay | ImageOverlay | CardOverlay | ChartOverlay | AiTrendsOverlay | DshTrendsOverlay | None = None
     expires_at_mono: float | None = None
@@ -573,6 +580,12 @@ class AppState:
         self.ai_last_updated_at: float = 0.0
         self.ai_collector_ok: bool = True
         self.ai_last_error: str = ""
+        self.codex_context: AiContextState = AiContextState(source="codex")
+        self.codex_auto_active: bool = False
+        self.codex_auto_suppressed: bool = False
+        self.codex_last_updated_at: float = 0.0
+        self.codex_collector_ok: bool = True
+        self.codex_last_error: str = ""
         self.dsh_context: DshContextState = DshContextState()
         self.dsh_auto_active: bool = False
         self.dsh_auto_suppressed: bool = False
@@ -823,6 +836,7 @@ class AppState:
                     page_id=self.active_page_id,
                     media_auto_suppressed=self.media_auto_suppressed,
                     ai_auto_suppressed=self.ai_auto_suppressed,
+                    codex_auto_suppressed=self.codex_auto_suppressed,
                     dsh_auto_suppressed=self.dsh_auto_suppressed,
                     overlay=self.get_active_overlay(),
                     expires_at_mono=exp,
@@ -845,6 +859,7 @@ class AppState:
             self.last_page_switch_at = time.monotonic()
             self.media_auto_suppressed = snap.media_auto_suppressed
             self.ai_auto_suppressed = snap.ai_auto_suppressed
+            self.codex_auto_suppressed = snap.codex_auto_suppressed
             self.dsh_auto_suppressed = snap.dsh_auto_suppressed
             ov = snap.overlay
             now = time.time() if now_ts is None else now_ts
@@ -940,6 +955,20 @@ class AppState:
             self.ai_context = AiContextState()
             self.ai_last_updated_at = 0.0
 
+    def set_codex_context(self, codex_context: AiContextState, updated_at: float | None = None) -> None:
+        with self._lock:
+            self.codex_context = codex_context
+            self.codex_last_updated_at = time.monotonic() if updated_at is None else float(updated_at)
+
+    def get_codex_context(self) -> AiContextState:
+        with self._lock:
+            return self.codex_context
+
+    def clear_codex_context(self) -> None:
+        with self._lock:
+            self.codex_context = AiContextState(source="codex")
+            self.codex_last_updated_at = 0.0
+
     def set_dsh_context(self, dsh_context: DshContextState, updated_at: float | None = None) -> None:
         with self._lock:
             self.dsh_context = dsh_context
@@ -967,6 +996,7 @@ class AppState:
         max_tokens: int = 0,
         auto_triggered: bool = False,
         duration_sec: float | None = 30.0,
+        source: str = "agy",
     ) -> None:
         with self._lock:
             self.return_snapshot = None
@@ -984,6 +1014,7 @@ class AppState:
                 max_tokens=int(max_tokens),
                 auto_triggered=bool(auto_triggered),
                 expires_at=exp,
+                source=str(source or "agy"),
             )
 
     def show_dsh_trends(
@@ -1070,6 +1101,16 @@ class AppState:
                 "ai_model": self.ai_context.model_badge,
                 "ai_collector_ok": self.ai_collector_ok,
                 "ai_last_error": self.ai_last_error,
+                "codex_auto_active": self.codex_auto_active,
+                "codex_auto_suppressed": self.codex_auto_suppressed,
+                "codex_status": self.codex_context.status,
+                "codex_phase": self.codex_context.phase,
+                "codex_session_id": self.codex_context.conversation_id,
+                "codex_repo": self.codex_context.repo_label,
+                "codex_model": self.codex_context.model_badge,
+                "codex_used_percent": round(self.codex_context.used_percent, 1) if self.codex_context.used_percent is not None else None,
+                "codex_collector_ok": self.codex_collector_ok,
+                "codex_last_error": self.codex_last_error,
                 "dsh_auto_active": self.dsh_auto_active,
                 "dsh_auto_suppressed": self.dsh_auto_suppressed,
                 "dsh_status": self.dsh_context.status,

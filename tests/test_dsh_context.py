@@ -1939,3 +1939,52 @@ def test_v1_1_dsh_yolo_solid_pill_running_tool_blue_d2_checkerboard_and_q7():
     assert hi_edge == pytest.approx(109_000.0)
 
 
+def test_dsh_collector_directory_fast_gate(tmp_path, monkeypatch):
+    import os
+    from turing_screen.collectors import dsh_context as dsh_mod
+
+    sess_dir = tmp_path / "sessions"
+    now_ms = 1_797_850_000_000
+    _write_session_frames(
+        sess_dir,
+        "--tmp-repo-a--",
+        "s-a1",
+        [[{"type": "session", "id": "s-a1", "createdAt": now_ms - 1000, "cwd": "/tmp/repo-a"}]],
+    )
+    cfg = DshHudConfig(enabled=True, sessions_dir=str(sess_dir), bot_mode="deprioritize")
+    collector = DshContextCollector(cfg)
+
+    scandir_calls = 0
+    real_scandir = os.scandir
+
+    def _counting_scandir(path="."):
+        nonlocal scandir_calls
+        scandir_calls += 1
+        return real_scandir(path)
+
+    monkeypatch.setattr(dsh_mod.os, "scandir", _counting_scandir)
+
+    # First poll scans root + workspace dirs
+    collector.poll(now_mono=10.0, now_wall_ms=now_ms)
+    first_calls = scandir_calls
+    assert first_calls >= 2
+
+    # Unchanged dir mtimes within 15s use fast stat path (0 os.scandir calls)
+    collector.poll(now_mono=12.0, now_wall_ms=now_ms + 2000)
+    assert scandir_calls == first_calls
+
+    # New session dir created in workspace bumps dir mtime -> detected immediately
+    _write_session_frames(
+        sess_dir,
+        "--tmp-repo-a--",
+        "s-a2",
+        [[{"type": "session", "id": "s-a2", "createdAt": now_ms + 3000, "cwd": "/tmp/repo-a"}]],
+    )
+    ws_dir = sess_dir / "--tmp-repo-a--"
+    new_ns = ws_dir.stat().st_mtime_ns + 2_000_000_000
+    os.utime(ws_dir, ns=(new_ns, new_ns))
+    snap = collector.poll(now_mono=14.0, now_wall_ms=now_ms + 3000)
+    assert scandir_calls > first_calls
+    assert snap is not None and snap.session_id == "s-a2"
+
+

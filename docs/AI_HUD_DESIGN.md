@@ -58,6 +58,12 @@
    - 否则：
      - 渲染 **`desk_home`** 主屏。
 
+- **优先级金字塔（三源协同，2026-12 同步）**：`AGY > Codex (non-bot) > DSH (non-bot) > Bot`。Codex 采集器（`collectors/codex_context.py`）采用方案 A：纯 Python 增量 JSONL 尾读输出 `AiContextState(source="codex")`，复用 A1 / A2 / Trends 视图模板（品牌徽标 `CDX`，青绿 `#2DD4BF`），不读取 Orca 200 MB DB。
+- **采集降耗（2026-12 同步）**：
+  - `AiContextCollector` 默认启用常驻 Node Worker（stdin/stdout NDJSON 管道，`persistent_worker: true`），传递 `includeToolDetails: false`，复用 `session-parser.mjs` 内部 DB/WAL 缓存与 JIT（热解析由 ~58–102 ms 降至 < 2 ms）；支持空闲超时自动回收（`worker_idle_timeout_sec: 120`）、熄屏/关闭回收与 `session-parser.mjs` `mtime` 热重启。
+  - `_build_brain_stamp` 补齐 `telemetry.jsonl` / `powertools-telemetry.jsonl`；`running` 态文件 `stamp` 未变时在 Python 侧本地递增耗时与静默计时，每 `running_reparse_interval_sec`（默认 `30s`）强制走一次 worker 保底校验。
+  - `DshContextCollector` 增加目录 `mtime` 快速门控（15s 全量扫，期间跳过两层 `os.scandir`），并将 `orca automations list --json` 缓存 TTL 调整为 `300s`。
+
 ---
 
 ## 3. 数据采集设计与字段契约

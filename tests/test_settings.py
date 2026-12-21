@@ -106,6 +106,10 @@ def test_settings_api_persists_and_applies_live(tmp_path):
         "ai_hud_idle_return_sec": 90,
         "ai_hud_auto_show_trends": True,
         "ai_hud_auto_trends_duration_sec": 10,
+        "codex_hud_enabled": False,
+        "codex_hud_auto_switch": True,
+        "codex_hud_idle_return_sec": 20,
+        "codex_hud_bot_mode": "deprioritize",
         "dsh_hud_enabled": False,
         "dsh_hud_auto_switch": True,
         "dsh_hud_idle_return_sec": 20,
@@ -193,6 +197,17 @@ def test_settings_api_persists_and_applies_live(tmp_path):
     assert load_config(cfg_path).ai_hud.enabled is True
     assert load_config(cfg_path).dsh_hud.bot_mode == "deprioritize"
     assert client.post("/api/settings", json={"dsh_hud_bot_mode": "invalid"}).status_code == 422
+
+    resp_cdx = client.post(
+        "/api/settings",
+        json={"codex_hud_enabled": True, "codex_hud_bot_mode": "ignore"},
+    )
+    assert resp_cdx.status_code == 200
+    assert resp_cdx.json()["settings"]["codex_hud_enabled"] is True
+    assert resp_cdx.json()["settings"]["codex_hud_bot_mode"] == "ignore"
+    assert load_config(cfg_path).codex_hud.enabled is True
+    assert load_config(cfg_path).codex_hud.bot_mode == "ignore"
+    assert client.post("/api/settings", json={"codex_hud_bot_mode": "invalid"}).status_code == 422
 
     # Notice default duration comes from config
     runtime.show_notice("提醒", "测试内容")

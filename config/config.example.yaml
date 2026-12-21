@@ -78,6 +78,19 @@ ai_hud:
   conversations_dir: "~/.gemini/antigravity/conversations"
   # extra_conversations_globs:
   #   - "~/Library/Application Support/Orca/agy-sessions/*/conversations"
+  # persistent_worker: true
+  # worker_idle_timeout_sec: 120.0
+  # running_reparse_interval_sec: 30.0
+
+codex_hud:
+  enabled: false
+  auto_switch: true
+  poll_interval_sec: 2.0
+  idle_return_sec: 20.0
+  stale_running_sec: 180.0
+  bot_mode: "deprioritize"  # deprioritize | include | ignore
+  sessions_dir: "~/.codex/sessions"
+  lookback_days: 3
 
 dsh_hud:
   enabled: false

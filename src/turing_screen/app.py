@@ -15,6 +15,7 @@ from typing import Callable
 from PIL import Image
 
 from .collectors.ai_context import AiContextCollector
+from .collectors.codex_context import CodexContextCollector
 from .collectors.dsh_context import DshContextCollector
 from .collectors.ha_rest import (
     HaRestCollector,
@@ -67,6 +68,7 @@ class DisplayRuntime:
         enable_ha_api: bool = True,
         enable_media: bool = True,
         enable_ai_hud: bool = True,
+        enable_codex_hud: bool = True,
         enable_dsh_hud: bool = True,
         enable_sleep_sync: bool | None = None,
         reconnect_interval_sec: float = 5.0,
@@ -79,6 +81,7 @@ class DisplayRuntime:
         self.enable_ha_api = enable_ha_api
         self.enable_media = enable_media
         self.enable_ai_hud = enable_ai_hud
+        self.enable_codex_hud = enable_codex_hud
         self.enable_dsh_hud = enable_dsh_hud
         self.enable_sleep_sync = bool(enable_hardware) if enable_sleep_sync is None else bool(enable_sleep_sync)
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
@@ -122,6 +125,7 @@ class DisplayRuntime:
         self._media_thread: threading.Thread | None = None
         self._ai_thread: threading.Thread | None = None
         self._ai_lifecycle_lock = threading.Lock()
+        self._codex_lifecycle_lock = threading.Lock()
         self._dsh_thread: threading.Thread | None = None
         self._dsh_lifecycle_lock = threading.Lock()
         self._last_reconnect_attempt: float = 0.0
@@ -140,6 +144,11 @@ class DisplayRuntime:
         self._last_ai_retry_count: int = 0
         self._last_ai_silent_alert_key: tuple[str, int] | None = None
         self._ai_idle_start_at: float = 0.0
+        self._last_codex_conv_id: str = ""
+        self._last_codex_status: str = ""
+        self._last_codex_phase: str = ""
+        self._last_codex_turn_count: int = 0
+        self._codex_idle_start_at: float = 0.0
         self._last_dsh_session_id: str = ""
         self._last_dsh_status: str = ""
         self._last_dsh_phase: str = ""
@@ -160,6 +169,11 @@ class DisplayRuntime:
         self._ai_collector: AiContextCollector | None = (
             AiContextCollector(self.config.ai_hud)
             if (self.enable_ai_hud and self.config.ai_hud.enabled)
+            else None
+        )
+        self._codex_collector: CodexContextCollector | None = (
+            CodexContextCollector(self.config.codex_hud)
+            if (self.enable_codex_hud and self.config.codex_hud.enabled)
             else None
         )
         self._dsh_collector: DshContextCollector | None = (
@@ -603,6 +617,9 @@ class DisplayRuntime:
     def _ai_idle_base_time(self) -> float:
         return self._ai_idle_start_at if self._ai_idle_start_at > 0 else self.state.ai_last_updated_at
 
+    def _codex_idle_base_time(self) -> float:
+        return self._codex_idle_start_at if self._codex_idle_start_at > 0 else self.state.codex_last_updated_at
+
     def _dsh_idle_base_time(self) -> float:
         return self._dsh_idle_start_at if self._dsh_idle_start_at > 0 else self.state.dsh_last_updated_at
 
@@ -628,6 +645,7 @@ class DisplayRuntime:
             max_tokens=ai.max_tokens,
             auto_triggered=auto_triggered,
             duration_sec=clamped_duration,
+            source=ai.source or "agy",
         )
 
     def _show_dsh_trends_from_context(
@@ -767,6 +785,7 @@ class DisplayRuntime:
             self._ai_idle_start_at = 0.0
             self._clear_auto_trends_if_type(AiTrendsOverlay)
             self._clear_auto_trends_if_type(DshTrendsOverlay)
+            self._clear_notice_by_prefix("codex:")
             self._clear_notice_by_prefix("dsh:")
             self._last_dsh_waiting_sig = None
             self._last_dsh_retry_count = 0
@@ -963,7 +982,7 @@ class DisplayRuntime:
             or (self.state.get_active_overlay() is not prev_overlay)
         )
 
-    def _is_agy_blocking_dsh_overlays(self) -> bool:
+    def _is_agy_blocking_codex_overlays(self) -> bool:
         """Return True while AGY is actively running or showing an AGY overlay/trends card."""
         ai_cfg = self.config.ai_hud
         if (
@@ -975,11 +994,292 @@ class DisplayRuntime:
         ):
             return True
         active_ov = self.state.get_active_overlay()
-        if isinstance(active_ov, AiTrendsOverlay):
+        if isinstance(active_ov, AiTrendsOverlay) and (active_ov.source or "agy") != "codex":
             return True
         if isinstance(active_ov, NoticeOverlay) and (active_ov.notice_key or "").startswith("ai:"):
             return True
         return False
+
+    def _is_agy_blocking_dsh_overlays(self) -> bool:
+        """Return True while AGY or non-bot Codex is actively running or showing an overlay/trends card."""
+        if self._is_agy_blocking_codex_overlays():
+            return True
+        ai_cfg = self.config.ai_hud
+        cdx_cfg = self.config.codex_hud
+        cdx_bot_mode = str(cdx_cfg.bot_mode or "deprioritize").strip().lower()
+        cdx_ctx = self.state.get_codex_context()
+        cdx_is_demoted_bot = bool(cdx_ctx.is_bot and cdx_bot_mode != "include")
+        if (
+            cdx_cfg.enabled
+            and ai_cfg.auto_switch
+            and cdx_cfg.auto_switch
+            and self.state.codex_auto_active
+            and not self.state.codex_auto_suppressed
+            and not cdx_is_demoted_bot
+            and cdx_ctx.status == "running"
+        ):
+            return True
+        active_ov = self.state.get_active_overlay()
+        if isinstance(active_ov, AiTrendsOverlay) and (active_ov.source or "agy") == "codex":
+            return True
+        if isinstance(active_ov, NoticeOverlay) and (active_ov.notice_key or "").startswith("codex:"):
+            return True
+        return False
+
+    def _handle_codex_alerts(self, ctx: AiContextState, now_mono: float | None = None) -> None:
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        cdx_cfg = self.config.codex_hud
+        ai_cfg = self.config.ai_hud
+        if not (cdx_cfg.enabled and ai_cfg.auto_switch and cdx_cfg.auto_switch):
+            self._clear_notice_by_prefix("codex:")
+            active_ov = self.state.get_active_overlay()
+            if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                self.state.clear_overlay()
+            self._codex_idle_start_at = 0.0
+            self._last_codex_conv_id = ctx.conversation_id
+            self._last_codex_status = ctx.status
+            self._last_codex_phase = ctx.phase
+            self._last_codex_turn_count = int(ctx.turn_count)
+            return
+
+        bot_mode = str(cdx_cfg.bot_mode or "deprioritize").strip().lower()
+        is_demoted_bot = bool(ctx.is_bot and bot_mode != "include")
+        agy_blocking = self._is_agy_blocking_codex_overlays()
+        repo_short = (ctx.repo_label or "Codex").split(" · ")[0].strip() or "Codex"
+
+        if ctx.status == "running" and not is_demoted_bot:
+            self._codex_idle_start_at = 0.0
+            if not agy_blocking:
+                active_ov = self.state.get_active_overlay()
+                if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                    self.state.clear_overlay()
+                self._clear_auto_trends_if_type(DshTrendsOverlay)
+                self._clear_notice_by_prefix("dsh:")
+                self._last_dsh_waiting_sig = None
+                self._last_dsh_retry_count = 0
+
+        fast_turn_done = (
+            bool(ctx.conversation_id)
+            and self._last_codex_conv_id == ctx.conversation_id
+            and ctx.status == "complete"
+            and ctx.turn_count > self._last_codex_turn_count > 0
+        )
+        finished_run = (
+            bool(ctx.conversation_id)
+            and self._last_codex_conv_id == ctx.conversation_id
+            and (
+                (self._last_codex_status == "running" and ctx.status != "running")
+                or fast_turn_done
+            )
+        )
+        if is_demoted_bot:
+            self._codex_idle_start_at = 0.0
+        elif finished_run and ctx.status == "complete":
+            if agy_blocking:
+                self._codex_idle_start_at = now_m
+            else:
+                active_ov = self.state.get_active_overlay()
+                has_user_overlay = active_ov is not None and not (
+                    (isinstance(active_ov, NoticeOverlay) and (
+                        (active_ov.notice_key or "").startswith("codex:")
+                        or (active_ov.notice_key or "").startswith("dsh:")
+                    ))
+                    or (isinstance(active_ov, (AiTrendsOverlay, DshTrendsOverlay)) and active_ov.auto_triggered)
+                )
+                if ai_cfg.auto_show_trends:
+                    if not self.state.codex_auto_suppressed and not has_user_overlay:
+                        trends_dur = max(3.0, min(300.0, float(ai_cfg.auto_trends_duration_sec)))
+                        self._show_ai_trends_from_context(ctx, duration_sec=trends_dur, auto_triggered=True)
+                        self._codex_idle_start_at = now_m + trends_dur
+                    else:
+                        self._codex_idle_start_at = now_m
+                else:
+                    self._codex_idle_start_at = now_m
+                    if (
+                        cdx_cfg.alert_on_task_done
+                        and ctx.elapsed_ms is not None
+                        and ctx.elapsed_ms >= cdx_cfg.long_task_notify_sec * 1000.0
+                        and not has_user_overlay
+                    ):
+                        dur_txt = PageRenderer._format_duration_short(ctx.elapsed_ms)
+                        used_str = PageRenderer._format_tokens_short(ctx.used_tokens)
+                        max_str = PageRenderer._format_tokens_short(ctx.max_tokens) if ctx.max_tokens > 0 else "--"
+                        if ctx.used_percent is not None:
+                            ctx_line = f"上下文 {ctx.used_percent:.1f}% ({used_str} / {max_str})"
+                        else:
+                            ctx_line = f"已用上下文 {used_str}"
+                        body = f"耗时 {dur_txt} · 调用工具 {ctx.tool_count} 次\n{ctx_line}"
+                        self.state.show_notice(
+                            title=ctx.task_title or "本轮 Codex 任务已完成",
+                            body=body,
+                            level="ok",
+                            duration_sec=5.0,
+                            source_badge="CDX",
+                            sub_tag=repo_short,
+                            right_value="5s",
+                            right_label="后恢复",
+                            meta_text=f"Codex · {ctx.model_badge}".strip(" ·"),
+                            notice_key="codex:task_done",
+                        )
+        elif finished_run:
+            self._codex_idle_start_at = now_m
+
+        self._last_codex_conv_id = ctx.conversation_id
+        self._last_codex_status = ctx.status
+        self._last_codex_phase = ctx.phase
+        self._last_codex_turn_count = int(ctx.turn_count)
+
+    def poll_codex_context_once(self, now_mono: float | None = None, *, force: bool = False) -> bool:
+        """Poll local Codex rollout logs independently from AGY and DSH."""
+        if not self.config.codex_hud.enabled or self._codex_collector is None:
+            return False
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        prev_ctx = self.state.get_codex_context()
+        prev_auto = self.state.codex_auto_active
+        prev_suppressed = self.state.codex_auto_suppressed
+        prev_overlay = self.state.get_active_overlay()
+
+        bot_mode = str(self.config.codex_hud.bot_mode or "deprioritize").strip().lower()
+        prev_was_demoted_bot = bool(prev_ctx.is_bot and bot_mode != "include")
+        nonbot_hold_sec = 0.0
+        if (
+            bool(prev_ctx.conversation_id)
+            and not prev_ctx.is_bot
+            and (prev_ctx.status == "running" or (prev_auto and not prev_suppressed))
+        ):
+            trends_s = float(self.config.ai_hud.auto_trends_duration_sec) if self.config.ai_hud.auto_show_trends else 0.0
+            nonbot_hold_sec = max(5.0, trends_s + float(self.config.codex_hud.idle_return_sec))
+
+        try:
+            ctx = self._codex_collector.poll(
+                force=force,
+                now_mono=now_m,
+                nonbot_review_hold_sec=nonbot_hold_sec,
+            )
+        except Exception as exc:
+            _LOGGER.warning("Codex collector poll failed unexpectedly: %s", exc)
+            ctx = None
+
+        raw_streak = getattr(self._codex_collector, "fail_streak", 0)
+        fail_streak = raw_streak if isinstance(raw_streak, int) else 0
+        raw_err = getattr(self._codex_collector, "last_error", "")
+        last_err = raw_err if isinstance(raw_err, str) else ""
+        self.state.codex_collector_ok = fail_streak < 3
+        self.state.codex_last_error = last_err if fail_streak > 0 else ""
+
+        if ctx is None:
+            cur = prev_ctx
+            degraded = False
+            if fail_streak >= 3 and cur.status == "running":
+                self.state.set_codex_context(
+                    replace(cur, status="stale"),
+                    updated_at=self.state.codex_last_updated_at or now_m,
+                )
+                cur = self.state.get_codex_context()
+                degraded = True
+            if self.state.codex_auto_active and cur.status != "running" and prev_was_demoted_bot:
+                self.state.codex_auto_active = False
+                self.state.codex_auto_suppressed = False
+                self._codex_idle_start_at = 0.0
+                active_ov = self.state.get_active_overlay()
+                if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                    self.state.clear_overlay()
+                return True
+            idle_sec = max(0.0, float(self.config.codex_hud.idle_return_sec))
+            idle_base = self._codex_idle_base_time()
+            if (
+                self.state.codex_auto_active
+                and cur.status != "running"
+                and idle_base > 0
+                and (now_m - idle_base) >= idle_sec
+            ):
+                self.state.codex_auto_active = False
+                self.state.codex_auto_suppressed = False
+                self._codex_idle_start_at = 0.0
+                active_ov = self.state.get_active_overlay()
+                if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                    self.state.clear_overlay()
+                return True
+            return degraded
+
+        meaningful_change = (
+            ctx.status == "running"
+            or ctx.conversation_id != prev_ctx.conversation_id
+            or ctx.status != prev_ctx.status
+            or ctx.turn_count != prev_ctx.turn_count
+            or ctx.request_count != prev_ctx.request_count
+            or ctx.used_tokens != prev_ctx.used_tokens
+        )
+        upd_at = now_m if meaningful_change else (self.state.codex_last_updated_at or now_m)
+        self.state.set_codex_context(ctx, updated_at=upd_at)
+        auto_enabled = bool(self.config.ai_hud.auto_switch and self.config.codex_hud.auto_switch)
+        is_demoted_bot = bool(ctx.is_bot and bot_mode != "include")
+        if ctx.status != "running" and (is_demoted_bot or prev_was_demoted_bot):
+            next_auto = False
+            self.state.codex_auto_suppressed = False
+            self._codex_idle_start_at = 0.0
+        else:
+            fast_turn_ok = (
+                (not is_demoted_bot)
+                and bool(ctx.conversation_id)
+                and self._last_codex_conv_id == ctx.conversation_id
+                and ctx.status == "complete"
+                and ctx.turn_count > self._last_codex_turn_count > 0
+            )
+            next_auto = auto_enabled and (
+                ctx.status == "running"
+                or prev_auto
+                or fast_turn_ok
+            )
+        self.state.codex_auto_active = next_auto
+        if not auto_enabled:
+            self.state.codex_auto_suppressed = False
+        elif self.state.codex_auto_suppressed and ctx.status == "running":
+            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
+            on_desk_home = active_page is not None and active_page.type == "desk_home"
+            new_conv = (
+                bool(ctx.conversation_id)
+                and bool(prev_ctx.conversation_id)
+                and ctx.conversation_id != prev_ctx.conversation_id
+            )
+            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
+            reentered_running = prev_ctx.status not in ("running", "stale")
+            if on_desk_home and (reentered_running or new_conv or new_turn):
+                self.state.codex_auto_suppressed = False
+                snap = self.state.return_snapshot
+                if snap is not None and not snap.media_auto_suppressed:
+                    self.state.media_auto_suppressed = False
+                self.state.clear_return_snapshot()
+        self._handle_codex_alerts(ctx, now_mono=now_m)
+
+        idle_sec = max(0.0, float(self.config.codex_hud.idle_return_sec))
+        idle_base = self._codex_idle_base_time()
+        if (
+            self.state.codex_auto_active
+            and ctx.status != "running"
+            and idle_base > 0
+            and (now_m - idle_base) >= idle_sec
+        ):
+            self.state.codex_auto_active = False
+            self.state.codex_auto_suppressed = False
+            self._codex_idle_start_at = 0.0
+            active_ov = self.state.get_active_overlay()
+            if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                self.state.clear_overlay()
+
+        return (
+            self.state.codex_auto_active != prev_auto
+            or self.state.codex_auto_suppressed != prev_suppressed
+            or ctx.conversation_id != prev_ctx.conversation_id
+            or ctx.status != prev_ctx.status
+            or ctx.phase != prev_ctx.phase
+            or ctx.phase_detail != prev_ctx.phase_detail
+            or ctx.used_tokens != prev_ctx.used_tokens
+            or ctx.tool_count != prev_ctx.tool_count
+            or ctx.turn_count != prev_ctx.turn_count
+            or ctx.recent_activity != prev_ctx.recent_activity
+            or (self.state.get_active_overlay() is not prev_overlay)
+        )
 
     def _handle_dsh_alerts(self, ctx: DshContextState, now_mono: float | None = None) -> None:
         now_m = time.monotonic() if now_mono is None else float(now_mono)
@@ -1323,13 +1623,20 @@ class DisplayRuntime:
         with self._ai_lifecycle_lock:
             self.config.ai_hud.enabled = target_enabled
             if not target_enabled:
+                if self._ai_collector is not None and hasattr(self._ai_collector, "close"):
+                    try:
+                        self._ai_collector.close()
+                    except Exception:
+                        pass
                 self.state.clear_ai_context()
                 self.state.ai_auto_active = False
                 self.state.ai_auto_suppressed = False
                 self.state.ai_collector_ok = True
                 self.state.ai_last_error = ""
                 self._clear_notice_by_prefix("ai:")
-                self._clear_auto_trends_if_type(AiTrendsOverlay)
+                active_ov = self.state.get_active_overlay()
+                if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and (active_ov.source or "agy") != "codex":
+                    self.state.clear_overlay()
                 self._ai_idle_start_at = 0.0
                 self._last_ai_conv_id = ""
                 self._last_ai_status = ""
@@ -1352,6 +1659,79 @@ class DisplayRuntime:
                         target=self._ai_context_loop, name="turing-ai-loop", daemon=True
                     )
                     self._ai_thread.start()
+        if self.state.screen_on:
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        self.wake_loop()
+
+    def set_codex_hud_enabled(self, enabled: bool) -> None:
+        """Enable or disable Codex session collection independently without touching AGY/DSH."""
+        target_enabled = bool(enabled)
+        with self._codex_lifecycle_lock:
+            self.config.codex_hud.enabled = target_enabled
+            if not target_enabled:
+                self.state.clear_codex_context()
+                self.state.codex_auto_active = False
+                self.state.codex_auto_suppressed = False
+                self.state.codex_collector_ok = True
+                self.state.codex_last_error = ""
+                self._clear_notice_by_prefix("codex:")
+                active_ov = self.state.get_active_overlay()
+                if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                    self.state.clear_overlay()
+                self._codex_idle_start_at = 0.0
+                self._last_codex_conv_id = ""
+                self._last_codex_status = ""
+                self._last_codex_phase = ""
+                self._last_codex_turn_count = 0
+            elif self.enable_codex_hud:
+                if self._codex_collector is None:
+                    self._codex_collector = CodexContextCollector(self.config.codex_hud)
+                try:
+                    self.poll_codex_context_once(force=True)
+                except Exception as exc:
+                    _LOGGER.warning("Initial Codex poll on enable failed: %s", exc)
+                runtime_alive = self._thread is not None and self._thread.is_alive()
+                with self._ai_lifecycle_lock:
+                    ai_alive = self._ai_thread is not None and self._ai_thread.is_alive()
+                    if runtime_alive and not ai_alive:
+                        self._ai_thread = threading.Thread(
+                            target=self._ai_context_loop, name="turing-ai-loop", daemon=True
+                        )
+                        self._ai_thread.start()
+        if self.state.screen_on:
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+        self._notify_state_listeners()
+        self.wake_loop()
+
+    def set_codex_bot_mode(self, mode: str) -> None:
+        """Update Codex Bot handling mode (`deprioritize`, `ignore`, `include`) live at runtime."""
+        norm = str(mode or "deprioritize").strip().lower()
+        if norm not in ("deprioritize", "ignore", "include"):
+            norm = "deprioritize"
+        with self._codex_lifecycle_lock:
+            self.config.codex_hud.bot_mode = norm
+            if self._codex_collector is not None:
+                self._codex_collector._last_poll_sig = None
+            cur = self.state.get_codex_context()
+            if norm == "ignore" and cur.is_bot:
+                self.state.clear_codex_context()
+                self.state.codex_auto_active = False
+                self.state.codex_auto_suppressed = False
+                self._clear_notice_by_prefix("codex:")
+                active_ov = self.state.get_active_overlay()
+                if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                    self.state.clear_overlay()
+                self._codex_idle_start_at = 0.0
+                self._last_codex_conv_id = ""
+                self._last_codex_status = ""
+                self._last_codex_phase = ""
+                self._last_codex_turn_count = 0
+            if self.config.codex_hud.enabled and self.enable_codex_hud and self._codex_collector is not None:
+                try:
+                    self.poll_codex_context_once(force=True)
+                except Exception as exc:
+                    _LOGGER.warning("Codex poll after bot_mode change failed: %s", exc)
         if self.state.screen_on:
             self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
@@ -1447,6 +1827,7 @@ class DisplayRuntime:
         self.poll_ha_events_once()
         self.poll_media_once()
         self.poll_ai_context_once()
+        self.poll_codex_context_once()
         self.poll_dsh_context_once()
         self._present_thread = threading.Thread(
             target=self._present_loop, name="turing-hw-presenter", daemon=True
@@ -1458,7 +1839,10 @@ class DisplayRuntime:
         if self._media_collector is not None:
             self._media_thread = threading.Thread(target=self._media_loop, name="turing-media-loop", daemon=True)
             self._media_thread.start()
-        if self._ai_collector is not None and self.config.ai_hud.enabled:
+        if (
+            (self._ai_collector is not None and self.config.ai_hud.enabled)
+            or (self._codex_collector is not None and self.config.codex_hud.enabled)
+        ):
             with self._ai_lifecycle_lock:
                 if self._ai_thread is None or not self._ai_thread.is_alive():
                     self._ai_thread = threading.Thread(target=self._ai_context_loop, name="turing-ai-loop", daemon=True)
@@ -1509,6 +1893,11 @@ class DisplayRuntime:
         self._ai_thread = None
         self._dsh_thread = None
         self._present_thread = None
+        if self._ai_collector is not None and hasattr(self._ai_collector, "close"):
+            try:
+                self._ai_collector.close()
+            except Exception:
+                pass
         if self._media_collector is not None and hasattr(self._media_collector, "close"):
             try:
                 self._media_collector.close()
@@ -1535,20 +1924,29 @@ class DisplayRuntime:
     def _ai_context_loop(self) -> None:
         while not self._stop_event.is_set():
             with self._ai_lifecycle_lock:
-                if not self.config.ai_hud.enabled or self._ai_collector is None:
+                agy_on = bool(self.config.ai_hud.enabled and self._ai_collector is not None)
+                codex_on = bool(self.config.codex_hud.enabled and self._codex_collector is not None)
+                if not agy_on and not codex_on:
                     self._ai_thread = None
                     return
             if not self.state.screen_on:
                 self._power_on_event.wait(timeout=30.0)
                 continue
-            if self.poll_ai_context_once():
+            changed = False
+            if agy_on and self.poll_ai_context_once():
+                changed = True
+            if codex_on and self.poll_codex_context_once():
+                changed = True
+            if changed:
                 self.wake_loop()
-            active_interval = max(0.5, float(self.config.ai_hud.poll_interval_sec))
-            sleep_sec = (
-                active_interval
-                if self.state.get_ai_context().status == "running"
-                else max(active_interval, 3.0)
-            )
+            waits: list[float] = []
+            if agy_on:
+                agy_iv = max(0.5, float(self.config.ai_hud.poll_interval_sec))
+                waits.append(agy_iv if self.state.get_ai_context().status == "running" else max(agy_iv, 3.0))
+            if codex_on:
+                cdx_iv = max(0.5, float(self.config.codex_hud.poll_interval_sec))
+                waits.append(cdx_iv if self.state.get_codex_context().status == "running" else max(cdx_iv, 2.0))
+            sleep_sec = min(waits) if waits else 3.0
             self._stop_event.wait(sleep_sec)
 
     def _dsh_context_loop(self) -> None:
@@ -1613,6 +2011,20 @@ class DisplayRuntime:
                     self.state.ai_auto_suppressed = False
                     self._ai_idle_start_at = 0.0
                     self._clear_auto_trends_if_type(AiTrendsOverlay)
+            if self.state.codex_auto_active:
+                cdx_ctx = self.state.get_codex_context()
+                cdx_base = self._codex_idle_base_time()
+                if (
+                    cdx_ctx.status != "running"
+                    and cdx_base > 0
+                    and (t0 - cdx_base) >= self.config.codex_hud.idle_return_sec
+                ):
+                    self.state.codex_auto_active = False
+                    self.state.codex_auto_suppressed = False
+                    self._codex_idle_start_at = 0.0
+                    active_ov = self.state.get_active_overlay()
+                    if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
+                        self.state.clear_overlay()
             if self.state.dsh_auto_active:
                 dsh_ctx = self.state.get_dsh_context()
                 dsh_base = self._dsh_idle_base_time()
@@ -1649,10 +2061,12 @@ class DisplayRuntime:
                 active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
                 hud_src = self.renderer._resolve_active_hud_source(self.state) if active_page.type == "desk_home" else None
                 showing_ai_hud = active_page.type == "ai_hud" or hud_src == "agy"
+                showing_codex_hud = active_page.type == "codex_hud" or hud_src == "codex"
                 showing_dsh_hud = active_page.type == "dsh_hud" or hud_src == "dsh"
                 showing_playing_music = media.is_playing and (
                     active_page.type == "now_playing"
                     or showing_ai_hud
+                    or showing_codex_hud
                     or showing_dsh_hud
                     or (
                         active_page.type == "desk_home"
@@ -1667,6 +2081,9 @@ class DisplayRuntime:
                 if showing_ai_hud and self.state.get_ai_context().status == "running":
                     ai_wait = max(0.2, float(self.config.ai_hud.poll_interval_sec) - elapsed)
                     wait = min(wait, ai_wait)
+                if showing_codex_hud and self.state.get_codex_context().status == "running":
+                    cdx_wait = max(0.2, float(self.config.codex_hud.poll_interval_sec) - elapsed)
+                    wait = min(wait, cdx_wait)
                 if showing_dsh_hud and self.state.get_dsh_context().status == "running":
                     dsh_wait = max(0.2, float(self.config.dsh_hud.poll_interval_sec) - elapsed)
                     wait = min(wait, dsh_wait)
@@ -1684,6 +2101,15 @@ class DisplayRuntime:
                         self.config.ai_hud.idle_return_sec - (time.monotonic() - ai_base),
                     )
                     wait = min(wait, max(0.05, rem_ai + 0.05))
+            if self.state.codex_auto_active:
+                cdx_ctx = self.state.get_codex_context()
+                cdx_base = self._codex_idle_base_time()
+                if cdx_ctx.status != "running" and cdx_base > 0:
+                    rem_cdx = max(
+                        0.0,
+                        self.config.codex_hud.idle_return_sec - (time.monotonic() - cdx_base),
+                    )
+                    wait = min(wait, max(0.05, rem_cdx + 0.05))
             if self.state.dsh_auto_active:
                 dsh_ctx = self.state.get_dsh_context()
                 dsh_base = self._dsh_idle_base_time()
@@ -1799,15 +2225,23 @@ class DisplayRuntime:
         page_cfg = self.renderer._pages_by_id.get(page_id)
         if page_cfg is not None and page_cfg.type == "desk_home":
             self.state.ai_auto_suppressed = False
+            self.state.codex_auto_suppressed = False
             self.state.dsh_auto_suppressed = False
         elif page_cfg is not None and page_cfg.type == "ai_hud":
             self.state.ai_auto_suppressed = False
+            self.state.codex_auto_suppressed = True
+            self.state.dsh_auto_suppressed = True
+        elif page_cfg is not None and page_cfg.type == "codex_hud":
+            self.state.ai_auto_suppressed = True
+            self.state.codex_auto_suppressed = False
             self.state.dsh_auto_suppressed = True
         elif page_cfg is not None and page_cfg.type == "dsh_hud":
             self.state.ai_auto_suppressed = True
+            self.state.codex_auto_suppressed = True
             self.state.dsh_auto_suppressed = False
         else:
             self.state.ai_auto_suppressed = True
+            self.state.codex_auto_suppressed = True
             self.state.dsh_auto_suppressed = True
 
     def _is_cleanly_showing_page(self, page_id: str) -> bool:
@@ -1919,6 +2353,7 @@ class DisplayRuntime:
                 # Force raw desk_home view by temporarily suppressing auto-takeovers
                 self.state.media_auto_suppressed = True
                 self.state.ai_auto_suppressed = True
+                self.state.codex_auto_suppressed = True
                 self.state.dsh_auto_suppressed = True
             else:
                 self.state.media_auto_suppressed = False
@@ -2135,6 +2570,11 @@ class DisplayRuntime:
             self.wake_loop()
         else:
             self._power_on_event.clear()
+            if self._ai_collector is not None and hasattr(self._ai_collector, "close"):
+                try:
+                    self._ai_collector.close()
+                except Exception:
+                    pass
         self._notify_state_listeners()
         return self.state.screen_on
 
@@ -2578,26 +3018,50 @@ class DisplayRuntime:
         _load_and_show()
         return {"ok": True, "action": "shown", "overlay_key": effective_key}
 
-    def show_ai_trends(self, duration_sec: float = 30.0, toggle: bool = True) -> dict[str, object]:
-        """Display Demo 8 AI session health & context growth curve overlay; repeat call toggles off."""
+    def show_ai_trends(
+        self,
+        duration_sec: float = 30.0,
+        toggle: bool = True,
+        *,
+        source: str | None = None,
+    ) -> dict[str, object]:
+        """Display Demo 8 AI/Codex session health & context growth curve overlay; repeat call toggles off."""
         clamped_duration = max(3.0, min(300.0, float(duration_sec)))
         if toggle and isinstance(self.state.get_active_overlay(), AiTrendsOverlay):
             self.clear_overlay()
             return {"ok": True, "action": "cleared"}
 
-        if self._ai_collector is not None:
-            try:
-                self.poll_ai_context_once(force=True)
-            except Exception:
-                pass
+        target_src = str(source or "").strip().lower()
+        if not target_src:
+            active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
+            hud_src = self.renderer._resolve_active_hud_source(self.state) if active_page.type == "desk_home" else None
+            if active_page.type == "codex_hud" or hud_src == "codex":
+                target_src = "codex"
+            else:
+                target_src = "agy"
 
-        ai = self.state.get_ai_context()
+        if target_src == "codex":
+            if self._codex_collector is not None and self.config.codex_hud.enabled:
+                try:
+                    self.poll_codex_context_once(force=True)
+                except Exception:
+                    pass
+            ai = self.state.get_codex_context()
+        else:
+            if self._ai_collector is not None:
+                try:
+                    self.poll_ai_context_once(force=True)
+                except Exception:
+                    pass
+            ai = self.state.get_ai_context()
+
         self._show_ai_trends_from_context(ai, duration_sec=clamped_duration, auto_triggered=False)
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
         return {
             "ok": True,
             "action": "shown",
+            "source": ai.source or target_src,
             "request_count": ai.request_count,
             "turns": len(ai.context_history),
         }
@@ -2627,12 +3091,13 @@ class DisplayRuntime:
         }
 
     def cycle_ai_view(self, duration_sec: float = 30.0) -> dict[str, object]:
-        """Cycle AI views: AI/DSH HUD -> Trends Overlay -> desk_home/now_playing -> AI/DSH HUD."""
+        """Cycle AI views: AGY/Codex/DSH HUD -> Trends Overlay -> desk_home/now_playing -> HUD."""
         active_ov = self.state.get_active_overlay()
         if isinstance(active_ov, (AiTrendsOverlay, DshTrendsOverlay)):
             self.state.clear_overlay()
             self.state.clear_return_snapshot()
             self.state.ai_auto_suppressed = True
+            self.state.codex_auto_suppressed = True
             self.state.dsh_auto_suppressed = True
             self.state.media_auto_suppressed = False
             if "desk_home" in self.state.page_ids:
@@ -2646,6 +3111,7 @@ class DisplayRuntime:
                 "view": view,
                 "active_page_id": self.state.active_page_id,
                 "ai_auto_suppressed": True,
+                "codex_auto_suppressed": True,
                 "dsh_auto_suppressed": True,
             }
 
@@ -2656,6 +3122,7 @@ class DisplayRuntime:
             else None
         )
         showing_dsh_hud = active_ov is None and (active_page.type == "dsh_hud" or hud_src == "dsh")
+        showing_codex_hud = active_ov is None and (active_page.type == "codex_hud" or hud_src == "codex")
         showing_ai_hud = active_ov is None and (active_page.type == "ai_hud" or hud_src == "agy")
         if showing_dsh_hud:
             res = self.show_dsh_trends(duration_sec=duration_sec, toggle=False)
@@ -2665,8 +3132,16 @@ class DisplayRuntime:
                 "step_count": res.get("step_count", 0),
                 "turns": res.get("turns", 0),
             }
+        if showing_codex_hud:
+            res = self.show_ai_trends(duration_sec=duration_sec, toggle=False, source="codex")
+            return {
+                "ok": True,
+                "view": "codex_trends",
+                "request_count": res.get("request_count", 0),
+                "turns": res.get("turns", 0),
+            }
         if showing_ai_hud:
-            res = self.show_ai_trends(duration_sec=duration_sec, toggle=False)
+            res = self.show_ai_trends(duration_sec=duration_sec, toggle=False, source="agy")
             return {
                 "ok": True,
                 "view": "ai_trends",
@@ -2676,7 +3151,8 @@ class DisplayRuntime:
 
         self.state.clear_overlay()
         self.state.clear_return_snapshot()
-        use_dsh = bool(self.config.dsh_hud.enabled and not self.config.ai_hud.enabled)
+        use_codex = bool(self.config.codex_hud.enabled and not self.config.ai_hud.enabled)
+        use_dsh = bool(self.config.dsh_hud.enabled and not self.config.ai_hud.enabled and not self.config.codex_hud.enabled)
         if use_dsh:
             if self._dsh_collector is not None:
                 try:
@@ -2703,6 +3179,33 @@ class DisplayRuntime:
                 "active_page_id": self.state.active_page_id,
                 "dsh_auto_active": True,
                 "dsh_auto_suppressed": False,
+            }
+        if use_codex:
+            if self._codex_collector is not None:
+                try:
+                    self.poll_codex_context_once(force=True)
+                except Exception:
+                    pass
+            self.state.codex_auto_suppressed = False
+            self.state.codex_auto_active = True
+            self._codex_idle_start_at = 0.0
+            self.state.codex_last_updated_at = time.monotonic()
+            if active_page.type != "codex_hud":
+                if self.config.ai_hud.auto_switch and self.config.codex_hud.auto_switch and "desk_home" in self.state.page_ids:
+                    self.state.set_page("desk_home")
+                else:
+                    codex_page = next((p.id for p in self.config.pages if p.type == "codex_hud"), None)
+                    if codex_page is not None:
+                        self.state.set_page(codex_page)
+            self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
+            self._notify_state_listeners()
+            self.wake_loop()
+            return {
+                "ok": True,
+                "view": "codex_hud",
+                "active_page_id": self.state.active_page_id,
+                "codex_auto_active": True,
+                "codex_auto_suppressed": False,
             }
 
         if self._ai_collector is not None:
