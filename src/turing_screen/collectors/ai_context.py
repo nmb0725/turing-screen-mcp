@@ -644,7 +644,9 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
             latest_cache_hit = _safe_float(reqs[-1].get("cacheHitPercent"), None)
 
     latest_tps = _safe_float(tel.get("latestTps"), None)
+    avg_tps = _safe_float(tel.get("tps"), None)
     avg_ttft_ms = _safe_float(tel.get("avgTtftMs"), None)
+    total_cache_read_tokens = max(0, _safe_int(tel.get("cacheReadTokens"), 0))
     thinking_tokens = max(0, _safe_int(tel.get("thinkingTokens"), 0))
     output_tokens = max(0, _safe_int(tel.get("outputTokens"), 0))
     thinking_ratio: float | None = None
@@ -781,6 +783,8 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
         step_count=step_count,
         llm_ms=llm_ms,
         tool_ms=tool_ms,
+        total_cache_read_tokens=total_cache_read_tokens,
+        avg_tps=avg_tps,
     )
 
 

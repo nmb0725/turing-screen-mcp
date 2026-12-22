@@ -249,6 +249,8 @@ class AiContextState:
     step_count: int = 0
     llm_ms: float = 0.0
     tool_ms: float = 0.0
+    total_cache_read_tokens: int = 0
+    avg_tps: float | None = None
 
 
 @dataclass(slots=True)

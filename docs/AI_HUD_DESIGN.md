@@ -15,8 +15,8 @@
 
 | 编号 | 视图名称 | 触发时机 | 核心展示元素 |
 | :--- | :--- | :--- | :--- |
-| **Demo 1** | **A1 · 上下文分布（正常态）** | AI 本轮执行结束（`status != running`）且活跃窗口内 | 顶栏 `AGY` 实心角标 + `仓库 · 分支` + 中性模型胶囊 + `used/max`；Hero 区 `44px` 总占比大字 + 剩余 Token + `latestTps` (`tok/s`) + 缓存命中率 + 状态胶囊（`上下文充裕` / `上下文适中`）+ 多色分段占比条；4 项中文分类明细（对话消息 / 工具与 MCP / 系统与规则 / 技能与插件） |
-| **Demo 2** | **A1 · 高占用 & 缓存骤降预警** | 占用率 `>= context_warn_threshold`（默认 `80%`）或单轮缓存命中 `< cache_warn_threshold`（默认 `40%`，且上下文 `> 20K`） | 总占比数字变琥珀色 + 胶囊变为 `建议压缩`；若单轮缓存骤降，在 Hero 区高亮红色 **`缓存骤降 XX%`** |
+| **Demo 1** | **A1 · 上下文与效率总览（对齐 DSH D2）** | AI 本轮执行结束（`status != running`）且活跃窗口内 | 顶栏 `AGY`/`CDX` 实心角标 + `仓库 · 分支` + 中性模型胶囊 + `N 轮 · M 步/请求`；上卡 4 格 KPI（`上下文` / `缓存命中 ✓` / AGY `输出速度 + TTFT` 或 CDX `请求数 + 压缩/工具次数` / `思考占比 + 总耗时`）；下卡品牌色模型/工具耗时分色条（AGY `#38BDF8`/`#BAE6FD`，CDX `#E2E8F0`/`#64748B`）+ 2×2 四项语义分类明细 |
+| **Demo 2** | **A1 · 高占用 & 缓存骤降预警** | 占用率 `>= context_warn_threshold`（默认 `80%`）或单轮缓存命中 `< cache_warn_threshold`（默认 `40%`，且上下文 `> 20K`） | 高占用时顶边条与上下文数值变琥珀色 + 顶栏 `建议压缩` 胶囊；单轮缓存骤降时顶边条与缓存格标红 **`骤降 XX%`** |
 | **Demo 3** | **A2 · 执行中任务进度（步骤清单）** | `progress.status == "running"` 且有未过期 `tasks`（`not stale`） | 顶栏 `AGY` 角标 + 仓库名 + `N 子代理` / 模型胶囊 + 本轮耗时 `elapsedMs`；总进度条 + 当前 `phase` 提示；4–5 行步骤清单（`✓` 完成降灰 / `◉` 当前高亮行 / `○` 待执行） |
 | **Demo 4** | **A2 · 执行中驾驶舱（最近轨迹与实时阶段）** | `progress.status == "running"` 且无步骤清单或 `stale == true` | 顶部 DSH D1 同款驾驶舱：干净中文阶段名（无 `当前阶段:`/英文括号/`waiting-model`）+ 右侧 `latestTps · phaseElapsedMs`、`第 N 轮 · M 步 · K 工具` + 实时上下文占用（超阈值变琥珀）及模型/工具耗时分色条；下区为去前缀、去重复路径、MCP 提取 `toolSummary`/结构化摘要的紧凑人话轨迹行（过滤 `update_steps`/`exit_plan_mode` 元工具，区分 `recorded` 排队态与 `failed` 错误态），非工具阶段（`thinking`/`streaming`/`waiting`/`retrying`/`subagent`/`background`）底部动态补高亮活跃行与实时跳表 |
 | **Demo 5** | **A3 · 自动告警：等待确认 (`waiting`)** | `progress.phase == "waiting"`（去重触发） | 琥珀色全屏增强通知 Overlay：`Antigravity` 来源胶囊 + `等待确认` Tag（带琥珀底色 `#3A2C10`）+ 已等待时长 + `等待批准: <toolName>` + 命令/仓库摘要，直到离开 `waiting` 状态或超时自动清除 |

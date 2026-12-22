@@ -2593,16 +2593,39 @@ class PageRenderer:
             and ai.cache_hit_percent >= cache_warn_th
         )
 
-        # Upper Hero card matching Screens 1-3 card style
-        hero_y1 = 152 if narrow else 124
-        hero_accent = parse_color(
-            theme.danger if not collector_ok else (theme.warn if is_ctx_warn else brand_hex)
-        )
-        draw_card(draw, (10, 10, width - 10, hero_y1), theme, top_accent_color=hero_accent)
+        # Upper Hero Card (4-KPI cockpit aligned with DSH D2)
+        upper_y1 = 170 if narrow else 118
+        if not collector_ok or cache_drop:
+            hero_accent = parse_color(theme.danger)
+        elif is_ctx_warn:
+            hero_accent = parse_color(theme.warn)
+        else:
+            hero_accent = parse_color(brand_hex)
+        draw_card(draw, (10, 10, width - 10, upper_y1), theme, top_accent_color=hero_accent)
 
         used_str = self._format_tokens_short(ai.used_tokens)
         max_str = self._format_tokens_short(ai.max_tokens) if ai.max_tokens > 0 else "--"
-        right_top = f"{used_str} / {max_str}"
+        if ai.turn_count > 0 and ai.step_count > 0:
+            right_top = f"{ai.turn_count} 轮 · {ai.step_count} 步"
+        elif ai.turn_count > 0 and ai.request_count > 0:
+            right_top = f"{ai.turn_count} 轮 · {ai.request_count} 请求"
+        elif ai.turn_count > 0:
+            right_top = f"{ai.turn_count} 轮"
+        elif ai.max_tokens > 0:
+            right_top = f"{used_str} / {max_str}"
+        else:
+            right_top = used_str
+
+        status_pill: tuple[str, str] | None = None
+        status_pill_solid = False
+        status_pill_bg_hex: str | None = None
+        if not collector_ok:
+            status_pill = ("采集中断", theme.danger_solid)
+            status_pill_solid = True
+        elif is_ctx_warn:
+            status_pill = ("建议压缩", theme.warn)
+            status_pill_bg_hex = theme.warn_bg
+
         other_wait = self._other_hud_waiting_label(state, norm_src)
         self._draw_hud_header_row(
             draw,
@@ -2613,221 +2636,186 @@ class PageRenderer:
             repo_label=ai.repo_label or default_name,
             pill_text=ai.model_badge or "",
             pill_dot_hex=brand_hex,
-            status_pill=None,
+            status_pill=status_pill,
             extra_warn_pill=other_wait,
             right_text=right_top,
             right_color=parse_color(theme.text_muted),
             right_size=14,
+            status_pill_solid=status_pill_solid,
+            status_pill_bg_hex=status_pill_bg_hex,
         )
 
-        # Hero KPI row
-        f_big = get_font(36 if narrow else 44, bold=True)
-        pct_str = f"{ai.used_percent:.1f}%" if ai.used_percent is not None else "—"
-        pct_color = parse_color(
-            theme.warn if is_ctx_warn else (theme.text_primary if ai.used_percent is not None else theme.text_muted)
-        )
-        draw_text_exact(draw, 22, 44 if narrow else 45, pct_str, f_big, pct_color, anchor="lt")
-        bw, _ = text_size(draw, pct_str, f_big)
-
-        if not collector_ok:
-            pill_txt, pill_col, pill_fg = "采集中断", parse_color(theme.danger), (11, 16, 32)
-        elif ai.used_percent is None:
-            pill_txt, pill_col, pill_fg = "容量未知", parse_color("#475569"), (248, 250, 252)
-        elif is_ctx_warn:
-            pill_txt, pill_col, pill_fg = "建议压缩", parse_color(theme.warn), (11, 16, 32)
-        elif ai.used_percent >= 55.0:
-            pill_txt, pill_col, pill_fg = "上下文适中", parse_color(brand_hex), (11, 16, 32)
-        else:
-            pill_txt, pill_col, pill_fg = "上下文充裕", parse_color(theme.ok), (11, 16, 32)
-
-        f_pill = get_font(13 if narrow else 14, bold=True)
-        pw, _ = text_size(draw, pill_txt, f_pill)
-        px1 = width - 22
-        px0 = px1 - (pw + 22)
-        self._draw_inline_pill(
-            draw,
-            px0,
-            66 if narrow else 66,
-            pill_txt,
-            pill_col,
-            font_size=13 if narrow else 14,
-            pad_x=11,
-            height=28,
-            fg_rgb=pill_fg,
-            radius=8,
-        )
-
-        # Metric lines: stacked beside big % on landscape, dedicated info line below KPI row on portrait
-        rem_tok = max(0, ai.max_tokens - ai.used_tokens) if ai.max_tokens > 0 else 0
-        rem_str = self._format_tokens_short(rem_tok) if ai.max_tokens > 0 else "--"
-        tps_part = f" · {ai.latest_tps:.0f}/s" if ai.latest_tps and ai.latest_tps > 0 else ""
-        line1 = f"剩余 {rem_str}{tps_part}"
+        soft_brand = "#CBD5E1" if norm_src == "codex" else "#7DD3FC"
+        ctx_sub = f"{ai.used_percent:.1f}% / {max_str}" if ai.used_percent is not None else "容量未知"
+        ctx_val_col = parse_color(theme.warn if is_ctx_warn else theme.text_primary)
 
         if cache_drop:
-            line2 = f"缓存骤降 {ai.latest_cache_hit_percent:.1f}%"
-            line2_col = parse_color(theme.danger)
+            cache_val = f"骤降 {ai.latest_cache_hit_percent:.0f}%"
+            cache_col = parse_color(theme.danger)
         elif ai.cache_hit_percent is not None:
-            line2 = f"缓存命中 {ai.cache_hit_percent:.1f}%"
-            line2_col = parse_color(theme.ok)
+            cache_val = f"{ai.cache_hit_percent:.1f}%"
+            cache_col = parse_color(theme.text_primary)
         else:
-            line2 = ""
-            line2_col = parse_color(theme.text_muted)
+            cache_val = "--"
+            cache_col = parse_color(theme.text_muted)
+        if ai.total_cache_read_tokens > 0:
+            cache_sub = f"省 {self._format_tokens_short(ai.total_cache_read_tokens)}"
+        elif ai.latest_cache_hit_percent is not None:
+            cache_sub = f"最新 {ai.latest_cache_hit_percent:.0f}%"
+        else:
+            cache_sub = "--"
+
+        if norm_src == "codex":
+            req_val = f"{ai.request_count}" if ai.request_count > 0 else "--"
+            req_sub = f"压缩 {ai.compaction_count} 次" if ai.compaction_count > 0 else f"工具 {ai.tool_count} 次"
+            kpi3 = ("请求数", req_val, req_sub, soft_brand, False, parse_color(theme.text_primary))
+        else:
+            tps = ai.latest_tps if (ai.latest_tps and ai.latest_tps > 0) else ai.avg_tps
+            tps_val = f"{tps:.0f}/s" if tps and tps > 0 else "--"
+            ttft_sub = f"TTFT {ai.avg_ttft_ms / 1000.0:.1f}s" if ai.avg_ttft_ms is not None else "TTFT --"
+            kpi3 = ("输出速度", tps_val, ttft_sub, soft_brand, False, parse_color(theme.text_primary))
+
+        think_val = f"{ai.thinking_ratio_percent:.0f}%" if ai.thinking_ratio_percent is not None else "--"
+        total_ms = ai.llm_ms + ai.tool_ms
+        if total_ms > 0:
+            dur_sub = f"总 {self._format_duration_short(total_ms)}"
+        elif ai.elapsed_ms:
+            dur_sub = f"总 {self._format_elapsed_mmss(ai.elapsed_ms)}"
+        else:
+            dur_sub = "--"
+
+        kpis = [
+            ("上下文", used_str, ctx_sub, brand_hex, False, ctx_val_col),
+            ("缓存命中", cache_val, cache_sub, theme.danger if cache_drop else theme.ok, not cache_drop, cache_col),
+            kpi3,
+            ("思考占比", think_val, dur_sub, soft_brand, False, parse_color(theme.text_primary)),
+        ]
+
+        f_kl = get_font(13, bold=True)
+        f_kv = get_font(20 if narrow else 21, bold=True)
+        f_ks = get_font(13, bold=True)
 
         if narrow:
-            f_mid = get_font(13, bold=True)
-            if line2:
-                l2_w, _ = text_size(draw, line2, f_mid)
-                max_l2_w = min(float(l2_w), float(width - 44) * 0.55)
-                fit_l2 = _truncate_text_to_width(draw, line2, f_mid, max_l2_w)
-                fit_l2_w, _ = text_size(draw, fit_l2, f_mid)
-                max_l1_w = max(40.0, float(width - 44 - fit_l2_w - 10))
-                draw_text_exact(
-                    draw, 22, 102, _truncate_text_to_width(draw, line1, f_mid, max_l1_w), f_mid, parse_color("#CBD5E1"), anchor="lm"
+            cw = (width - 44) // 2
+            for idx, (kl, kv, ks, dot_hex, is_chk, val_col) in enumerate(kpis):
+                ci = idx % 2
+                ri = idx // 2
+                kx = 22 + ci * (cw + 8)
+                ky = 48 + ri * 58
+                self._draw_kpi_label_with_marker(
+                    draw, kx, ky + 7.5, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
                 )
-                draw_text_exact(draw, width - 22, 102, fit_l2, f_mid, line2_col, anchor="rm")
-            else:
-                draw_text_exact(
-                    draw, 22, 102, _truncate_text_to_width(draw, line1, f_mid, float(width - 44)), f_mid, parse_color("#CBD5E1"), anchor="lm"
-                )
-            bar_box = (22, 120, width - 22, 134)
+                draw_text_exact(draw, kx, ky + 27, _truncate_text_to_width(draw, kv, f_kv, float(cw - 4)), f_kv, val_col, anchor="lm")
+                draw_text_exact(draw, kx, ky + 47, _truncate_text_to_width(draw, ks, f_ks, float(cw - 4)), f_ks, parse_color("#CBD5E1"), anchor="lm")
         else:
-            sx = 22 + bw + 14
-            max_mid_w = max(50.0, float(px0 - sx - 10))
-            f_mid = get_font(14, bold=True)
-            if line2:
-                draw_text_exact(draw, sx, 55, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
-                draw_text_exact(draw, sx, 75, _truncate_text_to_width(draw, line2, f_mid, max_mid_w), f_mid, line2_col, anchor="lm")
-            else:
-                draw_text_exact(draw, sx, 65, _truncate_text_to_width(draw, line1, f_mid, max_mid_w), f_mid, parse_color("#CBD5E1"), anchor="lm")
-            bar_box = (22, 97, width - 22, 113)
+            inner_w = width - 44
+            col_w = inner_w // 4
+            for idx, (kl, kv, ks, dot_hex, is_chk, val_col) in enumerate(kpis):
+                kx = 22 + idx * col_w
+                if idx > 0:
+                    draw.line((kx - 6, 47, kx - 6, 105), fill=parse_color("#1D273E"), width=1)
+                self._draw_kpi_label_with_marker(
+                    draw, kx, 54, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
+                )
+                f_kv_fit = f_kv if text_size(draw, kv, f_kv)[0] <= col_w - 10 else get_font(17, bold=True)
+                draw_text_exact(draw, kx, 77, _truncate_text_to_width(draw, kv, f_kv_fit, float(col_w - 8)), f_kv_fit, val_col, anchor="lm")
+                sub_col = parse_color(soft_brand if idx == 0 else "#CBD5E1")
+                draw_text_exact(draw, kx, 99, _truncate_text_to_width(draw, ks, f_ks, float(col_w - 8)), f_ks, sub_col, anchor="lm")
 
         buckets = list(ai.categories[:4])
-        segs = [(float(cat.tokens), parse_color(cat.color)) for cat in buckets]
-        bar_total = float(ai.max_tokens if ai.max_tokens > 0 else max(ai.used_tokens, 1))
-        draw_segmented_bar(
+
+        # Lower Card: Brand-colored LLM vs Tool split bar + 2x2 semantic bucket grid
+        lower_y0 = upper_y1 + 8
+        draw_card(draw, (10, lower_y0, width - 10, bottom_y), theme)
+        pad_top = 13 if (narrow or not show_music) else 10
+        y_lbl = lower_y0 + pad_top + 6
+        y_split = int(y_lbl + 13)
+        split_tool_hex = "#64748B" if norm_src == "codex" else "#BAE6FD"
+        self._draw_dsh_split_time_bar(
             draw,
-            bar_box,
-            segs,
-            total=bar_total,
-            track_color=parse_color(theme.track_bg),
-            gap=4,
-            radius=5,
+            22,
+            width - 22,
+            y_lbl,
+            y_split,
+            8,
+            ai.llm_ms,
+            ai.tool_ms,
+            theme,
+            font_size=13,
+            model_hex=brand_hex,
+            tool_hex=split_tool_hex,
         )
 
-        # Lower Breakdown card
-        card_y0 = 160 if narrow else 132
-        draw_card(draw, (10, card_y0, width - 10, bottom_y), theme)
+        div_y = y_split + (18 if (narrow or not show_music) else 14)
+        draw.line((22, div_y, width - 22, div_y), fill=parse_color("#1D273E"), width=1)
+
         if not buckets:
             draw_centered_text(
                 draw,
                 width / 2,
-                (card_y0 + bottom_y) / 2,
+                (div_y + bottom_y) / 2,
                 "暂无分类明细",
                 get_font(16, bold=True),
                 parse_color(theme.text_muted),
             )
             return img
 
+        f_bname = get_font(15, bold=True)
+        f_bval = get_font(15, bold=True)
         max_tok = max((cat.tokens for cat in buckets), default=1)
-        show_pct = ai.max_tokens > 0
+        grid_top = div_y + (12 if (narrow or not show_music) else 9)
 
         if narrow:
-            f_lbl = get_font(15, bold=True)
-            f_val = get_font(15, bold=True)
-            f_pct = get_font(14, bold=True)
-            avail_h = max(120, bottom_y - card_y0 - 8)
-            row_h = min(74, max(44, avail_h // max(1, len(buckets))))
-            start_y = card_y0 + 4
+            avail_grid = max(120, bottom_y - grid_top - 10)
+            row_h = min(64, max(42, avail_grid // max(1, len(buckets))))
             for idx, cat in enumerate(buckets):
-                y0 = start_y + idx * row_h
-                if idx > 0:
-                    draw.line((22, y0, width - 22, y0), fill=parse_color("#1D273E"), width=1)
+                cy = grid_top + idx * row_h + 13
                 col = parse_color(cat.color)
-                cy1 = y0 + row_h * 0.34
-                draw.ellipse((22, cy1 - 5, 32, cy1 + 5), fill=col)
                 tok_str = self._format_tokens_short(cat.tokens)
-                if show_pct:
-                    draw_text_exact(draw, width - 78, cy1, tok_str, f_val, parse_color(theme.text_primary), anchor="rm")
-                    draw_text_exact(draw, width - 22, cy1, f"{cat.percent:.1f}%", f_pct, parse_color("#CBD5E1"), anchor="rm")
-                    max_lbl_w = max(60.0, float(width - 170))
-                else:
-                    draw_text_exact(draw, width - 22, cy1, tok_str, f_val, parse_color(theme.text_primary), anchor="rm")
-                    max_lbl_w = max(80.0, float(width - 115))
-                fit_lbl = _truncate_text_to_width(draw, cat.label, f_lbl, max_lbl_w)
-                draw_text_exact(draw, 40, cy1, fit_lbl, f_lbl, parse_color(theme.text_primary), anchor="lm")
-
-                y_bar = y0 + row_h * 0.74
-                bar_x0, bar_x1 = 22, width - 22
-                draw.rounded_rectangle((bar_x0, y_bar - 5, bar_x1, y_bar + 5), radius=5, fill=parse_color(theme.track_bg))
-                if cat.tokens > 0:
-                    fill_w = max(8, int((bar_x1 - bar_x0 - 2) * (cat.tokens / max(1.0, float(max_tok)))))
-                    draw.rounded_rectangle(
-                        (bar_x0 + 1, y_bar - 4, min(bar_x1 - 1, bar_x0 + 1 + fill_w), y_bar + 4),
-                        radius=4,
-                        fill=col,
-                    )
-            return img
-
-        if show_music:
-            f_lbl = get_font(15, bold=True)
-            f_val = get_font(15, bold=True)
-            f_pct = get_font(14, bold=True)
-            row_h, start_y = 33, 131
+                tw_tok, _ = text_size(draw, tok_str, f_bval)
+                draw.ellipse((22, cy - 4.5, 31, cy + 4.5), fill=col)
+                max_lbl_w = max(60.0, float(width - 44 - 17 - tw_tok - 6))
+                draw_text_exact(
+                    draw,
+                    39,
+                    cy,
+                    _truncate_text_to_width(draw, cat.label, f_bname, max_lbl_w),
+                    f_bname,
+                    parse_color(theme.text_primary),
+                    anchor="lm",
+                )
+                draw_text_exact(draw, width - 22, cy, tok_str, f_bval, parse_color("#CBD5E1"), anchor="rm")
+                pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
+                draw_progress_bar(draw, (22, int(cy + 14), width - 22, int(cy + 20)), pct_val, col, theme, radius=3)
         else:
-            f_lbl = get_font(17, bold=True)
-            f_val = get_font(17, bold=True)
-            f_pct = get_font(15, bold=True)
-            row_h, start_y = 44, 131
-
-        bar_x0 = 166
-        bar_x1 = max(214, (width - 158) if show_pct else (width - 96))
-        for idx, cat in enumerate(buckets):
-            cy = start_y + idx * row_h + row_h / 2
-            if idx > 0:
-                sep_y = start_y + idx * row_h
-                draw.line((22, sep_y, width - 22, sep_y), fill=parse_color("#1D273E"), width=1)
-            col = parse_color(cat.color)
-            draw.ellipse((22, cy - 5, 32, cy + 5), fill=col)
-            draw_text_exact(draw, 42, cy, cat.label, f_lbl, parse_color(theme.text_primary), anchor="lm")
-
-            draw.rounded_rectangle((bar_x0, cy - 5, bar_x1, cy + 5), radius=5, fill=parse_color(theme.track_bg))
-            if cat.tokens > 0:
-                fill_w = max(8, int((bar_x1 - bar_x0 - 2) * (cat.tokens / max(1.0, float(max_tok)))))
-                draw.rounded_rectangle(
-                    (bar_x0 + 1, cy - 4, min(bar_x1 - 1, bar_x0 + 1 + fill_w), cy + 4),
-                    radius=4,
-                    fill=col,
-                )
-
-            if show_pct:
+            gap_x = 18
+            cell_w = (width - 44 - gap_x) // 2
+            avail_grid = max(68, bottom_y - grid_top - 8)
+            row_h = max(36, avail_grid // 2)
+            for idx, cat in enumerate(buckets):
+                ci = idx % 2
+                ri = idx // 2
+                cx0 = 22 + ci * (cell_w + gap_x)
+                cx1 = cx0 + cell_w
+                cy = grid_top + ri * row_h + 11
+                col = parse_color(cat.color)
+                tok_str = self._format_tokens_short(cat.tokens)
+                tw_tok, _ = text_size(draw, tok_str, f_bval)
+                draw.ellipse((cx0, cy - 4.5, cx0 + 9, cy + 4.5), fill=col)
+                max_lbl_w = max(40.0, float(cell_w - 16 - tw_tok - 6))
                 draw_text_exact(
                     draw,
-                    width - 88,
+                    cx0 + 16,
                     cy,
-                    self._format_tokens_short(cat.tokens),
-                    f_val,
+                    _truncate_text_to_width(draw, cat.label, f_bname, max_lbl_w),
+                    f_bname,
                     parse_color(theme.text_primary),
-                    anchor="rm",
+                    anchor="lm",
                 )
-                draw_text_exact(
-                    draw,
-                    width - 22,
-                    cy,
-                    f"{cat.percent:.1f}%",
-                    f_pct,
-                    parse_color("#CBD5E1"),
-                    anchor="rm",
-                )
-            else:
-                draw_text_exact(
-                    draw,
-                    width - 22,
-                    cy,
-                    self._format_tokens_short(cat.tokens),
-                    f_val,
-                    parse_color(theme.text_primary),
-                    anchor="rm",
-                )
+                draw_text_exact(draw, cx1, cy, tok_str, f_bval, parse_color("#CBD5E1"), anchor="rm")
+                bar_y = int(cy + (14 if show_music else 16))
+                pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
+                draw_progress_bar(draw, (cx0, bar_y, cx1, bar_y + 6), pct_val, col, theme, radius=3)
 
         return img
 
@@ -3765,6 +3753,8 @@ class PageRenderer:
         theme,
         *,
         font_size: int = 13,
+        model_hex: str | None = None,
+        tool_hex: str | None = None,
     ) -> None:
         llm_v = max(0.0, float(llm_ms))
         tool_v = max(0.0, float(tool_ms))
@@ -3779,8 +3769,8 @@ class PageRenderer:
             tool_txt = "工具 --"
 
         f_lbl = get_font(font_size, bold=True)
-        model_col = parse_color(self._DSH_BRAND)
-        tool_col = parse_color(self._DSH_TOOL_TIME)
+        model_col = parse_color(model_hex or self._DSH_BRAND)
+        tool_col = parse_color(tool_hex or self._DSH_TOOL_TIME)
         text_col = parse_color("#E2E8F0")
 
         draw.ellipse((x0, y_label - 3.5, x0 + 7, y_label + 3.5), fill=model_col)

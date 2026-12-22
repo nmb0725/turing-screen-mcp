@@ -2209,3 +2209,149 @@ def test_agy_activity_human_summaries_and_a2_cockpit_rendering():
     assert "当前阶段" not in renderer._format_ai_phase_title(
         AiContextState(phase="tool", phase_detail="pytest -q")
     )
+
+
+def test_a1_d2_aligned_cockpit_for_agy_and_codex():
+    from turing_screen.collectors.codex_context import CodexSessionFolder
+
+    payload = _sample_payload(status="complete", used_tokens=130_000)
+    payload["telemetry"]["cacheReadTokens"] = 1_840_000
+    payload["telemetry"]["tps"] = 194.6
+    payload["telemetry"]["stepCount"] = 42
+    payload["telemetry"]["modelTimeMs"] = 68_400.0
+    payload["telemetry"]["toolTimeMs"] = 14_200.0
+    agy_ctx = parse_session_payload(payload, updated_at=100.0)
+    assert agy_ctx.total_cache_read_tokens == 1_840_000
+    assert agy_ctx.avg_tps == 194.6
+
+    folder = CodexSessionFolder(fallback_id="cdx-cache")
+    folder.feed_record(
+        {
+            "timestamp": "2026-12-22T10:00:00Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "model_context_window": 400_000,
+                    "last_token_usage": {
+                        "input_tokens": 50_000,
+                        "cached_input_tokens": 40_000,
+                        "output_tokens": 2_000,
+                        "total_tokens": 52_000,
+                    },
+                },
+            },
+        }
+    )
+    cdx_snap = folder.build_snapshot()
+    assert cdx_snap.total_cache_read_tokens == 40_000
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.codex_hud.enabled = True
+    cfg.codex_hud.auto_switch = True
+    card_bg = parse_color(cfg.theme.card_bg)
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+    )
+    rt.state.ai_auto_active = True
+    rt.state.codex_auto_active = True
+    now = datetime(2026, 12, 22, 19, 10, 0)
+
+    cdx_full = AiContextState(
+        conversation_id="cdx-1",
+        repo_label="turing-screen-mcp · main",
+        model_badge="GPT-6.2 Sol",
+        used_tokens=118_000,
+        max_tokens=400_000,
+        used_percent=29.5,
+        categories=list(agy_ctx.categories),
+        cache_hit_percent=92.4,
+        latest_cache_hit_percent=94.0,
+        total_cache_read_tokens=980_000,
+        thinking_ratio_percent=18.0,
+        request_count=24,
+        tool_count=15,
+        turn_count=4,
+        compaction_count=1,
+        llm_ms=42_000.0,
+        tool_ms=12_000.0,
+        status="complete",
+        source="codex",
+    )
+
+    for orientation in (Orientation.LANDSCAPE, Orientation.PORTRAIT):
+        cfg.display.orientation = orientation
+        renderer = PageRenderer(cfg)
+        width, height = orientation.dimensions
+        for with_music in (False, True):
+            if with_music:
+                rt.state.set_media(
+                    MediaPlaybackState(
+                        is_playing=True,
+                        title="I Am Me Once More",
+                        artist="Zee Avi",
+                        duration_sec=208.0,
+                        elapsed_sec=80.0,
+                    )
+                )
+            else:
+                rt.state.set_media(MediaPlaybackState())
+
+            # Normal, high-context warn, unknown-capacity, collector-disconnected
+            rt.state.ai_collector_ok = True
+            rt.state.set_ai_context(agy_ctx)
+            im_agy = renderer._render_ai_a1_context(agy_ctx, rt.state, width, height, source="agy")
+            assert im_agy.size == (width, height)
+
+            rt.state.set_codex_context(cdx_full)
+            im_cdx = renderer._render_ai_a1_context(cdx_full, rt.state, width, height, source="codex")
+            assert im_cdx.size == (width, height)
+
+            p_warn = _sample_payload(status="complete", used_tokens=440_000)
+            p_warn["telemetry"]["cacheReadTokens"] = 2_200_000
+            im_warn = renderer._render_ai_a1_context(parse_session_payload(p_warn), rt.state, width, height, source="agy")
+            assert im_warn.size == (width, height)
+
+            p_unk = _sample_payload(status="complete", used_tokens=80_000)
+            p_unk["contextWindow"]["maxTokens"] = None
+            p_unk["contextWindow"]["usedPercent"] = None
+            im_unk = renderer._render_ai_a1_context(parse_session_payload(p_unk), rt.state, width, height, source="agy")
+            assert im_unk.size == (width, height)
+
+            rt.state.ai_collector_ok = False
+            im_err = renderer._render_ai_a1_context(agy_ctx, rt.state, width, height, source="agy")
+            assert im_err.size == (width, height)
+            rt.state.ai_collector_ok = True
+
+            for frame_im in (im_agy, im_cdx, im_warn, im_unk):
+                for cy in (16, 17):
+                    assert all(frame_im.getpixel((cx, cy)) == card_bg for cx in range(22, width - 21))
+            # Solid danger pill ("采集中断") is 24px tall centered at cy=29 (y=17..41), so y=16 stays card_bg
+            assert all(im_err.getpixel((cx, 16)) == card_bg for cx in range(22, width - 21))
+
+            if orientation == Orientation.LANDSCAPE and not with_music:
+                agy_top = {im_agy.getpixel((x, y)) for x in range(10, width - 10) for y in range(10, 166)}
+                assert (56, 189, 248) in agy_top   # #38BDF8 AGY LLM/brand
+                assert (186, 230, 253) in agy_top  # #BAE6FD AGY tool split
+                assert (124, 140, 255) not in agy_top  # zero DSH indigo
+                assert (45, 212, 191) not in agy_top   # zero DSH teal
+
+                cdx_top = {im_cdx.getpixel((x, y)) for x in range(10, width - 10) for y in range(10, 166)}
+                assert (226, 232, 240) in cdx_top  # #E2E8F0 CDX LLM/brand
+                assert (100, 116, 139) in cdx_top  # #64748B CDX tool split
+                assert (56, 189, 248) not in cdx_top   # zero AGY sky blue
+                assert (124, 140, 255) not in cdx_top  # zero DSH indigo
+                assert (45, 212, 191) not in cdx_top   # zero DSH teal
+
+            # Cache drop frame renders cleanly with danger red
+            p_drop = _sample_payload(status="complete", used_tokens=150_000)
+            p_drop["latestRequestCacheHitPercent"] = 12.0
+            im_drop = renderer._render_ai_a1_context(parse_session_payload(p_drop), rt.state, width, height, source="agy")
+            assert im_drop.size == (width, height)

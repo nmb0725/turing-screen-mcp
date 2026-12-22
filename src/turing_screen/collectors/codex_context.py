@@ -976,6 +976,7 @@ class CodexSessionFolder:
             last_event_time_ms=self.last_event_time_ms,
             llm_ms=llm_ms,
             tool_ms=tool_ms,
+            total_cache_read_tokens=self.total_cached_tokens,
         )
 
 
