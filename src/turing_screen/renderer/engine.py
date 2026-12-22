@@ -173,6 +173,9 @@ class PageRenderer:
         if not self.config.ai_hud.auto_switch:
             self._hud_last_source = None
             return None
+        if state.hud_home_dismissed:
+            self._hud_last_source = None
+            return None
         agy_ready = bool(self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed)
         codex_ready = bool(
             self.config.codex_hud.enabled

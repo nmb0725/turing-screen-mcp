@@ -573,6 +573,9 @@ def test_api_sd_ai_cycle_with_and_without_music():
     assert st2["ai_auto_suppressed"] is False
     assert st2["codex_auto_suppressed"] is False
     assert st2["dsh_auto_suppressed"] is False
+    assert st2["hud_home_dismissed"] is True
+    assert st2["ai_auto_active"] is False
+    assert rt.renderer._resolve_active_hud_source(rt.state) is None
 
     # Simulate idle timeout before pressing again: should still jump into ai_hud
     rt.state.ai_auto_active = False
@@ -581,6 +584,7 @@ def test_api_sd_ai_cycle_with_and_without_music():
     st3 = client.get("/api/status").json()
     assert st3["ai_auto_active"] is True
     assert st3["ai_auto_suppressed"] is False
+    assert st3["hud_home_dismissed"] is False
 
     # 2. With music playing: ai_hud (mini bar) -> ai_trends -> now_playing -> ai_hud
     rt.state.set_media(
@@ -1461,6 +1465,11 @@ def test_desk_home_ai_suppression_auto_resets_on_new_run():
     assert rt.state.ai_auto_suppressed is False
     assert rt.state.codex_auto_suppressed is False
     assert rt.state.dsh_auto_suppressed is False
+    assert rt.state.hud_home_dismissed is True
+    # Dismissed HUD slot blocks takeover even when auto_active is re-armed
+    rt.state.ai_auto_active = True
+    assert rt.renderer._resolve_active_hud_source(rt.state) is None
+    rt.state.ai_auto_active = False
 
     # Suppress explicitly (as peek/cycle-exit would previously) to verify auto-reset on new run
     rt.state.ai_auto_suppressed = True
@@ -1492,6 +1501,7 @@ def test_desk_home_ai_suppression_auto_resets_on_new_run():
     mock_ai.poll.return_value = _make_ctx("c1", "running", 4)
     assert rt.poll_ai_context_once(now_mono=30.0) is True
     assert rt.state.ai_auto_suppressed is False
+    assert rt.state.hud_home_dismissed is False
 
     # Direct turn increment while still running also clears suppression
     rt.state.ai_auto_suppressed = True

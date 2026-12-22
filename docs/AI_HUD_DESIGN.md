@@ -47,7 +47,7 @@
    - 倒计时到期或手动清除后，自动恢复到下层的活跃页面（不会丢失 AI 或音乐状态）。
 2. **手动切页抑制（尊重用户意图）**：
    - 若用户通过 Stream Deck / HTTP / MCP 手动切到了非 `desk_home` 页面（如 `night_clock`、`event_feed`、`now_playing`），设置 `ai_auto_suppressed = True` 与 `media_auto_suppressed = True`，自动切页暂停；其中手动停留在 `now_playing` 页时在播放行内轻灰字追加 `· 固定`，仅当 AI 后台运行时最右出现 `● AI` 轻提示，与自动接管模式区分。
-   - 若用户停留在 `desk_home` 下临时抑制了 AI 接管（如通过 `peek/desk_home` 临时查看纯主屏），在 `now_playing` 右侧显示无边框轻字 `● AI 后台` / `● AI 静音`，或在时钟卡底行拼接 `· 临时查看` / `· AI 后台`；通过 `peek/desk_home` 临时查看纯主屏默认在 **30 秒后自动回弹** 恢复原覆盖视图；检测到新一轮 AI 运行（非 `running` 重新进入 `running`、`turnCount` 递增或切换至新的运行中会话）时自动将 `ai_auto_suppressed` 重置为 `False`。`cycle_ai_view`（AI 轮切）退出趋势视图回到主页时，会清空 `ai/codex/dsh/media_auto_suppressed` 全部抑制标志并回到默认主页自动模式，不再残留 `AI 静音` / `AI 后台`。
+   - 若用户停留在 `desk_home` 下临时抑制了 AI 接管（如通过 `peek/desk_home` 临时查看纯主屏），在 `now_playing` 右侧显示无边框轻字 `● AI 后台` / `● AI 静音`，或在时钟卡底行拼接 `· 临时查看` / `· AI 后台`；通过 `peek/desk_home` 临时查看纯主屏默认在 **30 秒后自动回弹** 恢复原覆盖视图；检测到新一轮 AI 运行（非 `running` 重新进入 `running`、`turnCount` 递增或切换至新的运行中会话）时自动将 `ai_auto_suppressed` 重置为 `False`。`cycle_ai_view`（AI 轮切）第三切从趋势视图回到主页时，会清空 `ai/codex/dsh/media_auto_suppressed` 全部抑制标志并把 `ai/codex/dsh_auto_active` 清零、置 `hud_home_dismissed = True`，清掉 `desk_home` 上的 AI HUD 自动接管层，显示纯主屏（不再残留 `AI 静音` / `AI 后台`）；下一次轮切、手动切页或新一轮 AI 运行（同理 `reentered_running / new_turn / new_conv`）会自动恢复 `hud_home_dismissed = False`。
    - 从非 `desk_home` 页面调用 `/api/sd/page/peek/desk_home`（或 `desk_home`）时，直接干净复位回自动托管主页，不再双锁或记录旧页快照；`next_page` / `prev_page` / `set_page` 切页时同样清空 `media_auto_suppressed`。
 3. **`desk_home` 自动接管层**：
    - 若 `ai_hud.enabled` 且 `ai_hud.auto_switch` 且 `state.ai_auto_active`（最近 `idle_return_sec` 内会话有更新或当前处于 `running`）且 `not state.ai_auto_suppressed`：

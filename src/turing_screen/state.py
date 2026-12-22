@@ -616,6 +616,7 @@ class AppState:
         self.dsh_context: DshContextState = DshContextState()
         self.dsh_auto_active: bool = False
         self.dsh_auto_suppressed: bool = False
+        self.hud_home_dismissed: bool = False
         self.dsh_last_updated_at: float = 0.0
         self.dsh_collector_ok: bool = True
         self.dsh_last_error: str = ""
@@ -1125,6 +1126,7 @@ class AppState:
                 "media_auto_suppressed": self.media_auto_suppressed,
                 "ai_auto_active": self.ai_auto_active,
                 "ai_auto_suppressed": self.ai_auto_suppressed,
+                "hud_home_dismissed": self.hud_home_dismissed,
                 "ai_status": self.ai_context.status,
                 "ai_used_percent": round(self.ai_context.used_percent, 1) if self.ai_context.used_percent is not None else None,
                 "ai_model": self.ai_context.model_badge,
