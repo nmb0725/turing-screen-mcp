@@ -39,6 +39,7 @@ from turing_screen.state import (  # noqa: E402
     ChartSeries,
     DshContextState,
     DshJobItem,
+    DshStepItem,
     DshWaitingInfo,
     HomeEvent,
     MediaPlaybackState,
@@ -295,6 +296,11 @@ def _dsh_d1() -> DshContextState:
             AiActivityItem("edit", "renderer/engine.py", "complete", 12.0),
             AiActivityItem("bash", "ruff check src [exit 2]", "failed", 1_240.0),
             AiActivityItem("bash", "pytest -v", "running", 6_000.0),
+        ],
+        recent_steps=[
+            DshStepItem(13, "修改 engine.py", "complete", "complete", 2_100.0, 1),
+            DshStepItem(14, "执行异常 [exit 2]", "failed", "failed", 1_840.0, 1, "[exit 2]"),
+            DshStepItem(15, "执行命令中", "running", "tool", 6_000.0, 1),
         ],
     )
 

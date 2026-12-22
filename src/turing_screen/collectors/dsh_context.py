@@ -21,6 +21,7 @@ from ..state import (
     AiTaskItem,
     DshContextState,
     DshJobItem,
+    DshStepItem,
     DshWaitingInfo,
 )
 
@@ -523,6 +524,17 @@ class _ActivityEntry:
     item: AiActivityItem
 
 
+@dataclass(slots=True)
+class _StepEntry:
+    step: int
+    start_ms: int
+    end_ms: int | None = None
+    status: str = "running"  # running | complete | failed | killed
+    tool_names: list[str] = field(default_factory=list)
+    tool_details: list[str] = field(default_factory=list)
+    failed_tag: str = ""
+
+
 class DshSessionFolder:
     """Incremental state folder for one DSH `session.v4.jsonl(.zstd)` event stream."""
 
@@ -614,6 +626,9 @@ class DshSessionFolder:
         self.settled_job_status_by_call: dict[str, tuple[str, int | None]] = {}
         self.settled_jobs: list[DshJobItem] = []
         self.recent_activity_entries: list[_ActivityEntry] = []
+        self._turn_steps: list[_StepEntry] = []
+        self._active_step_entry: _StepEntry | None = None
+        self._step_by_call_id: dict[str, _StepEntry] = {}
 
         self.active_subagents: int = 0
         self.last_event_seq: int = -1
@@ -802,6 +817,9 @@ class DshSessionFolder:
             self.pending_approvals.clear()
             self.pending_waiting.clear()
             self.settled_job_status_by_call.clear()
+            self._turn_steps.clear()
+            self._active_step_entry = None
+            self._step_by_call_id.clear()
             self.todos = []
             self.open_step_num = 0
             self.open_step_start_ms = None
@@ -828,18 +846,51 @@ class DshSessionFolder:
             self.compaction_since_ms = None
             self.open_step_num = 0
             self.open_step_start_ms = None
+            if self._active_step_entry is not None:
+                if self._active_step_entry.status == "running":
+                    self._active_step_entry.status = "complete"
+                if self._active_step_entry.end_ms is None and ev_time > 0:
+                    self._active_step_entry.end_ms = ev_time
+                self._active_step_entry = None
             return
 
         if ev_type == "step/start":
-            self.open_step_num = _safe_int(data.get("step"), self.open_step_num + 1)
+            step_num = _safe_int(data.get("step"), self.open_step_num + 1)
+            if step_num <= 0:
+                step_num = max(1, len(self._turn_steps) + 1)
+            self.open_step_num = step_num
             self.open_step_start_ms = ev_time if ev_time > 0 else None
             self.is_retrying = False
             self.retry_since_ms = None
+            if (
+                self._active_step_entry is not None
+                and self._active_step_entry.step == step_num
+                and self._active_step_entry.end_ms is None
+            ):
+                if self._active_step_entry.start_ms <= 0 and ev_time > 0:
+                    self._active_step_entry.start_ms = ev_time
+            else:
+                if self._active_step_entry is not None and self._active_step_entry.status == "running":
+                    self._active_step_entry.status = "complete"
+                    if self._active_step_entry.end_ms is None and ev_time > 0:
+                        self._active_step_entry.end_ms = ev_time
+                entry = _StepEntry(step=step_num, start_ms=ev_time)
+                self._turn_steps.append(entry)
+                if len(self._turn_steps) > 8:
+                    self._turn_steps = self._turn_steps[-8:]
+                self._active_step_entry = entry
             return
 
         if ev_type == "step/end":
             self.step_count += 1
             self.open_step_start_ms = None
+            if self._active_step_entry is not None:
+                if ev_time > 0:
+                    self._active_step_entry.end_ms = ev_time
+                if not self.pending_tools:
+                    if self._active_step_entry.status == "running":
+                        self._active_step_entry.status = "complete"
+                    self._active_step_entry = None
             return
 
         if ev_type == "assistant/message":
@@ -858,6 +909,26 @@ class DshSessionFolder:
                 detail=detail,
                 start_ms=ev_time,
             )
+            step_entry = self._active_step_entry
+            if step_entry is None:
+                if self._turn_steps:
+                    step_entry = self._turn_steps[-1]
+                else:
+                    step_entry = _StepEntry(
+                        step=max(1, _safe_int(data.get("step"), self.open_step_num or (self.step_count + 1))),
+                        start_ms=ev_time,
+                    )
+                    self._turn_steps.append(step_entry)
+                    if len(self._turn_steps) > 8:
+                        self._turn_steps = self._turn_steps[-8:]
+                self._active_step_entry = step_entry
+            if step_entry.status == "complete":
+                step_entry.status = "running"
+                step_entry.end_ms = None
+                self._active_step_entry = step_entry
+            step_entry.tool_names.append(tool_name)
+            step_entry.tool_details.append(detail)
+            self._step_by_call_id[key] = step_entry
             if tool_name == "ask_user_question":
                 self.pending_waiting[key] = DshWaitingInfo(
                     kind="question",
@@ -890,11 +961,12 @@ class DshSessionFolder:
             out_content = msg.get("content") if msg else data.get("content")
             self.tool_output_tokens += _estimate_content_tokens(out_content)
             dur_ms: float | None = None
+            act_status = "complete"
+            tag = ""
             if pending is not None:
                 if ev_time > 0 and pending.start_ms > 0 and ev_time >= pending.start_ms:
                     dur_ms = float(ev_time - pending.start_ms)
                     self.tool_ms += dur_ms
-                act_status = "complete"
                 act_detail = pending.detail
                 settled_info = self.settled_job_status_by_call.pop(call_id, None) if call_id else None
                 if settled_info is not None:
@@ -914,6 +986,18 @@ class DshSessionFolder:
                 self.recent_activity_entries.append(_ActivityEntry(call_id=call_id, item=item))
                 if len(self.recent_activity_entries) > 6:
                     self.recent_activity_entries = self.recent_activity_entries[-6:]
+            step_entry = self._step_by_call_id.get(call_id) or self._active_step_entry
+            if step_entry is not None:
+                if act_status in ("failed", "killed"):
+                    step_entry.status = act_status
+                    step_entry.failed_tag = tag
+                if not self.pending_tools and self.open_step_start_ms is None:
+                    if step_entry.status == "running":
+                        step_entry.status = "complete"
+                    if ev_time > 0:
+                        step_entry.end_ms = ev_time
+                    if self._active_step_entry is step_entry:
+                        self._active_step_entry = None
             return
 
         if ev_type == "approval/asked":
@@ -1016,6 +1100,10 @@ class DshSessionFolder:
                         break
                 if not matched:
                     self.settled_job_status_by_call[cid] = (norm_status, exit_code)
+                step_entry = self._step_by_call_id.get(cid)
+                if step_entry is not None:
+                    step_entry.status = norm_status
+                    step_entry.failed_tag = tag
             return
 
         if ev_type == "todo/write":
@@ -1210,6 +1298,171 @@ class DshSessionFolder:
         if self.title:
             return f"第 {cur_step} 步 · {self.title}"
         return f"第 {cur_step} 步 · 理解任务需求"
+
+    @staticmethod
+    def _format_active_tool_summary(tool_name: str, pending_count: int) -> str:
+        if pending_count > 1:
+            return f"执行 {pending_count} 项工具"
+        low = (tool_name or "").strip().lower()
+        if low == "bash":
+            return "执行命令中"
+        if low in ("read", "read_image"):
+            return "研读文件中"
+        if low in ("grep", "glob"):
+            return "检索代码中"
+        if low in ("edit", "write", "apply_patch"):
+            return "修改文件中"
+        if low in ("web_search", "fetch"):
+            return "联网检索中"
+        if low in ("ask_user_question", "exit_plan_mode"):
+            return "等待人工确认"
+        return "执行工具中"
+
+    @staticmethod
+    def _format_completed_step_summary(entry: _StepEntry) -> str:
+        if entry.status == "killed":
+            return f"执行中止 {entry.failed_tag}".strip()
+        if entry.status == "failed":
+            return f"执行异常 {entry.failed_tag}".strip()
+        if not entry.tool_names:
+            return "完成推理"
+
+        def _cat(name: str) -> str:
+            low = (name or "").strip().lower()
+            if low in ("edit", "write", "apply_patch"):
+                return "edit"
+            if low in ("read", "read_image"):
+                return "read"
+            if low in ("grep", "glob"):
+                return "search"
+            if low == "bash":
+                return "cmd"
+            if low in ("web_search", "fetch"):
+                return "web"
+            if low == "skill":
+                return "skill"
+            if low in ("todo_write", "todo/write"):
+                return "todo"
+            if low in ("ask_user_question", "exit_plan_mode"):
+                return "ask"
+            return "tool"
+
+        mapped = [_cat(name) for name in entry.tool_names]
+        n = len(mapped)
+        cats = set(mapped)
+        if n == 1:
+            cat = mapped[0]
+            det = entry.tool_details[0] if entry.tool_details else ""
+            if cat == "edit":
+                if det and len(det) <= 12 and det != "apply_patch":
+                    return f"修改 {det}"
+                return "修改文件"
+            if cat == "read":
+                if det and len(det) <= 12:
+                    return f"研读 {det}"
+                return "研读文件"
+            if cat == "search":
+                return "检索代码"
+            if cat == "cmd":
+                return "执行命令"
+            if cat == "web":
+                return "联网检索"
+            if cat == "skill":
+                return "加载技能"
+            if cat == "todo":
+                return "更新计划"
+            if cat == "ask":
+                return "人工确认"
+            return "调用工具"
+
+        if "edit" in cats:
+            return f"修改代码 ({n} 工具)" if len(cats) > 1 else f"修改文件 ×{n}"
+        if cats == {"cmd"}:
+            return f"执行命令 ×{n}"
+        if cats == {"read"}:
+            return f"研读文件 ×{n}"
+        if cats == {"search"}:
+            return f"检索代码 ×{n}"
+        if cats == {"tool"}:
+            return f"调用工具 ×{n}"
+        return f"执行 {n} 项工具"
+
+    def _build_recent_steps(
+        self,
+        *,
+        phase: str,
+        wall_ms: float,
+        phase_elapsed_ms: float | None,
+    ) -> list[DshStepItem]:
+        items: list[DshStepItem] = []
+        last_pt = list(self.pending_tools.values())[-1] if self.pending_tools else None
+        for entry in self._turn_steps[-6:]:
+            is_open = entry is self._active_step_entry and self.turn_open
+            if is_open:
+                st_status = "running"
+                st_phase = phase or "thinking"
+                dur = (
+                    phase_elapsed_ms
+                    if phase_elapsed_ms is not None
+                    else (max(0.0, wall_ms - entry.start_ms) if entry.start_ms > 0 else None)
+                )
+                if st_phase == "compacting":
+                    summary = "上下文压缩整理中"
+                elif st_phase == "retrying":
+                    summary = self.retry_reason or "上游请求自动重试中"
+                elif st_phase == "waiting":
+                    summary = "等待人工确认"
+                elif st_phase == "tool":
+                    summary = self._format_active_tool_summary(
+                        last_pt.name if last_pt is not None else "",
+                        len(self.pending_tools),
+                    )
+                elif st_phase == "background":
+                    summary = "后台任务运行中"
+                else:
+                    summary = "模型推理决策中"
+            else:
+                st_status = entry.status if entry.status in ("failed", "killed") else "complete"
+                st_phase = st_status
+                dur = (
+                    float(entry.end_ms - entry.start_ms)
+                    if (entry.start_ms > 0 and entry.end_ms is not None and entry.end_ms >= entry.start_ms)
+                    else None
+                )
+                summary = self._format_completed_step_summary(entry)
+            items.append(
+                DshStepItem(
+                    step=entry.step,
+                    summary=summary,
+                    status=st_status,
+                    phase=st_phase,
+                    duration_ms=dur,
+                    tool_count=len(entry.tool_names),
+                    failed_tag=entry.failed_tag,
+                )
+            )
+        if self.turn_open and (self._active_step_entry is None or not any(i.status == "running" for i in items)):
+            if phase == "compacting":
+                items.append(
+                    DshStepItem(
+                        step=0,
+                        summary="上下文压缩整理中",
+                        status="running",
+                        phase="compacting",
+                        duration_ms=phase_elapsed_ms,
+                    )
+                )
+            elif phase == "retrying":
+                items.append(
+                    DshStepItem(
+                        step=max(1, self.open_step_num or self.step_count + 1),
+                        summary=self.retry_reason or "上游请求自动重试中",
+                        status="running",
+                        phase="retrying",
+                        duration_ms=phase_elapsed_ms,
+                    )
+                )
+        return items[-6:]
 
     def _build_categories(self) -> list[AiContextCategory]:
         bucket_specs = (
@@ -1479,6 +1732,11 @@ class DshSessionFolder:
             active_jobs=active_jobs,
             recent_jobs=list(self.settled_jobs[-6:]),
             recent_activity=activities,
+            recent_steps=self._build_recent_steps(
+                phase=phase,
+                wall_ms=wall_ms,
+                phase_elapsed_ms=phase_elapsed_ms,
+            ),
             active_subagents=self.active_subagents,
             last_event_seq=self.last_event_seq,
             last_event_time_ms=self.last_event_time_ms,

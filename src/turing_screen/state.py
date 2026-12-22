@@ -297,6 +297,30 @@ class DshWaitingInfo:
 
 
 @dataclass(slots=True)
+class DshStepItem:
+    """Per-step execution summary tracked inside the current DSH turn."""
+
+    step: int
+    summary: str = ""
+    status: str = "running"  # running | complete | failed | killed
+    phase: str = "thinking"  # thinking | tool | background | waiting | retrying | compacting | complete | failed | killed
+    duration_ms: float | None = None
+    tool_count: int = 0
+    failed_tag: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "step": self.step,
+            "summary": self.summary,
+            "status": self.status,
+            "phase": self.phase,
+            "duration_ms": self.duration_ms,
+            "tool_count": self.tool_count,
+            "failed_tag": self.failed_tag,
+        }
+
+
+@dataclass(slots=True)
 class DshContextState:
     """Standalone snapshot of an active DeepSeek Harness (DSH) session."""
 
@@ -378,6 +402,7 @@ class DshContextState:
     active_jobs: list[DshJobItem] = field(default_factory=list)
     recent_jobs: list[DshJobItem] = field(default_factory=list)
     recent_activity: list[AiActivityItem] = field(default_factory=list)
+    recent_steps: list[DshStepItem] = field(default_factory=list)
     active_subagents: int = 0
     concurrent_running_sessions: int = 0
     concurrent_bot_sessions: int = 0
@@ -470,6 +495,7 @@ class DshContextState:
                 }
                 for a in self.recent_activity
             ],
+            "recent_steps": [s.to_dict() for s in self.recent_steps],
             "active_subagents": self.active_subagents,
             "concurrent_running_sessions": self.concurrent_running_sessions,
             "concurrent_bot_sessions": self.concurrent_bot_sessions,

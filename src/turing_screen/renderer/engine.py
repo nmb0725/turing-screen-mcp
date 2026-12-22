@@ -16,6 +16,7 @@ from ..state import (
     CardOverlay,
     ChartOverlay,
     DshContextState,
+    DshStepItem,
     DshTrendsOverlay,
     ImageOverlay,
     NoticeOverlay,
@@ -4027,55 +4028,120 @@ class PageRenderer:
                 for t in vis_tasks
             ]
         else:
-            vis_acts = list(dsh.recent_activity[-limit:])
-            has_running_act = any((a.status or "").lower() == "running" for a in vis_acts)
-            ph_low = (dsh.phase or "").lower()
-            synthetic_row: tuple[str, str, str, str, bool] | None = None
-            if not has_running_act and dsh.status == "running" and ph_low in ("thinking", "compacting", "retrying"):
+            vis_steps = list(dsh.recent_steps[-limit:])
+            if not vis_steps and dsh.status == "running":
+                step_n = dsh.current_step if dsh.current_step > 0 else max(1, dsh.step_count + 1)
+                ph_low = (dsh.phase or "thinking").lower()
                 if ph_low == "compacting":
-                    s_lbl = "上下文压缩整理中"
-                    s_dur = self._format_duration_short(dsh.phase_elapsed_ms)
-                    s_meta = f"压缩中 {s_dur}" if s_dur else "压缩中"
-                    s_tone = ""
+                    vis_steps = [
+                        DshStepItem(
+                            step=0,
+                            summary="上下文压缩整理中",
+                            status="running",
+                            phase="compacting",
+                            duration_ms=dsh.phase_elapsed_ms,
+                        )
+                    ]
                 elif ph_low == "retrying":
-                    s_lbl = dsh.retry_reason or "上游请求自动重试中"
-                    s_meta = f"重试 #{max(1, dsh.retry_count)}"
-                    s_tone = "warn"
+                    vis_steps = [
+                        DshStepItem(
+                            step=step_n,
+                            summary=dsh.retry_reason or "上游请求自动重试中",
+                            status="running",
+                            phase="retrying",
+                            duration_ms=dsh.phase_elapsed_ms,
+                        )
+                    ]
+                elif ph_low == "tool":
+                    vis_steps = [
+                        DshStepItem(
+                            step=step_n,
+                            summary="执行工具中",
+                            status="running",
+                            phase="tool",
+                            duration_ms=dsh.phase_elapsed_ms,
+                        )
+                    ]
+                elif ph_low == "background":
+                    vis_steps = [
+                        DshStepItem(
+                            step=step_n,
+                            summary="后台任务运行中",
+                            status="running",
+                            phase="background",
+                            duration_ms=dsh.phase_elapsed_ms,
+                        )
+                    ]
+                elif ph_low == "waiting":
+                    vis_steps = [
+                        DshStepItem(
+                            step=step_n,
+                            summary="等待人工确认",
+                            status="running",
+                            phase="waiting",
+                            duration_ms=dsh.phase_elapsed_ms,
+                        )
+                    ]
                 else:
-                    step_n = dsh.current_step if dsh.current_step > 0 else max(1, dsh.step_count + 1)
-                    s_lbl = f"第 {step_n} 步 · 模型推理决策中"
-                    s_dur = self._format_duration_short(dsh.phase_elapsed_ms)
-                    s_meta = f"思考中 {s_dur}" if s_dur else "思考中"
-                    slow_th = max(20_000.0, float(dsh.last_step_llm_ms or 0.0) * 2.5)
-                    s_tone = "slow" if (dsh.phase_elapsed_ms is not None and dsh.phase_elapsed_ms > slow_th) else ""
-                synthetic_row = (s_lbl, "running", s_meta, s_tone, False)
-                if len(vis_acts) >= limit:
-                    vis_acts = list(dsh.recent_activity[-(limit - 1) :]) if limit > 1 else []
+                    vis_steps = [
+                        DshStepItem(
+                            step=step_n,
+                            summary="模型推理决策中",
+                            status="running",
+                            phase="thinking",
+                            duration_ms=dsh.phase_elapsed_ms,
+                        )
+                    ]
 
-            if not vis_acts and synthetic_row is None:
+            if not vis_steps:
                 draw_centered_text(
                     draw,
                     width / 2,
                     (lower_y0 + bottom_y) / 2,
-                    "等待工具调用轨迹…",
+                    "等待执行步骤…",
                     get_font(16, bold=True),
                     parse_color(theme.text_muted),
                 )
                 return img
+
             rows_spec = []
-            for act in vis_acts:
-                st_low = (act.status or "complete").lower()
-                lbl = f"{act.label} · {act.detail}" if act.detail else act.label
+            for st in vis_steps:
+                if st.step > 0 and st.summary:
+                    lbl = f"第 {st.step} 步 · {st.summary}"
+                elif st.step > 0:
+                    lbl = f"第 {st.step} 步"
+                else:
+                    lbl = st.summary or "处理中"
+                st_low = (st.status or "complete").lower()
+                ph_low = (st.phase or "").lower()
+                is_tool_row = st_low == "running" and ph_low in ("tool", "background")
+                meta_tone = ""
                 if st_low == "running":
-                    meta = f"运行中 {self._format_duration_short(act.duration_ms)}" if act.duration_ms else "运行中"
+                    dur_ms = dsh.phase_elapsed_ms if dsh.phase_elapsed_ms is not None else st.duration_ms
+                    dur_s = self._format_duration_short(dur_ms)
+                    if ph_low == "compacting":
+                        meta = f"压缩中 {dur_s}" if dur_s else "压缩中"
+                    elif ph_low == "retrying":
+                        meta = f"重试 #{max(1, dsh.retry_count)}"
+                        meta_tone = "warn"
+                    elif ph_low == "waiting":
+                        meta = f"等待中 {dur_s}" if dur_s else "等待中"
+                        meta_tone = "warn"
+                    elif ph_low == "tool":
+                        meta = f"执行中 {dur_s}" if dur_s else "执行中"
+                    elif ph_low == "background":
+                        meta = f"后台 {dur_s}" if dur_s else "后台"
+                    else:
+                        meta = f"思考中 {dur_s}" if dur_s else "思考中"
+                        slow_th = max(20_000.0, float(dsh.last_step_llm_ms or 0.0) * 2.5)
+                        if dur_ms is not None and dur_ms > slow_th:
+                            meta_tone = "slow"
                 elif st_low in ("failed", "killed"):
-                    dur_s = self._format_duration_short(act.duration_ms)
+                    dur_s = self._format_duration_short(st.duration_ms)
                     meta = dur_s or ("killed" if st_low == "killed" else "失败")
                 else:
-                    meta = self._format_duration_short(act.duration_ms) or "完成"
-                rows_spec.append((lbl, st_low, meta, "", True))
-            if synthetic_row is not None:
-                rows_spec.append(synthetic_row)
+                    meta = self._format_duration_short(st.duration_ms) or "完成"
+                rows_spec.append((lbl, st_low, meta, meta_tone, is_tool_row))
 
         n_rows = max(1, len(rows_spec))
         row_h = min(50, max(40, (avail_h - 10) // max(n_rows, limit)))

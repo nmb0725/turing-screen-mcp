@@ -1610,11 +1610,13 @@ class DisplayRuntime:
             or ctx.phase_detail != prev_ctx.phase_detail
             or ctx.used_tokens != prev_ctx.used_tokens
             or ctx.step_count != prev_ctx.step_count
+            or ctx.current_step != prev_ctx.current_step
             or ctx.tool_count != prev_ctx.tool_count
             or ctx.turn_count != prev_ctx.turn_count
             or ctx.retry_count != prev_ctx.retry_count
             or ctx.waiting != prev_ctx.waiting
             or ctx.active_jobs != prev_ctx.active_jobs
+            or ctx.recent_steps != prev_ctx.recent_steps
             or (self.state.get_active_overlay() is not prev_overlay)
         )
 

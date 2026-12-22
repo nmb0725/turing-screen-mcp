@@ -40,6 +40,7 @@ from turing_screen.state import (
     CardOverlay,
     DshContextState,
     DshJobItem,
+    DshStepItem,
     DshTrendsOverlay,
     DshWaitingInfo,
     MediaPlaybackState,
@@ -1986,5 +1987,287 @@ def test_dsh_collector_directory_fast_gate(tmp_path, monkeypatch):
     snap = collector.poll(now_mono=14.0, now_wall_ms=now_ms + 3000)
     assert scandir_calls > first_calls
     assert snap is not None and snap.session_id == "s-a2"
+
+
+def test_dsh_recent_steps_real_ordering_collapses_bash_and_tracks_failures():
+    folder = DshSessionFolder(encoded_dir="--tmp-steps--")
+    t0 = 1_797_900_000_000
+
+    # Real DSH order: step/start -> assistant/message -> tool/call × 2 -> tool/result -> step/end
+    folder.feed_event({"type": "session", "id": "s-steps", "createdAt": t0, "cwd": "/tmp/steps"})
+    folder.feed_event({"type": "turn/start", "seq": 1, "time": t0 + 10, "data": {"turn": 1}})
+    folder.feed_event({"type": "step/start", "seq": 2, "time": t0 + 20, "data": {"turn": 1, "step": 1}})
+    folder.feed_event(
+        {
+            "type": "assistant/message",
+            "seq": 3,
+            "time": t0 + 1000,
+            "data": {"turn": 1, "step": 1, "usage": {"inputTokens": 10_000}},
+        }
+    )
+    folder.feed_event(
+        {
+            "type": "tool/call",
+            "seq": 4,
+            "time": t0 + 1010,
+            "data": {"callId": "b1", "name": "bash", "arguments": json.dumps({"command": "pytest -q"})},
+        }
+    )
+    mid_tool = folder.build_snapshot(now_wall_ms=t0 + 2010, now_mono=2.0)
+    assert len(mid_tool.recent_steps) == 1
+    assert mid_tool.recent_steps[0].step == 1
+    assert mid_tool.recent_steps[0].status == "running"
+    assert mid_tool.recent_steps[0].phase == "tool"
+    assert mid_tool.recent_steps[0].summary == "执行命令中"
+    assert "bash" not in mid_tool.recent_steps[0].summary.lower()
+
+    folder.feed_event({"type": "tool/result", "seq": 5, "time": t0 + 1500, "data": {"callId": "b1", "content": "ok"}})
+    folder.feed_event(
+        {
+            "type": "tool/call",
+            "seq": 6,
+            "time": t0 + 1510,
+            "data": {"callId": "b2", "name": "bash", "arguments": json.dumps({"command": "git status"})},
+        }
+    )
+    folder.feed_event({"type": "tool/result", "seq": 7, "time": t0 + 1900, "data": {"callId": "b2", "content": "ok"}})
+    folder.feed_event({"type": "step/end", "seq": 8, "time": t0 + 1920, "data": {"turn": 1, "step": 1}})
+
+    # Step 2: retry re-emits step/start with same step number (must NOT duplicate)
+    folder.feed_event({"type": "step/start", "seq": 9, "time": t0 + 2000, "data": {"turn": 1, "step": 2}})
+    folder.feed_event(
+        {
+            "type": "llm/retry",
+            "seq": 10,
+            "time": t0 + 2100,
+            "data": {"retry": 1, "failure": {"message": "Upstream busy"}},
+        }
+    )
+    folder.feed_event({"type": "llm/retry-started", "seq": 11, "time": t0 + 2500, "data": {"retry": 1}})
+    folder.feed_event({"type": "step/start", "seq": 12, "time": t0 + 2500, "data": {"turn": 1, "step": 2}})
+    after_retry = folder.build_snapshot(now_wall_ms=t0 + 3000, now_mono=3.0)
+    assert [s.step for s in after_retry.recent_steps] == [1, 2]
+    assert after_retry.recent_steps[0].status == "complete"
+    assert after_retry.recent_steps[0].summary == "执行命令 ×2"
+    assert after_retry.recent_steps[0].tool_count == 2
+    assert after_retry.recent_steps[0].duration_ms == 1900.0
+    assert "bash" not in after_retry.recent_steps[0].summary.lower()
+    assert after_retry.recent_steps[1].status == "running"
+    assert after_retry.recent_steps[1].phase == "thinking"
+    assert after_retry.recent_steps[1].summary == "模型推理决策中"
+
+    # Step 2 failure: job/settled BEFORE tool/result (exit code 2)
+    folder.feed_event(
+        {
+            "type": "tool/call",
+            "seq": 13,
+            "time": t0 + 3100,
+            "data": {"callId": "b3", "name": "bash", "arguments": json.dumps({"command": "ruff check"})},
+        }
+    )
+    folder.feed_event(
+        {
+            "type": "job/settled",
+            "seq": 14,
+            "time": t0 + 3500,
+            "data": {"jobId": "j3", "kind": "bash", "status": "completed", "detail": "exit code: 2", "toolCall": {"callId": "b3"}},
+        }
+    )
+    folder.feed_event({"type": "tool/result", "seq": 15, "time": t0 + 3510, "data": {"callId": "b3", "content": "err"}})
+    folder.feed_event({"type": "step/end", "seq": 16, "time": t0 + 3520, "data": {"turn": 1, "step": 2}})
+
+    # Step 3 failure: job/settled AFTER tool/result (killed)
+    folder.feed_event({"type": "step/start", "seq": 17, "time": t0 + 3600, "data": {"turn": 1, "step": 3}})
+    folder.feed_event(
+        {
+            "type": "tool/call",
+            "seq": 18,
+            "time": t0 + 3700,
+            "data": {"callId": "b4", "name": "bash", "arguments": json.dumps({"command": "sleep 999"})},
+        }
+    )
+    folder.feed_event({"type": "tool/result", "seq": 19, "time": t0 + 4000, "data": {"callId": "b4", "content": "killed"}})
+    folder.feed_event(
+        {
+            "type": "job/settled",
+            "seq": 20,
+            "time": t0 + 4010,
+            "data": {"jobId": "j4", "kind": "bash", "status": "killed", "detail": "terminated", "toolCall": {"callId": "b4"}},
+        }
+    )
+    folder.feed_event({"type": "step/end", "seq": 21, "time": t0 + 4020, "data": {"turn": 1, "step": 3}})
+
+    # Step 4 edit single file + Step 5 thinking
+    folder.feed_event({"type": "step/start", "seq": 22, "time": t0 + 4100, "data": {"turn": 1, "step": 4}})
+    folder.feed_event(
+        {
+            "type": "tool/call",
+            "seq": 23,
+            "time": t0 + 4200,
+            "data": {"callId": "e1", "name": "edit", "arguments": json.dumps({"path": "src/engine.py"})},
+        }
+    )
+    folder.feed_event({"type": "tool/result", "seq": 24, "time": t0 + 4250, "data": {"callId": "e1", "content": "ok"}})
+    folder.feed_event({"type": "step/end", "seq": 25, "time": t0 + 4260, "data": {"turn": 1, "step": 4}})
+    folder.feed_event({"type": "step/start", "seq": 26, "time": t0 + 4300, "data": {"turn": 1, "step": 5}})
+
+    snap = folder.build_snapshot(now_wall_ms=t0 + 4800, now_mono=5.0)
+    assert [s.step for s in snap.recent_steps] == [1, 2, 3, 4, 5]
+    assert snap.recent_steps[1].status == "failed"
+    assert snap.recent_steps[1].failed_tag == "[exit 2]"
+    assert snap.recent_steps[1].summary == "执行异常 [exit 2]"
+    assert snap.recent_steps[2].status == "killed"
+    assert snap.recent_steps[2].failed_tag == "[killed]"
+    assert snap.recent_steps[2].summary == "执行中止 [killed]"
+    assert snap.recent_steps[3].summary == "修改 engine.py"
+    assert snap.recent_steps[4].status == "running"
+    assert snap.recent_steps[4].summary == "模型推理决策中"
+    assert len(snap.to_dict()["recent_steps"]) == 5
+
+    # Next turn clears previous turn's steps
+    folder.feed_event({"type": "turn/start", "seq": 27, "time": t0 + 5000, "data": {"turn": 2}})
+    assert folder.build_snapshot(now_wall_ms=t0 + 5100, now_mono=6.0).recent_steps == []
+
+
+def test_dsh_d1_renders_step_only_rows_across_orientations_and_music():
+    steps_tool = [
+        DshStepItem(12, "研读 engine.py", "complete", "complete", 900.0, 1),
+        DshStepItem(13, "执行异常 [exit 2]", "failed", "failed", 1500.0, 1, "[exit 2]"),
+        DshStepItem(14, "执行命令中", "running", "tool", 4200.0, 1),
+    ]
+    steps_think = [
+        DshStepItem(13, "执行命令 ×2", "complete", "complete", 2100.0, 2),
+        DshStepItem(14, "模型推理决策中", "running", "thinking", 5000.0, 0),
+    ]
+    danger_bg = parse_color("#3A1A20")
+    danger_fg = parse_color("#F87171")
+    info_blue = parse_color("#38BDF8")
+    brand_rgb = parse_color("#7C8CFF")
+
+    for orient, exp_size in ((Orientation.LANDSCAPE, (480, 320)), (Orientation.PORTRAIT, (320, 480))):
+        for with_music in (False, True):
+            cfg = load_config(DEFAULT_CONFIG_PATH)
+            cfg.display.orientation = orient
+            cfg.dsh_hud.enabled = True
+            cfg.pages.append(PageConfig(id="dsh_hud", title="DSH", type="dsh_hud"))
+            renderer = PageRenderer(cfg)
+            rt = DisplayRuntime(
+                config=cfg,
+                enable_hardware=False,
+                enable_mqtt=False,
+                enable_ha_api=False,
+                enable_media=False,
+                enable_ai_hud=False,
+                enable_dsh_hud=False,
+                enable_sleep_sync=False,
+            )
+            rt.state.set_page("dsh_hud")
+            if with_music:
+                rt.state.set_media(
+                    MediaPlaybackState(
+                        is_playing=True,
+                        title="Test Track",
+                        artist="Demo",
+                        duration_sec=180.0,
+                        elapsed_sec=30.0,
+                    )
+                )
+            else:
+                rt.state.set_media(MediaPlaybackState(is_playing=False))
+
+            # Active tool step shows info-blue #38BDF8; failed step shows #3A1A20 bg & #F87171 fg
+            rt.state.set_dsh_context(
+                DshContextState(
+                    session_id="s-step-tool",
+                    repo_label="turing-screen-mcp · main",
+                    model_badge="DS Flash",
+                    turn_count=1,
+                    step_count=13,
+                    current_step=14,
+                    tool_count=4,
+                    used_tokens=40_000,
+                    max_tokens=1_048_576,
+                    used_percent=3.8,
+                    elapsed_ms=25_000.0,
+                    phase_elapsed_ms=4_200.0,
+                    status="running",
+                    phase="tool",
+                    phase_detail="bash · pytest -v",
+                    recent_steps=steps_tool,
+                )
+            )
+            im_tool = renderer.render(rt.state)
+            assert im_tool.size == exp_size
+            lower_y1 = exp_size[1] - 54 if with_music else exp_size[1] - 10
+            lower_px = [
+                im_tool.getpixel((x, y))
+                for x in range(20, exp_size[0] - 20, 4)
+                for y in range(120, lower_y1 - 4, 3)
+            ]
+            assert info_blue in lower_px
+            assert danger_bg in lower_px
+            assert danger_fg in lower_px
+
+            # Active thinking step uses indigo #7C8CFF without tool info-blue #38BDF8
+            rt.state.set_dsh_context(
+                DshContextState(
+                    session_id="s-step-think",
+                    repo_label="turing-screen-mcp · main",
+                    model_badge="DS Flash",
+                    turn_count=1,
+                    step_count=13,
+                    current_step=14,
+                    tool_count=2,
+                    used_tokens=40_000,
+                    max_tokens=1_048_576,
+                    used_percent=3.8,
+                    elapsed_ms=30_000.0,
+                    phase_elapsed_ms=5_000.0,
+                    status="running",
+                    phase="thinking",
+                    phase_detail="第 14 步 · 分析命令结果",
+                    recent_steps=steps_think,
+                )
+            )
+            im_think = renderer.render(rt.state)
+            assert im_think.size == exp_size
+            lower_px_th = [
+                im_think.getpixel((x, y))
+                for x in range(20, exp_size[0] - 20, 4)
+                for y in range(120, lower_y1 - 4, 3)
+            ]
+            assert brand_rgb in lower_px_th
+            assert info_blue not in lower_px_th
+
+            # Todo tasks still override step list in lower card
+            rt.state.set_dsh_context(
+                DshContextState(
+                    session_id="s-step-todo",
+                    repo_label="turing-screen-mcp · main",
+                    model_badge="DS Flash",
+                    used_tokens=40_000,
+                    max_tokens=1_048_576,
+                    used_percent=3.8,
+                    status="running",
+                    phase="thinking",
+                    tasks=[
+                        AiTaskItem("1. 编写步骤聚合", "complete"),
+                        AiTaskItem("2. 回归测试", "running"),
+                    ],
+                    completed=1,
+                    total=2,
+                    percent=50.0,
+                    recent_steps=steps_tool,
+                )
+            )
+            im_todo = renderer.render(rt.state)
+            assert im_todo.size == exp_size
+            lower_px_td = [
+                im_todo.getpixel((x, y))
+                for x in range(20, exp_size[0] - 20, 4)
+                for y in range(120, lower_y1 - 4, 3)
+            ]
+            assert danger_bg not in lower_px_td
+            assert info_blue not in lower_px_td
 
 
