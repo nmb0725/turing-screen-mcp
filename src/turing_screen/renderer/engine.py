@@ -2913,10 +2913,10 @@ class PageRenderer:
             st = (item.status or "pending").lower()
             if st == "running":
                 draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color("#1E293B"))
-                draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(theme.accent))
+                draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(brand_hex))
                 lcol, rcol, lfont, right_txt = (
                     parse_color(theme.text_primary),
-                    parse_color(theme.accent),
+                    parse_color(brand_hex),
                     f_step_b,
                     "进行中",
                 )
@@ -2961,11 +2961,13 @@ class PageRenderer:
         phase = (ai.phase or "").lower()
         detail = (ai.phase_detail or "").strip()
         if phase == "tool" and detail:
-            return f"跑工具: {detail}"
+            if detail.startswith(("研读", "修改", "检索", "联网", "执行", "运行", "读取", "调用")):
+                return detail
+            return f"执行: {detail}"
         if phase == "subagent" and detail:
             return f"子代理: {detail}"
         if phase == "thinking":
-            return "深度思考中"
+            return "等待模型响应" if detail == "waiting-model" else "深度思考中"
         if phase == "streaming":
             return "输出回复中"
         if phase == "background":
@@ -2977,17 +2979,64 @@ class PageRenderer:
         return detail
 
     @staticmethod
-    def _format_phase_banner_title(phase: str) -> str:
-        labels = {
-            "tool": "当前阶段: 执行工具 (tool)",
-            "thinking": "当前阶段: 深度思考 (thinking)",
-            "streaming": "当前阶段: 生成回复 (streaming)",
-            "subagent": "当前阶段: 子代理协作 (subagent)",
-            "background": "当前阶段: 后台任务 (background)",
-            "waiting": "当前阶段: 等待确认 (waiting)",
-            "retrying": "当前阶段: 异常重试 (retrying)",
-        }
-        return labels.get((phase or "").lower(), f"当前阶段: {phase or 'running'}")
+    def _format_ai_phase_title(ai: AiContextState, *, source: str = "agy") -> str:
+        ph = (ai.phase or "").lower()
+        det = (ai.phase_detail or "").strip()
+        if ph == "tool":
+            if det.startswith(("研读", "修改", "检索", "联网", "执行", "运行", "读取", "更新", "调用", "协作", "子代理")):
+                return det
+            return f"执行中 · {det}" if det else "执行工具中"
+        if ph == "thinking":
+            if det == "waiting-model":
+                return "等待模型响应"
+            if det and det != "thinking":
+                return f"深度思考 · {det}"
+            return f"深度思考 · {ai.task_title}" if ai.task_title else "深度思考中"
+        if ph == "streaming":
+            return f"生成回复 · {ai.task_title}" if ai.task_title else "生成回复中"
+        if ph == "subagent":
+            if ai.active_subagents > 1:
+                return f"子代理协作 ({ai.active_subagents} 个)"
+            if det and not det.isdigit():
+                return f"子代理 · {det}"
+            return "子代理协作中"
+        if ph == "background":
+            return "后台任务运行中"
+        if ph == "waiting":
+            return f"等待确认 · {det}" if det else "等待人工确认"
+        if ph == "retrying":
+            if ai.retry_reason_zh:
+                return f"异常重试 · {ai.retry_reason_zh}"
+            return f"异常重试 #{ai.retry_count}" if ai.retry_count else "上游异常重试中"
+        return ai.task_title or "正在处理当前会话"
+
+    @staticmethod
+    def _draw_ai_activity_icon(
+        draw: ImageDraw.ImageDraw,
+        cx: float,
+        cy: float,
+        status: str,
+        *,
+        running_hex: str,
+        theme,
+    ) -> None:
+        st = (status or "pending").lower()
+        if st == "running":
+            col = parse_color(running_hex)
+            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
+            draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=col)
+        elif st in ("complete", "done"):
+            col = parse_color("#64748B")
+            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
+            draw.line([(cx - 3.5, cy), (cx - 1.0, cy + 2.8), (cx + 4.0, cy - 2.6)], fill=col, width=2)
+        elif st in ("failed", "error", "killed"):
+            col = parse_color(theme.danger)
+            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=parse_color(theme.danger_bg), outline=col, width=2)
+            draw.line([(cx - 3, cy - 3), (cx + 3, cy + 3)], fill=col, width=2)
+            draw.line([(cx + 3, cy - 3), (cx - 3, cy + 3)], fill=col, width=2)
+        else:
+            col = parse_color("#475569")
+            draw.ellipse((cx - 6.5, cy - 6.5, cx + 6.5, cy + 6.5), outline=col, width=2)
 
     def _render_ai_a2_activity(
         self,
@@ -3006,6 +3055,7 @@ class PageRenderer:
 
         show_music = self._draw_optional_mini_music_bar(draw, state, width, height)
         bottom_y = height - 54 if show_music else height - 10
+        narrow = width < 430
 
         elapsed_txt = self._format_elapsed_mmss(ai.elapsed_ms)
         subagent_txt = f"{ai.active_subagents} 子代理" if ai.active_subagents > 0 else None
@@ -3015,8 +3065,9 @@ class PageRenderer:
         repo_only = (ai.repo_label or default_name).split(" · ")[0].strip() or default_name
         other_wait = self._other_hud_waiting_label(state, norm_src)
 
-        # Upper Phase Hero Card (10, 10, width - 10, 98)
-        draw_card(draw, (10, 10, width - 10, 98), theme, top_accent_color=parse_color(brand_hex))
+        # Upper Cockpit Hero Card matching DSH D1
+        upper_y1 = 120 if narrow else 106
+        draw_card(draw, (10, 10, width - 10, upper_y1), theme, top_accent_color=parse_color(brand_hex))
         self._draw_hud_header_row(
             draw,
             cy=29,
@@ -3034,77 +3085,252 @@ class PageRenderer:
             subagent_pill=subagent_txt,
         )
 
-        phase_title = self._format_phase_banner_title(ai.phase)
-        f_phase = get_font(18, bold=True)
-        pe_w = 0
+        phase_title = self._format_ai_phase_title(ai, source=norm_src)
+        right_parts: list[str] = []
+        if ai.latest_tps and ai.latest_tps > 0:
+            right_parts.append(f"{ai.latest_tps:.0f}/s")
         if ai.phase_elapsed_ms is not None:
-            pe_txt = f"本阶段 {self._format_duration_short(ai.phase_elapsed_ms)}"
-            pe_w = text_size(draw, pe_txt, get_font(14, bold=True))[0] + 10
-            draw_text_exact(draw, width - 22, 55, pe_txt, get_font(14, bold=True), parse_color(brand_hex), anchor="rm")
-        fit_phase = _truncate_text_to_width(draw, phase_title, f_phase, max(80.0, float(width - 44 - pe_w)))
-        draw_text_exact(draw, 22, 55, fit_phase, f_phase, parse_color(theme.text_primary), anchor="lm")
+            right_parts.append(self._format_duration_short(ai.phase_elapsed_ms))
+        phase_right = " · ".join(p for p in right_parts if p)
 
-        detail_txt = ai.phase_detail or ai.task_title or "正在处理当前会话请求"
-        fit_det = _truncate_text_to_width(draw, detail_txt, get_font(14, bold=False), float(width - 44))
-        draw_text_exact(draw, 22, 79, fit_det, get_font(14, bold=False), parse_color("#CBD5E1"), anchor="lm")
+        f_phase = get_font(17 if narrow else 18, bold=True)
+        f_pr = get_font(14, bold=True)
+        pr_w = text_size(draw, phase_right, f_pr)[0] if phase_right else 0
+        max_ph_w = max(80.0, float((width - 22) - 22 - (pr_w + 10 if pr_w else 0)))
+        draw_text_exact(
+            draw,
+            22,
+            58,
+            _truncate_text_to_width(draw, phase_title, f_phase, max_ph_w),
+            f_phase,
+            parse_color(theme.text_primary),
+            anchor="lm",
+        )
+        if phase_right:
+            pr_col = parse_color("#CBD5E1" if norm_src == "codex" else "#7DD3FC")
+            draw_text_exact(draw, width - 22, 58, phase_right, f_pr, pr_col, anchor="rm")
 
-        # Lower Recent Activity Card (10, 106, width - 10, bottom_y)
-        draw_card(draw, (10, 106, width - 10, bottom_y), theme)
-        acts = list(ai.recent_activity[-4:])
-        if not acts:
+        has_split_bar = (ai.llm_ms + ai.tool_ms) > 0
+        meta_y = 83 if has_split_bar else 85
+        f_meta = get_font(13, bold=True)
+
+        left_parts: list[str] = []
+        if ai.turn_count > 0:
+            left_parts.append(f"第 {ai.turn_count} 轮")
+        if ai.step_count > 0 and not narrow:
+            left_parts.append(f"{ai.step_count} 步")
+        if ai.tool_count > 0 or ai.turn_count > 0:
+            left_parts.append(f"{ai.tool_count} 工具")
+        left_meta = " · ".join(left_parts) if left_parts else (ai.task_title or "会话运行中")
+
+        ctx_cfg = self.config.codex_hud if norm_src == "codex" else self.config.ai_hud
+        ctx_warn_th = float(ctx_cfg.context_warn_threshold)
+        if ai.used_tokens > 0:
+            used_str = self._format_tokens_short(ai.used_tokens)
+            pct_str = f"{ai.used_percent:.1f}%" if ai.used_percent is not None else "--"
+            right_meta = f"{used_str} ({pct_str})"
+            rm_col = parse_color(
+                theme.warn if (ai.used_percent is not None and ai.used_percent >= ctx_warn_th) else "#CBD5E1"
+            )
+        elif ai.request_count > 0:
+            right_meta = f"{ai.request_count} 请求"
+            rm_col = parse_color("#CBD5E1")
+        else:
+            right_meta = ""
+            rm_col = parse_color("#CBD5E1")
+
+        rm_w = text_size(draw, right_meta, f_meta)[0] if right_meta else 0
+        if right_meta:
+            draw_text_exact(draw, width - 22, meta_y, right_meta, f_meta, rm_col, anchor="rm")
+        max_lm_w = max(60.0, float(width - 44 - (rm_w + 8 if rm_w else 0)))
+        draw_text_exact(
+            draw,
+            22,
+            meta_y,
+            _truncate_text_to_width(draw, left_meta, f_meta, max_lm_w),
+            f_meta,
+            parse_color(theme.text_muted),
+            anchor="lm",
+        )
+        if has_split_bar:
+            bar_y0 = upper_y1 - 9
+            tool_bar_hex = "#64748B" if norm_src == "codex" else "#BAE6FD"
+            draw_segmented_bar(
+                draw,
+                (22, bar_y0, width - 22, bar_y0 + 4),
+                [
+                    (max(0.0, float(ai.llm_ms)), parse_color(brand_hex)),
+                    (max(0.0, float(ai.tool_ms)), parse_color(tool_bar_hex)),
+                ],
+                total=max(1.0, float(ai.llm_ms + ai.tool_ms)),
+                track_color=parse_color(theme.track_bg),
+                gap=2,
+                radius=2,
+            )
+
+        # Lower Activity Card matching DSH D1 rhythm
+        lower_y0 = upper_y1 + 8
+        draw_card(draw, (10, lower_y0, width - 10, bottom_y), theme)
+        avail_h = max(80, bottom_y - lower_y0)
+        limit = (5 if show_music else 6) if narrow else (3 if show_music else 4)
+
+        acts = list(ai.recent_activity)
+        if len(acts) > limit:
+            last_run_idx = next(
+                (i for i in range(len(acts) - 1, -1, -1) if (acts[i].status or "").lower() == "running"),
+                -1,
+            )
+            if 0 <= last_run_idx < len(acts) - limit:
+                start_idx = max(0, min(last_run_idx, len(acts) - limit))
+                vis_acts = acts[start_idx : start_idx + limit]
+            else:
+                vis_acts = acts[-limit:]
+        else:
+            vis_acts = acts[-limit:]
+
+        has_running_act = any((a.status or "").lower() == "running" for a in vis_acts)
+        rows_spec: list[tuple[str, str, str, str, str, bool]] = []
+        for act in vis_acts:
+            raw_st = (act.status or "complete").lower()
+            if raw_st == "running":
+                dur_ms = act.duration_ms if act.duration_ms is not None else ai.phase_elapsed_ms
+                dur_s = self._format_duration_short(dur_ms)
+                meta = f"执行中 {dur_s}" if dur_s else "执行中"
+                rows_spec.append((act.label, act.detail, "running", meta, "", True))
+            elif raw_st in ("failed", "error", "killed"):
+                dur_s = self._format_duration_short(act.duration_ms)
+                meta = dur_s or ("已中止" if raw_st == "killed" else "失败")
+                rows_spec.append((act.label, act.detail, "failed", meta, "warn", False))
+            elif raw_st == "recorded":
+                dur_s = self._format_duration_short(act.duration_ms)
+                if dur_s:
+                    rows_spec.append((act.label, act.detail, "complete", dur_s, "", False))
+                else:
+                    rows_spec.append((act.label, act.detail, "pending", "排队中", "", False))
+            else:
+                dur_s = self._format_duration_short(act.duration_ms) or "完成"
+                rows_spec.append((act.label, act.detail, "complete", dur_s, "", False))
+
+        if ai.status == "running" and not has_running_act:
+            if limit > 1:
+                rows_spec = rows_spec[-(limit - 1) :]
+            else:
+                rows_spec = []
+            ph_low = (ai.phase or "").lower()
+            det = (ai.phase_detail or "").strip()
+            dur_s = self._format_duration_short(ai.phase_elapsed_ms)
+            meta_tone = ""
+            is_tool_row = False
+            if ph_low == "thinking":
+                if det == "waiting-model":
+                    lbl = "等待模型响应"
+                    meta = f"等待中 {dur_s}" if dur_s else "等待中"
+                else:
+                    lbl = "深度思考中"
+                    meta = f"思考中 {dur_s}" if dur_s else "思考中"
+                if ai.phase_elapsed_ms is not None and ai.phase_elapsed_ms > 25_000.0:
+                    meta_tone = "slow"
+            elif ph_low == "streaming":
+                lbl = "生成回复中"
+                meta = f"输出中 {dur_s}" if dur_s else "输出中"
+            elif ph_low == "waiting":
+                lbl = f"等待确认 · {det}" if det else "等待人工确认"
+                meta = f"等待中 {dur_s}" if dur_s else "等待中"
+                meta_tone = "warn"
+            elif ph_low == "retrying":
+                lbl = ai.retry_reason_zh or "上游请求自动重试中"
+                meta = f"重试 #{max(1, ai.retry_count)}"
+                meta_tone = "warn"
+            elif ph_low == "subagent":
+                if ai.active_subagents > 1:
+                    lbl = f"子代理协作 ({ai.active_subagents} 个)"
+                elif det and not det.isdigit():
+                    lbl = f"子代理 · {det}"
+                else:
+                    lbl = "子代理协作中"
+                meta = f"协作中 {dur_s}" if dur_s else "协作中"
+                is_tool_row = True
+            elif ph_low == "background":
+                lbl = "后台任务运行中"
+                meta = f"后台 {dur_s}" if dur_s else "后台"
+                is_tool_row = True
+            elif ph_low == "tool":
+                lbl = det or "执行工具中"
+                meta = f"执行中 {dur_s}" if dur_s else "执行中"
+                is_tool_row = True
+            else:
+                lbl = ai.task_title or "处理请求中"
+                meta = f"处理中 {dur_s}" if dur_s else "处理中"
+            rows_spec.append((lbl, "", "running", meta, meta_tone, is_tool_row))
+
+        if not rows_spec:
             draw_centered_text(
                 draw,
                 width / 2,
-                (106 + bottom_y) / 2,
-                "等待工具调用轨迹…",
+                (lower_y0 + bottom_y) / 2,
+                "等待执行轨迹…",
                 get_font(16, bold=True),
                 parse_color(theme.text_muted),
             )
             return img
 
-        if show_music:
-            f_row = get_font(15, bold=False)
-            f_row_b = get_font(15, bold=True)
-            f_meta = get_font(14, bold=True)
-            row_h, sy = 38, 110
-        else:
-            f_row = get_font(17, bold=False)
-            f_row_b = get_font(17, bold=True)
-            f_meta = get_font(15, bold=True)
-            row_h, sy = 49, 110
+        f_row = get_font(15, bold=False)
+        f_row_b = get_font(15, bold=True)
+        f_rmeta = get_font(14, bold=True)
+        n_rows = max(1, len(rows_spec))
+        row_h = min(50, max(40, (avail_h - 10) // max(n_rows, limit)))
+        sy = lower_y0 + max(6, (avail_h - n_rows * row_h) // 2)
 
-        for idx, act in enumerate(acts):
+        for idx, (lbl, det, st_low, meta, meta_tone, is_tool_row) in enumerate(rows_spec):
             y0 = sy + idx * row_h
-            y1 = y0 + row_h - 4
+            y1 = y0 + row_h - 3
             cy = (y0 + y1) / 2
-            st = (act.status or "complete").lower()
-            if st == "running":
-                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color("#1E293B"))
-                draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(theme.accent))
-                lcol, rcol, lf = parse_color(theme.text_primary), parse_color(theme.accent), f_row_b
-                rt = "运行中"
-                icon_st = "running"
+            if st_low == "running":
+                if meta_tone == "warn":
+                    run_hex = theme.warn
+                    r_hex = theme.warn
+                elif is_tool_row:
+                    run_hex = brand_hex
+                    r_hex = brand_hex
+                else:
+                    run_hex = brand_hex
+                    if meta_tone == "slow":
+                        r_hex = brand_hex
+                    else:
+                        r_hex = "#CBD5E1" if norm_src == "codex" else "#7DD3FC"
+                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.card_hi))
+                draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(run_hex))
+                lcol, rcol, lf = parse_color(theme.text_primary), parse_color(r_hex), f_row_b
+            elif st_low == "failed":
+                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.danger_bg))
+                lcol, rcol, lf = parse_color("#FCA5A5"), parse_color(theme.danger), f_row_b
+                run_hex = theme.danger
+            elif st_low == "complete":
+                if idx > 0 and rows_spec[idx - 1][2] not in ("running", "failed"):
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
+                lcol, rcol, lf = parse_color(self._DSH_COMPLETE_TEXT), parse_color(self._DSH_COMPLETE_ICON), f_row
+                run_hex = "#64748B"
             else:
-                if idx > 0 and (acts[idx - 1].status or "").lower() != "running":
-                    draw.line((24, y0 - 1, width - 24, y0 - 1), fill=parse_color("#1D273E"), width=1)
+                if idx > 0 and rows_spec[idx - 1][2] not in ("running", "failed"):
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
                 lcol, rcol, lf = parse_color("#64748B"), parse_color("#64748B"), f_row
-                rt = self._format_duration_short(act.duration_ms) or "完成"
-                icon_st = "complete"
-            self._draw_step_status_icon(draw, 37, cy, icon_st, theme)
-            rt_w, _ = text_size(draw, rt, f_meta)
+                run_hex = "#475569"
+
+            self._draw_ai_activity_icon(draw, 37, cy, st_low, running_hex=run_hex, theme=theme)
+            rt_w, _ = text_size(draw, meta, f_rmeta)
             avail_lbl_w = max(60.0, float((width - 26 - rt_w - 10) - 54))
-            if act.detail:
-                prefix = f"{act.label} · "
+            if det:
+                prefix = f"{lbl} · "
                 pref_w, _ = text_size(draw, prefix, lf)
                 rem_det_w = avail_lbl_w - pref_w
                 if rem_det_w >= 28.0:
-                    fit_lbl = prefix + _truncate_middle_to_width(draw, act.detail, lf, rem_det_w)
+                    fit_lbl = prefix + _truncate_middle_to_width(draw, det, lf, rem_det_w)
                 else:
-                    fit_lbl = _truncate_text_to_width(draw, f"{act.label} · {act.detail}", lf, avail_lbl_w)
+                    fit_lbl = _truncate_text_to_width(draw, f"{lbl} · {det}", lf, avail_lbl_w)
             else:
-                fit_lbl = _truncate_text_to_width(draw, act.label, lf, avail_lbl_w)
+                fit_lbl = _truncate_text_to_width(draw, lbl, lf, avail_lbl_w)
             draw_text_exact(draw, 54, cy, fit_lbl, lf, lcol, anchor="lm")
-            draw_text_exact(draw, width - 26, cy, rt, f_meta, rcol, anchor="rm")
+            draw_text_exact(draw, width - 26, cy, meta, f_rmeta, rcol, anchor="rm")
 
         return img
 
@@ -3730,7 +3956,7 @@ class PageRenderer:
             cx += self._draw_dot_pill(draw, cx, cy, pill_text, pill_dot_hex, font_size=13, pad_x=7, height=22) + 6
 
         if keep_subagent and subagent_pill and cx + subagent_w <= right_bound:
-            cx += self._draw_dot_pill(draw, cx, cy, subagent_pill, "#A78BFA", font_size=12, pad_x=6, height=22) + 6
+            cx += self._draw_dot_pill(draw, cx, cy, subagent_pill, brand_hex, font_size=12, pad_x=6, height=22) + 6
 
         if keep_status and status_pill is not None and (status_pill_solid or cx + status_w <= right_bound):
             if status_pill_solid:

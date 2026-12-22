@@ -286,6 +286,11 @@ def format_model_badge(model_name: str, latest_response_model: str = "") -> str:
         raw = str(latest_response_model or "").strip()
     if not raw:
         return ""
+    m_orch = re.match(r"^orchestrator\s*\(([^)]+)\)", raw, flags=re.IGNORECASE)
+    if m_orch:
+        inner = m_orch.group(1).strip()
+        if inner:
+            return f"Orch·{inner}"[:16].strip()
     clean = re.sub(r"\s*\([^)]*\)\s*", " ", raw).strip()
     clean = re.sub(r"-(?:high|xhigh|medium|low|trial|n)$", "", clean, flags=re.IGNORECASE).strip()
 
@@ -370,6 +375,220 @@ def aggregate_context_categories(
     return result
 
 
+_AGY_META_TOOLS = frozenset({"update_steps", "update_focus", "exit_plan_mode", "task_boundary"})
+
+_AGY_TOOL_ZH_MAP: dict[str, str] = {
+    "run_command": "执行命令",
+    "command_status": "执行命令",
+    "bash": "执行命令",
+    "read_file": "研读文件",
+    "view_file": "研读文件",
+    "view_file_outline": "研读文件",
+    "view_code_item": "研读文件",
+    "list_dir": "研读文件",
+    "edit_file": "修改文件",
+    "write_file": "修改文件",
+    "replace_file_content": "修改文件",
+    "multi_replace_file_content": "修改文件",
+    "grep_search": "检索代码",
+    "find_by_name": "检索代码",
+    "batch_search": "检索代码",
+    "mcp_agy-fast_fast_batch_search": "检索代码",
+    "mcp_agy-fast_fast_apply_edits": "批量修改文件",
+    "mcp_agy-fast_fast_run_checks": "运行批量检查",
+    "mcp_agy-fast_fast_quick_outline": "读取文件大纲",
+    "mcp_agy-fast_fast_read_slices": "读取代码片段",
+    "search_web": "联网检索",
+    "invoke_subagent": "调用子代理",
+    "send_message": "发送代理消息",
+    "ask_question": "等待人工确认",
+    "run_workflow": "运行工作流",
+    "swarm": "协同工作组",
+}
+
+_AGY_READ_TOOLS = frozenset({"read_file", "view_file", "view_file_outline", "view_code_item", "list_dir"})
+_AGY_EDIT_TOOLS = frozenset({"edit_file", "write_file", "replace_file_content", "multi_replace_file_content"})
+_AGY_SEARCH_TOOLS = frozenset({"grep_search", "find_by_name", "search_web", "batch_search"})
+_AGY_CMD_TOOLS = frozenset({"run_command", "command_status", "bash"})
+
+
+def _is_agy_meta_tool(name: str) -> bool:
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return False
+    if raw in _AGY_META_TOOLS:
+        return True
+    tail = re.split(r"[:.]", raw)[-1]
+    return tail in _AGY_META_TOOLS
+
+
+def _parse_json_obj(raw: str) -> dict[str, Any] | None:
+    s = str(raw or "").strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(s)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _maybe_json_list(val: Any) -> list[Any]:
+    if isinstance(val, list):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+            except (json.JSONDecodeError, ValueError):
+                return []
+            return parsed if isinstance(parsed, list) else []
+    return []
+
+
+def _short_file_name(path_str: str) -> str:
+    s = str(path_str or "").strip().strip("\"'").replace("\\", "/").rstrip("/")
+    if not s:
+        return ""
+    return Path(s).name or s
+
+
+def _compact_command(cmd: str, max_len: int = 64) -> str:
+    first_line = ""
+    for line in str(cmd or "").splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
+    compact = re.sub(r"\s+", " ", first_line).strip()
+    if len(compact) > max_len:
+        return compact[: max(1, max_len - 1)].rstrip() + "…"
+    return compact
+
+
+def _friendly_agy_tool_name(raw_name: str) -> str:
+    raw = str(raw_name or "").strip()
+    low = raw.lower()
+    if not low:
+        return "调用工具"
+    if low in _AGY_TOOL_ZH_MAP:
+        return _AGY_TOOL_ZH_MAP[low]
+    if low.startswith("mcp_"):
+        return raw[4:].replace("_", " ").strip() or "调用工具"
+    return raw
+
+
+def _format_agy_activity_item(raw_label: str, raw_detail: str, group_key: str = "") -> str:
+    """Format a raw AGY tool call into a single DSH-style prefix-free human summary."""
+    lbl = str(raw_label or "").strip()
+    lbl_low = lbl.lower()
+    det = str(raw_detail or "").strip()
+    gk = str(group_key or "").strip().lower()
+
+    args = _parse_json_obj(det)
+    if args is not None:
+        summary_val = args.get("toolSummary") or args.get("description")
+        if isinstance(summary_val, str) and summary_val.strip():
+            return _compact_command(summary_val)
+
+        edits = _maybe_json_list(args.get("edits"))
+        if edits:
+            files = [
+                _short_file_name(str(e.get("path")))
+                for e in edits
+                if isinstance(e, dict) and e.get("path")
+            ]
+            files = [f for f in files if f]
+            if len(files) == 1:
+                return f"修改 {files[0]}"
+            if len(files) > 1:
+                return f"修改 {files[0]} 等 {len(files)} 文件"
+
+        queries = _maybe_json_list(args.get("queries"))
+        if queries:
+            pat = ""
+            for q in queries:
+                if isinstance(q, dict) and str(q.get("pattern") or "").strip():
+                    pat = _compact_command(str(q.get("pattern")))
+                    break
+            if pat:
+                suffix = f" (+{len(queries) - 1})" if len(queries) > 1 else ""
+                return f"检索 {pat}{suffix}"
+
+        commands = _maybe_json_list(args.get("commands"))
+        if commands:
+            first = ""
+            for c in commands:
+                if isinstance(c, dict):
+                    first = str(c.get("name") or "").strip() or _compact_command(str(c.get("command") or ""))
+                    if first:
+                        break
+                elif isinstance(c, str) and c.strip():
+                    first = _compact_command(c)
+                    break
+            if first:
+                suffix = f" (+{len(commands) - 1})" if len(commands) > 1 else ""
+                return f"{first}{suffix}"
+
+        paths = [str(p).strip() for p in _maybe_json_list(args.get("paths")) if str(p or "").strip()]
+        if paths:
+            if len(paths) == 1:
+                return f"研读 {_short_file_name(paths[0])}"
+            return f"研读 {len(paths)} 个文件"
+
+        role = args.get("Role") or args.get("role")
+        if isinstance(role, str) and role.strip():
+            return f"子代理 · {_compact_command(role)}"
+
+        query = args.get("query") or args.get("Query")
+        if isinstance(query, str) and query.strip():
+            prefix = "联网" if "web" in lbl_low else "检索"
+            return f"{prefix} {_compact_command(query)}"
+
+        cmd = args.get("CommandLine") or args.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            return _compact_command(cmd)
+
+        path_val = args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("AbsolutePath")
+        if isinstance(path_val, str) and path_val.strip():
+            fn = _short_file_name(path_val)
+            is_edit = gk == "edits" or "edit" in lbl_low or "write" in lbl_low or "replace" in lbl_low
+            return f"{'修改' if is_edit else '研读'} {fn}"
+
+        return _friendly_agy_tool_name(lbl)
+
+    if gk == "reads" or lbl_low in _AGY_READ_TOOLS:
+        fn = _short_file_name(det if lbl_low in _AGY_READ_TOOLS else lbl)
+        return f"研读 {fn}" if fn else "研读文件"
+
+    if gk == "edits" or lbl_low in _AGY_EDIT_TOOLS:
+        fn = _short_file_name(det if lbl_low in _AGY_EDIT_TOOLS else lbl)
+        return f"修改 {fn}" if fn else "修改文件"
+
+    if gk == "searches" or lbl_low in _AGY_SEARCH_TOOLS:
+        if "web" in lbl_low:
+            target = det if lbl_low == "search_web" else lbl
+            return f"联网 {_compact_command(target)}" if target else "联网检索"
+        target = det if (lbl_low in _AGY_SEARCH_TOOLS or lbl_low.startswith("mcp_")) else lbl
+        if ("/" in target or "\\" in target) and " " not in target:
+            target = _short_file_name(target)
+        return f"检索 {_compact_command(target)}" if target else "检索代码"
+
+    if gk == "commands" or lbl_low in _AGY_CMD_TOOLS:
+        if lbl_low not in _AGY_CMD_TOOLS:
+            return _compact_command(lbl)
+        if det:
+            return _compact_command(det)
+        return "执行命令"
+
+    if lbl_low in _AGY_TOOL_ZH_MAP:
+        return _AGY_TOOL_ZH_MAP[lbl_low]
+    if lbl_low.startswith("mcp_"):
+        return _friendly_agy_tool_name(lbl)
+    return _compact_command(lbl)
+
+
 def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None = None) -> AiContextState:
     """Convert raw parseSessionData JSON output into an AiContextState snapshot."""
     if not isinstance(payload, dict):
@@ -435,6 +654,9 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
     request_count = max(0, _safe_int(tel.get("requestCount"), 0))
     tool_count = max(0, _safe_int(tel.get("toolCount"), 0))
     turn_count = max(0, _safe_int(tel.get("turnCount"), 0))
+    step_count = max(0, _safe_int(tel.get("stepCount"), 0))
+    llm_ms = max(0.0, _safe_float(tel.get("modelTimeMs"), 0.0) or 0.0)
+    tool_ms = max(0.0, _safe_float(tel.get("toolTimeMs"), 0.0) or 0.0)
 
     raw_hist = payload.get("contextHistory")
     if not isinstance(raw_hist, list):
@@ -481,20 +703,39 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
     tasks_stale = bool(prog.get("stale", False))
 
     recent_activity: list[AiActivityItem] = []
-    for item in (prog.get("recentActivity") or [])[-4:]:
+    for item in prog.get("recentActivity") or []:
         if not isinstance(item, dict):
             continue
-        label = str(item.get("label") or item.get("toolName") or "").strip()
-        if not label:
+        raw_label = str(item.get("label") or item.get("toolName") or "").strip()
+        raw_tool_name = str(item.get("toolName") or "").strip()
+        if _is_agy_meta_tool(raw_tool_name or raw_label):
             continue
+        if not raw_label:
+            continue
+        raw_detail = str(item.get("detail") or "").strip()
+        group_key = str(item.get("groupKey") or "").strip()
+        summary = _format_agy_activity_item(raw_label, raw_detail, group_key)
         recent_activity.append(
             AiActivityItem(
-                label=label,
-                detail=str(item.get("detail") or "").strip(),
+                label=summary,
+                detail="",
                 status=str(item.get("status") or "complete").strip().lower() or "complete",
                 duration_ms=_safe_float(item.get("durationMs"), None),
             )
         )
+    recent_activity = recent_activity[-4:]
+
+    if phase == "tool":
+        pd_low = phase_detail.lower()
+        if not phase_detail or pd_low in _AGY_TOOL_ZH_MAP or pd_low.startswith("mcp_"):
+            running_item = next(
+                (a for a in reversed(recent_activity) if a.status == "running"),
+                None,
+            )
+            if running_item is not None and running_item.label:
+                phase_detail = running_item.label
+            elif phase_detail:
+                phase_detail = _friendly_agy_tool_name(phase_detail)
 
     retry_count = max(0, _safe_int(prog.get("retryCount"), 0))
     retry_summary = prog.get("retrySummary") if isinstance(prog.get("retrySummary"), dict) else {}
@@ -537,6 +778,9 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
         active_subagents=active_subagents,
         task_title=task_title,
         updated_at=time.monotonic() if updated_at is None else float(updated_at),
+        step_count=step_count,
+        llm_ms=llm_ms,
+        tool_ms=tool_ms,
     )
 
 

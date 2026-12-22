@@ -368,39 +368,39 @@ def test_codex_tool_summary_unwrapping_and_trends_d4_marker():
         "@@\n-old\n+new1\n+new2\n*** End Patch`))"
     )
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": patch_single}) == (
-        "edit",
-        "codex_context.py +2",
+        "修改 codex_context.py +2",
+        "",
     )
     patch_multi = "*** Begin Patch\n*** Update File: a.py\n*** Add File: b.py\n*** End Patch"
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": patch_multi}) == (
-        "edit",
-        "2 文件",
+        "修改 2 个文件",
+        "",
     )
 
     # eval(load('r')) unwrap + sed line range + extra commands + env/cd stripping
     sed_js = "await eval(load('r'))(`FOO=1 && cd /tmp && sed -n '397,425p' path/to/shared.ts; git diff --stat`)"
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": sed_js}) == (
-        "read",
-        "shared.ts 397–425 +1",
+        "研读 shared.ts 397–425 +1",
+        "",
     )
 
     # rg search extraction
     rg_js = "await eval(load('r'))(`rg -n 'latestTps' src/ 2>&1 | head -20`)"
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": rg_js}) == (
-        "find",
-        '"latestTps"',
+        '检索 "latestTps"',
+        "",
     )
 
     # Promise.allSettled exec_command
     multi_cmd = 'await Promise.allSettled([tools.exec_command({cmd:"git diff --check && tsc"}),tools.exec_command({cmd:"ls -la"})])'
     lbl, det = _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": multi_cmd})
-    assert lbl == "sh" and det.startswith("git diff --check") and det.endswith("+1")
+    assert lbl.startswith("git diff --check") and lbl.endswith("+1") and det == ""
 
     # web__run search
     web_js = 'const r=await tools.web__run({search_query:[{q:"Codex GPT-6 models"}]});'
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": web_js}) == (
-        "find",
-        '"Codex GPT-6 models"',
+        '联网 "Codex GPT-6 models"',
+        "",
     )
 
     # Trends D4 compaction marker (#7C93C9) + silver brand curve (#E2E8F0)
@@ -446,3 +446,174 @@ def test_codex_tool_summary_unwrapping_and_trends_d4_marker():
     )
     # Amber warn border/text (#FBBF24) should still render after shrinking
     assert (251, 191, 36) in [canvas.getpixel((x, y)) for x in range(0, 320) for y in range(0, 48)]
+
+
+def test_codex_timing_failures_and_brand_color_isolation():
+    from turing_screen.collectors.codex_context import CodexSessionFolder
+    from turing_screen.state import AiActivityItem, AppState
+
+    folder = CodexSessionFolder(fallback_id="cdx-timing")
+    base_ms = 1_700_000_000_000
+
+    def _ts(offset_sec: float) -> str:
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp((base_ms + offset_sec * 1000.0) / 1000.0, tz=timezone.utc).isoformat()
+
+    # Turn starts at 0s; parallel tools run [2s, 6s] and [3s, 8s] -> merged busy time is 6000ms (no double counting)
+    folder.feed_record({"timestamp": _ts(0), "type": "event_msg", "payload": {"type": "task_started", "started_at": _ts(0)}})
+    folder.feed_record(
+        {"timestamp": _ts(2), "type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": '{"cmd":"pytest -q"}'}}
+    )
+    folder.feed_record(
+        {"timestamp": _ts(3), "type": "response_item", "payload": {"type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": '{"cmd":"ruff check src"}'}}
+    )
+    # JSON exit_code: 1 -> failed with "exit 1 · pytest -q"
+    folder.feed_record(
+        {
+            "timestamp": _ts(6),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    {"type": "input_text", "text": "Script completed\nWall time 4.0 seconds\nOutput:\n"},
+                    {"type": "input_text", "text": '{"chunk_id":"a1","exit_code":1,"output":"1 failed"}'},
+                ],
+            },
+        }
+    )
+    # JSON exit_code: 0 whose stdout mentions "exit_code": 1 -> must NOT false-positive
+    folder.feed_record(
+        {
+            "timestamp": _ts(8),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c2",
+                "output": [
+                    {"type": "input_text", "text": "Script completed\nWall time 5.0 seconds\nOutput:\n"},
+                    {"type": "input_text", "text": '{"chunk_id":"a2","exit_code":0,"output":"sample exit_code: 1 ok"}'},
+                ],
+            },
+        }
+    )
+    # Script failed -> failed
+    folder.feed_record(
+        {"timestamp": _ts(9), "type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c3", "name": "exec", "input": 'await tools.exec_command({cmd:"node bad.js"})'}}
+    )
+    folder.feed_record(
+        {
+            "timestamp": _ts(10),
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "c3",
+                "output": [
+                    {"type": "input_text", "text": "Script failed\nWall time 0.1 seconds\nOutput:\n"},
+                    {"type": "input_text", "text": "SyntaxError: missing )"},
+                ],
+            },
+        }
+    )
+    # Plain text "Process exited with code 2" -> failed with "exit 2 · ..."
+    folder.feed_record(
+        {"timestamp": _ts(11), "type": "response_item", "payload": {"type": "function_call", "call_id": "c4", "name": "exec_command", "arguments": '{"cmd":"make test"}'}}
+    )
+    folder.feed_record(
+        {
+            "timestamp": _ts(12),
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "c4",
+                "output": "Process exited with code 2\nOutput:\nboom",
+            },
+        }
+    )
+    folder.feed_record({"timestamp": _ts(20), "type": "event_msg", "payload": {"type": "task_complete"}})
+
+    snap = folder.build_snapshot(now_wall_ms=base_ms + 20_000)
+    assert snap.tool_ms == 8_000.0
+    assert snap.llm_ms == 12_000.0
+    by_lbl = {a.label: a.status for a in snap.recent_activity}
+    assert by_lbl["exit 1 · pytest -q"] == "failed"
+    assert by_lbl["ruff check src"] == "complete"
+    assert by_lbl["node bad.js"] == "failed"
+    assert by_lbl["exit 2 · make test"] == "failed"
+
+    # 3-brand A2 pixel isolation (AGY pure sky blue, CDX pure silver white; no DSH purple or slow-thinking amber)
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.codex_hud.enabled = True
+    cfg.codex_hud.auto_switch = True
+    renderer = PageRenderer(cfg)
+    st = AppState(page_ids=[p.id for p in cfg.pages], active_page_id="desk_home")
+
+    sky_rgb = (56, 189, 248)     # #38BDF8 AGY brand
+    silver_rgb = (226, 232, 240) # #E2E8F0 CDX brand
+    violet_rgb = (167, 139, 250) # #A78BFA DSH/AGY bucket purple (forbidden on A2 chrome)
+    indigo_rgb = (124, 140, 255) # #7C8CFF DSH brand
+    amber_rgb = (251, 191, 36)   # #FBBF24 warn
+
+    def _pixels(im):
+        return {im.getpixel((x, y)) for x in range(im.width) for y in range(im.height)}
+
+    for phase, p_det, p_ms in (("thinking", "thinking", 30_000.0), ("tool", "研读 app.py", 2_000.0)):
+        agy_ctx = AiContextState(
+            conversation_id="agy-col",
+            repo_label="turing-screen-mcp · main",
+            model_badge="G4 Neon",
+            used_tokens=100_000,
+            max_tokens=512_000,
+            used_percent=19.5,
+            turn_count=2,
+            step_count=10,
+            tool_count=4,
+            llm_ms=40_000.0,
+            tool_ms=8_000.0,
+            status="running",
+            phase=phase,
+            phase_detail=p_det,
+            elapsed_ms=48_000.0,
+            phase_elapsed_ms=p_ms,
+            active_subagents=1,
+            tasks_stale=True,
+            recent_activity=[AiActivityItem("研读 app.py", "", "running" if phase == "tool" else "complete", 120.0)],
+        )
+        st.set_ai_context(agy_ctx)
+        agy_px = _pixels(renderer._render_ai_a2_activity(agy_ctx, st, 480, 320, source="agy"))
+        assert sky_rgb in agy_px
+        assert violet_rgb not in agy_px
+        assert indigo_rgb not in agy_px
+        assert amber_rgb not in agy_px
+
+        cdx_ctx = AiContextState(
+            conversation_id="cdx-col",
+            repo_label="turing-screen-mcp · main",
+            model_badge="GPT-6.2 Sol",
+            used_tokens=100_000,
+            max_tokens=400_000,
+            used_percent=25.0,
+            turn_count=2,
+            tool_count=4,
+            llm_ms=40_000.0,
+            tool_ms=8_000.0,
+            status="running",
+            phase=phase,
+            phase_detail=p_det,
+            elapsed_ms=48_000.0,
+            phase_elapsed_ms=p_ms,
+            active_subagents=1,
+            tasks_stale=True,
+            source="codex",
+            recent_activity=[AiActivityItem("研读 app.py", "", "running" if phase == "tool" else "complete", 120.0)],
+        )
+        st.set_codex_context(cdx_ctx)
+        cdx_px = _pixels(renderer._render_ai_a2_activity(cdx_ctx, st, 480, 320, source="codex"))
+        assert silver_rgb in cdx_px
+        assert sky_rgb not in cdx_px
+        assert violet_rgb not in cdx_px
+        assert indigo_rgb not in cdx_px
+        assert amber_rgb not in cdx_px

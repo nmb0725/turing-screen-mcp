@@ -246,6 +246,9 @@ class AiContextState:
     bot_name: str = ""
     compaction_count: int = 0
     last_event_time_ms: int = 0
+    step_count: int = 0
+    llm_ms: float = 0.0
+    tool_ms: float = 0.0
 
 
 @dataclass(slots=True)

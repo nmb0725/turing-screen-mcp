@@ -302,10 +302,10 @@ def _clean_shell_segment(seg: str) -> str:
 
 
 def _summarize_shell_command(raw_cmd: str) -> tuple[str, str]:
-    """Turn a raw shell command (possibly compound) into `(action, detail)`."""
+    """Turn a raw shell command (possibly compound) into prefix-free human summary `(summary, '')`."""
     first_line = str(raw_cmd or "").strip()
     if not first_line:
-        return ("sh", "")
+        return ("执行命令", "")
     # Keep first line if multiline unless compound statements are on line 1
     segments = _split_shell_segments(first_line.splitlines()[0] if "\n" in first_line and "&&" not in first_line.splitlines()[0] and ";" not in first_line.splitlines()[0] else first_line)
     meaningful: list[str] = []
@@ -320,7 +320,7 @@ def _summarize_shell_command(raw_cmd: str) -> tuple[str, str]:
             continue
         meaningful.append(cleaned)
     if not meaningful:
-        return ("sh", first_line.splitlines()[0][:120])
+        return (first_line.splitlines()[0][:120], "")
 
     primary = meaningful[0]
     extra = len(meaningful) - 1
@@ -331,13 +331,13 @@ def _summarize_shell_command(raw_cmd: str) -> tuple[str, str]:
     if m_sed:
         rng = m_sed.group(1).replace(",", "–")
         fname = _shorten_path_token(m_sed.group(2))
-        return ("read", f"{fname} {rng}{suffix}"[:120])
+        return (f"研读 {fname} {rng}{suffix}"[:120], "")
 
     # 2. cat / head / tail <file>
     m_read = re.match(r"^(?:cat|head|tail)(?:\s+-\S+(?:\s+\d+)?)*\s+(\S+)", primary)
     if m_read and not m_read.group(1).startswith("|"):
         fname = _shorten_path_token(m_read.group(1))
-        return ("read", f"{fname}{suffix}"[:120])
+        return (f"研读 {fname}{suffix}"[:120], "")
 
     # 3. rg / grep search
     if re.match(r"^(?:rg|grep)\b", primary):
@@ -359,13 +359,13 @@ def _summarize_shell_command(raw_cmd: str) -> tuple[str, str]:
             pat = tok.strip("'\"")
             break
         if pat:
-            return ("find", f'"{pat}"{suffix}'[:120])
-        return ("find", f"{primary}{suffix}"[:120])
+            return (f'检索 "{pat}"{suffix}'[:120], "")
+        return (f"检索 {primary}{suffix}"[:120], "")
 
     # 4. General shell command: shorten path tokens
     compact_toks = [_shorten_path_token(t) for t in primary.split()]
     compact = " ".join(compact_toks)
-    return ("sh", f"{compact}{suffix}"[:120])
+    return (f"{compact}{suffix}"[:120], "")
 
 
 def _summarize_apply_patch(text: str) -> tuple[str, str]:
@@ -375,16 +375,16 @@ def _summarize_apply_patch(text: str) -> tuple[str, str]:
         if fp:
             files.append(fp.rsplit("/", 1)[-1])
     if len(files) > 1:
-        return ("edit", f"{len(files)} 文件")
+        return (f"修改 {len(files)} 个文件", "")
     if len(files) == 1:
         added = sum(
             1
             for ln in text.splitlines()
             if ln.startswith("+") and not ln.startswith("+++")
         )
-        detail = f"{files[0]} +{added}" if added > 0 else files[0]
-        return ("edit", detail[:120])
-    return ("edit", "patch")
+        summary = f"修改 {files[0]} +{added}" if added > 0 else f"修改 {files[0]}"
+        return (summary[:120], "")
+    return ("修改补丁", "")
 
 
 def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
@@ -397,7 +397,7 @@ def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
     if item_type == "web_search_call":
         action = item.get("action")
         q = str(action.get("query") or "") if isinstance(action, dict) else ""
-        return ("find", f'"{q}"'[:120] if q else "web")
+        return (f'联网 "{q}"'[:120], "") if q else ("联网检索", "")
 
     if item_type == "local_shell_call":
         action = item.get("action")
@@ -407,22 +407,32 @@ def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
 
     if isinstance(raw_args, str) and raw_args.strip():
         text = raw_args.strip()
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                parsed_args = json.loads(text)
+            except (json.JSONDecodeError, ValueError):
+                parsed_args = None
+            if isinstance(parsed_args, dict):
+                raw_args = parsed_args
+
+    if isinstance(raw_args, str) and raw_args.strip():
+        text = raw_args.strip()
         if "tools.apply_patch" in text or "*** Begin Patch" in text:
             return _summarize_apply_patch(text)
         if "tools.web__run" in text:
             m_q = re.search(r"""q\s*:\s*['"]([^'"]+)['"]""", text)
             if m_q:
-                return ("find", f'"{m_q.group(1)}"'[:120])
+                return (f'联网 "{m_q.group(1)}"'[:120], "")
             m_ref = re.search(r"""ref_id\s*:\s*['"]([^'"]+)['"]""", text)
             if m_ref:
                 ref = re.sub(r"^https?://", "", m_ref.group(1)).rstrip("/")
-                return ("网", ref[:120])
+                return (f"联网 {ref}"[:120], "")
         cmds = _extract_all_cmd_strings(text)
         if cmds:
-            lbl, det = _summarize_shell_command(cmds[0])
-            if len(cmds) > 1 and not re.search(r"\+\d+$", det):
-                det = f"{det} +{len(cmds) - 1}"
-            return (lbl, det[:120])
+            lbl, _ = _summarize_shell_command(cmds[0])
+            if len(cmds) > 1 and not re.search(r"\+\d+$", lbl):
+                lbl = f"{lbl} +{len(cmds) - 1}"
+            return (lbl[:120], "")
         m_eval = re.search(r"eval\s*\(\s*load\([^)]*\)\s*\)\s*\(", text)
         if m_eval:
             lit = _extract_quoted_literal(text, m_eval.end())
@@ -430,10 +440,10 @@ def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
                 return _summarize_shell_command(lit[0])
         if name in ("exec", "bash", "shell", "exec_command"):
             if "write_stdin" in text and len(text) < 120:
-                return ("sh", "write_stdin")
+                return ("write_stdin", "")
             return _summarize_shell_command(text)
         detail = summarize_tool_args(name, text)
-        return (name[:40], detail[:120])
+        return (f"{name} {detail}"[:120], "") if detail else (name[:40], "")
 
     if isinstance(raw_args, dict):
         if name in ("exec", "bash", "shell", "exec_command"):
@@ -442,9 +452,62 @@ def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
                 cmd = " ".join(str(x) for x in cmd)
             return _summarize_shell_command(str(cmd))
         detail = summarize_tool_args(name, raw_args)
-        return (name[:40], detail[:120])
+        return (f"{name} {detail}"[:120], "") if detail else (name[:40], "")
 
     return (name[:40], "")
+
+
+def _extract_codex_output_failure(output: Any) -> tuple[bool, int | None]:
+    """Detect non-zero exit codes or script failures from Codex `_call_output` payloads."""
+    if isinstance(output, dict):
+        raw_code = output.get("exit_code")
+        if raw_code is None and isinstance(output.get("metadata"), dict):
+            raw_code = output["metadata"].get("exit_code")
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+            return (True, raw_code) if raw_code != 0 else (False, None)
+
+    blocks: list[str] = []
+    if isinstance(output, str):
+        blocks.append(output)
+    elif isinstance(output, list):
+        for entry in output:
+            if isinstance(entry, str):
+                blocks.append(entry)
+            elif isinstance(entry, dict):
+                txt = entry.get("text")
+                if isinstance(txt, str):
+                    blocks.append(txt)
+
+    script_failed = False
+    for blk in blocks:
+        stripped = blk.strip()
+        if not stripped:
+            continue
+        non_empty = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        if non_empty and non_empty[0].lower().startswith("script failed"):
+            script_failed = True
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except (json.JSONDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                raw_code = parsed.get("exit_code")
+                if raw_code is None and isinstance(parsed.get("metadata"), dict):
+                    raw_code = parsed["metadata"].get("exit_code")
+                if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                    return (True, raw_code) if raw_code != 0 else (False, None)
+            continue
+        for ln in non_empty[:5]:
+            m_exit = re.match(r"^(?:Process exited with code|Exit code:?)\s*(-?\d+)\b", ln, flags=re.IGNORECASE)
+            if m_exit:
+                code = int(m_exit.group(1))
+                if code != 0:
+                    return (True, code)
+
+    if script_failed:
+        return (True, None)
+    return (False, None)
 
 
 @dataclass(slots=True)
@@ -511,6 +574,9 @@ class CodexSessionFolder:
 
         self.pending_tools: dict[str, _PendingCodexTool] = {}
         self.activity_entries: list[_CodexActivityEntry] = []
+        self.completed_turn_ms: float = 0.0
+        self.completed_tool_ms: float = 0.0
+        self._tool_busy_since_ms: int | None = None
 
     def _refresh_workspace(self) -> None:
         repo_name, repo_label, is_bot, bot_name = detect_codex_workspace(self.cwd, self.git_branch)
@@ -560,6 +626,8 @@ class CodexSessionFolder:
     def _record_tool_call(self, item: dict[str, Any], ev_ms: int) -> None:
         call_id = str(item.get("call_id") or item.get("id") or f"call-{self.tool_count}").strip()
         label, detail = _summarize_codex_tool(item)
+        if not self.pending_tools and ev_ms > 0:
+            self._tool_busy_since_ms = ev_ms
         self.pending_tools[call_id] = _PendingCodexTool(
             call_id=call_id, label=label, detail=detail, start_ms=ev_ms
         )
@@ -579,16 +647,24 @@ class CodexSessionFolder:
     def _record_tool_output(self, item: dict[str, Any], ev_ms: int) -> None:
         call_id = str(item.get("call_id") or item.get("id") or "").strip()
         pending = self.pending_tools.pop(call_id, None) if call_id else None
+        if not self.pending_tools and self._tool_busy_since_ms is not None and ev_ms >= self._tool_busy_since_ms:
+            self.completed_tool_ms += float(ev_ms - self._tool_busy_since_ms)
+            self._tool_busy_since_ms = None
         dur_ms: float | None = None
         if pending is not None and ev_ms > 0 and pending.start_ms > 0 and ev_ms >= pending.start_ms:
             dur_ms = float(ev_ms - pending.start_ms)
+        failed, exit_code = _extract_codex_output_failure(item.get("output"))
         if call_id:
             for entry in reversed(self.activity_entries):
                 if entry.call_id == call_id:
+                    item_status = "failed" if failed else "complete"
+                    item_label = entry.item.label
+                    if failed and exit_code is not None and not item_label.startswith("exit "):
+                        item_label = f"exit {exit_code} · {item_label}"
                     entry.item = AiActivityItem(
-                        label=entry.item.label,
+                        label=item_label,
                         detail=entry.item.detail,
-                        status="complete",
+                        status=item_status,
                         duration_ms=dur_ms,
                     )
                     break
@@ -699,10 +775,14 @@ class CodexSessionFolder:
         if rec_type == "event_msg":
             ev_type = payload.get("type")
             if ev_type == "task_started":
+                started_at_ms = _parse_iso_ms(payload.get("started_at")) or ev_ms
+                if self.turn_open and self.turn_start_ms and started_at_ms and started_at_ms >= self.turn_start_ms:
+                    self.completed_turn_ms += float(started_at_ms - self.turn_start_ms)
+                if not self.pending_tools:
+                    self._tool_busy_since_ms = None
                 self.starts += 1
                 self.current_turn = self.starts
                 self.turn_open = True
-                started_at_ms = _parse_iso_ms(payload.get("started_at")) or ev_ms
                 self.turn_start_ms = started_at_ms or self.turn_start_ms
                 self.turn_end_ms = None
                 self.phase = "thinking"
@@ -714,6 +794,11 @@ class CodexSessionFolder:
                     self.window_size = ws
                 return
             if ev_type in ("task_complete", "turn_aborted", "task_aborted"):
+                if self._tool_busy_since_ms is not None and ev_ms > self._tool_busy_since_ms:
+                    self.completed_tool_ms += float(ev_ms - self._tool_busy_since_ms)
+                self._tool_busy_since_ms = None
+                if self.turn_open and self.turn_start_ms and ev_ms >= self.turn_start_ms:
+                    self.completed_turn_ms += float(ev_ms - self.turn_start_ms)
                 self.turn_open = False
                 self.turn_end_ms = ev_ms or self.turn_end_ms
                 self.pending_tools.clear()
@@ -841,6 +926,20 @@ class CodexSessionFolder:
             if self.last_event_time_ms > 0:
                 silent_ms = max(0.0, wall_ms - float(self.last_event_time_ms))
 
+        live_tool_ms = (
+            max(0.0, wall_ms - float(self._tool_busy_since_ms))
+            if (status == "running" and self._tool_busy_since_ms)
+            else 0.0
+        )
+        tool_ms = self.completed_tool_ms + live_tool_ms
+        live_turn_ms = (
+            max(0.0, wall_ms - float(self.turn_start_ms))
+            if (status == "running" and self.turn_start_ms)
+            else 0.0
+        )
+        total_ms = self.completed_turn_ms + live_turn_ms
+        llm_ms = max(0.0, total_ms - tool_ms)
+
         ctx_hist = [self.turn_context_map[k] for k in sorted(self.turn_context_map) if self.turn_context_map[k] > 0][-24:]
         recent_activity = [entry.item for entry in self.activity_entries[-4:]]
 
@@ -875,6 +974,8 @@ class CodexSessionFolder:
             bot_name=self.bot_name,
             compaction_count=self.compaction_count,
             last_event_time_ms=self.last_event_time_ms,
+            llm_ms=llm_ms,
+            tool_ms=tool_ms,
         )
 
 

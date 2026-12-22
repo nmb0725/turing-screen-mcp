@@ -1024,6 +1024,8 @@ class DisplayRuntime:
             or ctx.used_tokens != prev_ctx.used_tokens
             or ctx.completed != prev_ctx.completed
             or ctx.total != prev_ctx.total
+            or ctx.step_count != prev_ctx.step_count
+            or ctx.tool_count != prev_ctx.tool_count
             or ctx.turn_count != prev_ctx.turn_count
             or ctx.recent_activity != prev_ctx.recent_activity
             or ctx.retry_count != prev_ctx.retry_count

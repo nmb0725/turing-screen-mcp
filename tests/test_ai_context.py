@@ -1926,3 +1926,286 @@ def test_ai_context_running_local_tick_and_telemetry_stamp(tmp_path, monkeypatch
     # Crossing running_reparse_interval_sec forces safety reparse
     r4 = collector.poll(now_mono=47.0)
     assert r4 is not None and calls == 3
+
+
+def test_agy_activity_human_summaries_and_a2_cockpit_rendering():
+    assert format_model_badge("Orchestrator (Neon)") == "Orch·Neon"
+    assert format_model_badge("Orchestrator (Carbon)") == "Orch·Carbon"
+    assert format_model_badge("Gemini 4 Neon (High)") == "G4 Neon"
+    assert format_model_badge("Gemini 4 Hydrogen") == "G4 Hydrogen"
+    assert format_model_badge("gemini-2.5-pro") == "G2.5 Pro"
+
+    payload = _sample_payload(status="running")
+    payload["modelName"] = "Orchestrator (Neon)"
+    payload["telemetry"]["stepCount"] = 231
+    payload["telemetry"]["modelTimeMs"] = 1_329_000.0
+    payload["telemetry"]["toolTimeMs"] = 164_000.0
+    payload["progress"]["stale"] = True
+    payload["progress"]["phase"] = "tool"
+    payload["progress"]["phaseDetail"] = "mcp_agy-fast_fast_batch_search"
+    payload["progress"]["recentActivity"] = [
+        {
+            "label": "update_steps",
+            "detail": '{"steps":"[]"}',
+            "groupKey": "other",
+            "status": "complete",
+            "durationMs": 5,
+        },
+        {
+            "label": "exit_plan_mode",
+            "detail": '{"plan":"x"}',
+            "groupKey": "other",
+            "status": "complete",
+            "durationMs": 5,
+        },
+        {
+            "label": "engine.py",
+            "detail": "/Users/jiang/Documents/git/turing-screen-mcp/src/turing_screen/renderer/engine.py",
+            "groupKey": "reads",
+            "status": "complete",
+            "durationMs": 29,
+        },
+        {
+            "label": "edit_file",
+            "detail": "/Users/jiang/Documents/git/turing-screen-mcp/src/turing_screen/renderer/engine.py",
+            "groupKey": "edits",
+            "status": "complete",
+            "durationMs": 55,
+        },
+        {
+            "label": "mcp_agy-fast_fast_batch_search",
+            "detail": json.dumps(
+                {"cwd": "/repo", "toolSummary": "Search agy-powertools"},
+                ensure_ascii=False,
+            ),
+            "groupKey": "searches",
+            "status": "complete",
+            "durationMs": 38,
+        },
+        {
+            "label": "mcp_agy-fast_fast_batch_search",
+            "detail": json.dumps(
+                {
+                    "cwd": "/repo",
+                    "queries": json.dumps(
+                        [{"pattern": "hud_home_dismissed"}, {"pattern": "other"}],
+                        ensure_ascii=False,
+                    ),
+                },
+                ensure_ascii=False,
+            ),
+            "groupKey": "searches",
+            "status": "running",
+            "durationMs": None,
+        },
+    ]
+    ctx = parse_session_payload(payload, updated_at=100.0)
+    assert ctx.model_badge == "Orch·Neon"
+    assert ctx.step_count == 231
+    assert ctx.llm_ms == 1_329_000.0
+    assert ctx.tool_ms == 164_000.0
+    assert [a.label for a in ctx.recent_activity] == [
+        "研读 engine.py",
+        "修改 engine.py",
+        "Search agy-powertools",
+        "检索 hud_home_dismissed (+1)",
+    ]
+    assert all(a.detail == "" for a in ctx.recent_activity)
+    assert ctx.phase_detail == "检索 hud_home_dismissed (+1)"
+
+    # Apply edits without toolSummary + run_command with human label vs raw label
+    p2 = _sample_payload(status="running")
+    p2["progress"]["recentActivity"] = [
+        {
+            "label": "mcp_agy-fast_fast_apply_edits",
+            "detail": json.dumps(
+                {
+                    "edits": json.dumps(
+                        [{"path": "/repo/src/app.py"}, {"path": "/repo/src/state.py"}]
+                    )
+                }
+            ),
+            "groupKey": "other",
+            "status": "complete",
+            "durationMs": 40,
+        },
+        {
+            "label": "运行单元测试",
+            "detail": ".venv/bin/pytest -v\necho done",
+            "groupKey": "commands",
+            "status": "complete",
+            "durationMs": 3200,
+        },
+        {
+            "label": "run_command",
+            "detail": "pytest -q\necho tail",
+            "groupKey": "commands",
+            "status": "recorded",
+            "durationMs": None,
+        },
+    ]
+    ctx2 = parse_session_payload(p2, updated_at=101.0)
+    assert [a.label for a in ctx2.recent_activity] == [
+        "修改 app.py 等 2 文件",
+        "运行单元测试",
+        "pytest -q",
+    ]
+
+    # Waiting phase preserves verbatim phase_detail for alerts/tests
+    p_wait = _sample_payload(status="running")
+    p_wait["progress"]["phase"] = "waiting"
+    p_wait["progress"]["phaseDetail"] = "run_command"
+    assert parse_session_payload(p_wait).phase_detail == "run_command"
+    p_wait["progress"]["phaseDetail"] = "edit_file"
+    assert parse_session_payload(p_wait).phase_detail == "edit_file"
+
+    # Render A2 cockpit across thinking/waiting-model/tool/recorded/failed, landscape & portrait, +/- music
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    card_bg = parse_color(cfg.theme.card_bg)
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+    )
+    rt.state.ai_auto_active = True
+    now = datetime(2026, 12, 22, 18, 20, 0)
+
+    for orientation in (Orientation.LANDSCAPE, Orientation.PORTRAIT):
+        cfg.display.orientation = orientation
+        renderer = PageRenderer(cfg)
+        width, height = orientation.dimensions
+        for with_music in (False, True):
+            if with_music:
+                rt.state.set_media(
+                    MediaPlaybackState(
+                        is_playing=True,
+                        title="I Am Me Once More",
+                        artist="Zee Avi",
+                        duration_sec=208.0,
+                        elapsed_sec=80.0,
+                    )
+                )
+            else:
+                rt.state.set_media(MediaPlaybackState())
+
+            # thinking (waiting-model) with empty recent_activity differs from idle fallback
+            st_wm = AiContextState(
+                conversation_id="c-wm",
+                repo_label="turing-screen-mcp · main",
+                model_badge="Orch·Neon",
+                used_tokens=120_000,
+                max_tokens=512_000,
+                used_percent=23.4,
+                turn_count=4,
+                step_count=30,
+                tool_count=12,
+                llm_ms=40_000.0,
+                tool_ms=8_000.0,
+                status="running",
+                phase="thinking",
+                phase_detail="waiting-model",
+                elapsed_ms=15_000.0,
+                phase_elapsed_ms=4_000.0,
+                tasks_stale=True,
+                recent_activity=[],
+            )
+            rt.state.set_ai_context(st_wm)
+            im_wm = renderer.render(rt.state, now=now)
+            assert im_wm.size == (width, height)
+
+            # thinking with completed history keeps live highlight row
+            st_th = AiContextState(
+                conversation_id="c-th",
+                repo_label="turing-screen-mcp · main",
+                model_badge="Orch·Neon",
+                used_tokens=430_000,
+                max_tokens=512_000,
+                used_percent=84.0,
+                latest_tps=190.0,
+                turn_count=5,
+                step_count=35,
+                tool_count=15,
+                llm_ms=60_000.0,
+                tool_ms=10_000.0,
+                status="running",
+                phase="thinking",
+                phase_detail="thinking",
+                elapsed_ms=45_000.0,
+                phase_elapsed_ms=28_000.0,
+                tasks_stale=True,
+                recent_activity=[
+                    AiActivityItem("研读 engine.py", "", "complete", 30.0),
+                    AiActivityItem("修改 app.py", "", "complete", 50.0),
+                ],
+            )
+            rt.state.set_ai_context(st_th)
+            im_th = renderer.render(rt.state, now=now)
+            assert im_th.size == (width, height)
+            assert im_th.tobytes() != im_wm.tobytes()
+
+            # tool with 4 items where running is item 0 + recorded + failed
+            st_tool = AiContextState(
+                conversation_id="c-tool",
+                repo_label="turing-screen-mcp · main",
+                model_badge="Orch·Neon",
+                used_tokens=200_000,
+                max_tokens=512_000,
+                used_percent=39.1,
+                latest_tps=245.0,
+                turn_count=6,
+                step_count=42,
+                tool_count=19,
+                llm_ms=68_000.0,
+                tool_ms=14_000.0,
+                status="running",
+                phase="tool",
+                phase_detail="检索 hud_home_dismissed",
+                elapsed_ms=30_000.0,
+                phase_elapsed_ms=2_500.0,
+                tasks_stale=True,
+                recent_activity=[
+                    AiActivityItem("检索 hud_home_dismissed", "", "running", None),
+                    AiActivityItem("研读 state.py", "", "complete", 20.0),
+                    AiActivityItem("pytest -q", "", "failed", 1500.0),
+                    AiActivityItem("修改 engine.py", "", "recorded", None),
+                ],
+            )
+            rt.state.set_ai_context(st_tool)
+            im_tool = renderer.render(rt.state, now=now)
+            assert im_tool.size == (width, height)
+            assert im_tool.tobytes() != im_th.tobytes()
+
+            # Top accent stripe clearance rows (y=16, 17) remain card_bg
+            for frame_im in (im_wm, im_th, im_tool):
+                for cy in (16, 17):
+                    assert all(frame_im.getpixel((cx, cy)) == card_bg for cx in range(22, width - 21))
+
+            # AGY A2 stays strictly within sky-blue palette (zero DSH violet/indigo; slow thinking never turns amber)
+            lower_y_end = height - (54 if with_music else 10)
+            for frame_im in (im_th, im_tool):
+                full_px = {frame_im.getpixel((x, y)) for x in range(width) for y in range(height)}
+                assert (56, 189, 248) in full_px
+                assert (167, 139, 250) not in full_px
+                assert (124, 140, 255) not in full_px
+                lower_px = {frame_im.getpixel((x, y)) for x in range(10, width - 10) for y in range(114, lower_y_end)}
+                assert (251, 191, 36) not in lower_px
+
+    # Verify waiting-model / thinking / tool phase title helpers emit clean Chinese text
+    renderer = PageRenderer(load_config(DEFAULT_CONFIG_PATH))
+    assert renderer._format_ai_phase_title(
+        AiContextState(phase="thinking", phase_detail="waiting-model")
+    ) == "等待模型响应"
+    assert renderer._format_ai_phase_title(
+        AiContextState(phase="thinking", phase_detail="thinking")
+    ) == "深度思考中"
+    assert renderer._format_ai_phase_title(
+        AiContextState(phase="tool", phase_detail="研读 engine.py")
+    ) == "研读 engine.py"
+    assert "当前阶段" not in renderer._format_ai_phase_title(
+        AiContextState(phase="tool", phase_detail="pytest -q")
+    )
