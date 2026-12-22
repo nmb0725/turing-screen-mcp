@@ -34,6 +34,8 @@ from turing_screen.renderer.config import DEFAULT_CONFIG_PATH  # noqa: E402
 from turing_screen.state import (  # noqa: E402
     AiActivityItem,
     AiContextCategory,
+    AiContextState,
+    AiTaskItem,
     AppState,
     CardItem,
     ChartSeries,
@@ -63,6 +65,8 @@ def _demo_config():
     cfg = load_config(DEFAULT_CONFIG_PATH)
     cfg.ai_hud.enabled = True
     cfg.ai_hud.auto_switch = True
+    cfg.codex_hud.enabled = True
+    cfg.codex_hud.auto_switch = True
     cfg.dsh_hud.enabled = True
     cfg.dsh_hud.auto_switch = True
     cfg.media.auto_switch = True
@@ -253,6 +257,73 @@ def _agy_payload(*, status: str = "complete", used_tokens: int = 130_000, max_to
 def _set_agy(state: AppState, payload: dict, *, active: bool = True) -> None:
     state.set_ai_context(parse_session_payload(payload), updated_at=time.time())
     state.ai_auto_active = active
+
+
+def _cdx_a2_steps() -> AiContextState:
+    """Running Codex session with an unexpired task checklist (A2 steps template)."""
+    return AiContextState(
+        conversation_id="cdx-a2-steps",
+        repo_label="orca-suggest · main",
+        model_badge="GPT-6.2 Sol",
+        used_tokens=142_000,
+        max_tokens=400_000,
+        used_percent=35.5,
+        turn_count=4,
+        step_count=12,
+        tool_count=9,
+        llm_ms=52_400.0,
+        tool_ms=11_800.0,
+        elapsed_ms=64_200.0,
+        phase_elapsed_ms=3_400.0,
+        status="running",
+        phase="tool",
+        phase_detail="修改 codex_context.py +8",
+        tasks=[
+            AiTaskItem("1. 研读 context-readers.ts 并行读取逻辑", "complete"),
+            AiTaskItem("2. 修改 codex_context.py 摘要与耗时统计", "complete"),
+            AiTaskItem("3. 补充 pytest 用例并校验退出码标红", "running"),
+            AiTaskItem("4. 运行 ruff 与全量回归测试", "pending"),
+            AiTaskItem("5. 整理变更摘要并提交推送", "pending"),
+        ],
+        completed=2,
+        total=5,
+        percent=40.0,
+        source="codex",
+    )
+
+
+def _cdx_a2_activity() -> AiContextState:
+    """Running Codex session without tasks: recent tool cockpit with silver brand accents."""
+    return AiContextState(
+        conversation_id="cdx-a2-activity",
+        repo_label="orca-suggest · main",
+        model_badge="GPT-6.2 Sol",
+        used_tokens=142_000,
+        max_tokens=400_000,
+        used_percent=35.5,
+        turn_count=4,
+        step_count=12,
+        tool_count=9,
+        llm_ms=52_400.0,
+        tool_ms=11_800.0,
+        elapsed_ms=64_200.0,
+        phase_elapsed_ms=3_400.0,
+        status="running",
+        phase="tool",
+        phase_detail="pytest tests/test_codex_context.py -q",
+        recent_activity=[
+            AiActivityItem("研读 src/context-readers.ts 1–120", "", "complete", 420.0),
+            AiActivityItem("修改 codex_context.py +8", "", "complete", 1_240.0),
+            AiActivityItem("exit 2 · ruff check src", "", "failed", 1_840.0),
+            AiActivityItem("pytest tests/test_codex_context.py -q", "", "running", None),
+        ],
+        source="codex",
+    )
+
+
+def _set_cdx(state: AppState, ctx: AiContextState, *, active: bool = True) -> None:
+    state.set_codex_context(ctx, updated_at=time.time())
+    state.codex_auto_active = active
 
 
 _DSH_CATS = [
@@ -529,6 +600,20 @@ def _shot_ai_activity(cfg, renderer):
     return renderer.render(state, now=NOW)
 
 
+def _shot_cdx_steps(cfg, renderer):
+    state = _demo_state(cfg)
+    _set_cdx(state, _cdx_a2_steps())
+    state.set_media(_media())
+    state.media_auto_active = True
+    return renderer.render(state, now=NOW)
+
+
+def _shot_cdx_activity(cfg, renderer):
+    state = _demo_state(cfg)
+    _set_cdx(state, _cdx_a2_activity())
+    return renderer.render(state, now=NOW)
+
+
 def _shot_ai_waiting(cfg, renderer):
     state = _demo_state(cfg)
     _set_agy(state, _agy_payload(status="running"))
@@ -743,6 +828,10 @@ SHOTS: list[Shot] = [
          _shot_ai_steps),
     Shot("ai_activity", "ai_hud_activity.png", "AGY A2 · 工具轨迹兜底", "AI HUD · running 且无步骤清单", "hud",
          _shot_ai_activity),
+    Shot("cdx_steps", "cdx_steps.png", "CDX A2 · 执行进度", "Codex HUD · running + 步骤清单 + 迷你音乐条", "hud",
+         _shot_cdx_steps),
+    Shot("cdx_activity", "cdx_activity.png", "CDX A2 · 工具轨迹兜底", "Codex HUD · running 且无步骤清单 · 银白品牌", "hud",
+         _shot_cdx_activity),
     Shot("ai_waiting", "ai_hud_waiting.png", "AGY A3 · 等待确认", "AI HUD Overlay · phase=waiting", "hud",
          _shot_ai_waiting),
     Shot("ai_retry", "ai_hud_retry.png", "AGY A3 · 异常重试", "AI HUD Overlay · retrying / 断流", "hud", _shot_ai_retry),
@@ -773,9 +862,9 @@ GALLERIES: dict[str, tuple[str, list[str], int]] = {
         3,
     ),
     "gallery_hud.png": (
-        "AGY / DSH 双会话 HUD 全视图",
+        "AGY / CDX / DSH 三会话 HUD 全视图",
         [
-            "ai_context", "ai_steps", "ai_activity", "ai_cache_warn",
+            "ai_context", "ai_steps", "ai_activity", "ai_cache_warn", "cdx_steps", "cdx_activity",
             "ai_waiting", "ai_retry", "ai_done", "ai_trends",
             "dsh_cockpit", "dsh_telemetry", "dsh_alert", "dsh_trends",
         ],

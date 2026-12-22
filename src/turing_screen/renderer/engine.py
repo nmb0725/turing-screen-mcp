@@ -2345,6 +2345,8 @@ class PageRenderer:
         cy: float,
         status: str,
         theme,
+        *,
+        running_hex: str | None = None,
     ) -> None:
         """Draw crisp vector checkmark/dot icons (PingFang SC lacks U+2713 glyph)."""
         st = (status or "pending").lower()
@@ -2356,7 +2358,7 @@ class PageRenderer:
                 width=2,
             )
         elif st == "running":
-            col = parse_color(theme.accent)
+            col = parse_color(running_hex or theme.accent)
             draw.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), fill=col)
         elif st == "failed":
             col = parse_color(theme.danger)
@@ -2937,7 +2939,7 @@ class PageRenderer:
                     "待执行",
                 )
 
-            self._draw_step_status_icon(draw, 37, cy, st, theme)
+            self._draw_step_status_icon(draw, 37, cy, st, theme, running_hex=brand_hex)
             fit_lbl = _truncate_text_to_width(draw, item.title, lfont, float(width - 144))
             draw_text_exact(draw, 54, cy, fit_lbl, lfont, lcol, anchor="lm")
             draw_text_exact(draw, width - 26, cy, right_txt, f_meta, rcol, anchor="rm")

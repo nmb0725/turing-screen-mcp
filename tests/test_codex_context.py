@@ -19,7 +19,7 @@ from turing_screen.collectors.codex_context import (
 from turing_screen.preview import create_app
 from turing_screen.renderer.config import CodexHudConfig, DEFAULT_CONFIG_PATH, load_config
 from turing_screen.renderer.engine import PageRenderer
-from turing_screen.state import AiContextState, DshContextState
+from turing_screen.state import AiContextState, AiTaskItem, DshContextState
 
 
 def _iso_from_ms(ms: float) -> str:
@@ -617,3 +617,32 @@ def test_codex_timing_failures_and_brand_color_isolation():
         assert violet_rgb not in cdx_px
         assert indigo_rgb not in cdx_px
         assert amber_rgb not in cdx_px
+
+    cdx_steps_ctx = AiContextState(
+        conversation_id="cdx-steps",
+        repo_label="orca-suggest · main",
+        model_badge="GPT-6.2 Sol",
+        used_tokens=142_000,
+        max_tokens=400_000,
+        used_percent=35.5,
+        turn_count=4,
+        step_count=12,
+        tool_count=9,
+        llm_ms=52_400.0,
+        tool_ms=11_800.0,
+        status="running",
+        phase="tool",
+        phase_detail="修改 codex_context.py +8",
+        tasks=[
+            AiTaskItem("研读 codex_context.py", "complete"),
+            AiTaskItem("修改 engine.py", "running"),
+        ],
+        completed=1,
+        total=2,
+        percent=50.0,
+        source="codex",
+    )
+    cdx_steps_px = _pixels(renderer._render_ai_a2_steps(cdx_steps_ctx, st, 480, 320, source="codex"))
+    assert silver_rgb in cdx_steps_px
+    assert sky_rgb not in cdx_steps_px
+    assert indigo_rgb not in cdx_steps_px
