@@ -331,13 +331,13 @@ def _summarize_shell_command(raw_cmd: str) -> tuple[str, str]:
     if m_sed:
         rng = m_sed.group(1).replace(",", "–")
         fname = _shorten_path_token(m_sed.group(2))
-        return ("读", f"{fname} {rng}{suffix}"[:120])
+        return ("read", f"{fname} {rng}{suffix}"[:120])
 
     # 2. cat / head / tail <file>
     m_read = re.match(r"^(?:cat|head|tail)(?:\s+-\S+(?:\s+\d+)?)*\s+(\S+)", primary)
     if m_read and not m_read.group(1).startswith("|"):
         fname = _shorten_path_token(m_read.group(1))
-        return ("读", f"{fname}{suffix}"[:120])
+        return ("read", f"{fname}{suffix}"[:120])
 
     # 3. rg / grep search
     if re.match(r"^(?:rg|grep)\b", primary):
@@ -359,8 +359,8 @@ def _summarize_shell_command(raw_cmd: str) -> tuple[str, str]:
             pat = tok.strip("'\"")
             break
         if pat:
-            return ("搜", f'"{pat}"{suffix}'[:120])
-        return ("搜", f"{primary}{suffix}"[:120])
+            return ("find", f'"{pat}"{suffix}'[:120])
+        return ("find", f"{primary}{suffix}"[:120])
 
     # 4. General shell command: shorten path tokens
     compact_toks = [_shorten_path_token(t) for t in primary.split()]
@@ -375,7 +375,7 @@ def _summarize_apply_patch(text: str) -> tuple[str, str]:
         if fp:
             files.append(fp.rsplit("/", 1)[-1])
     if len(files) > 1:
-        return ("改", f"{len(files)} 文件")
+        return ("edit", f"{len(files)} 文件")
     if len(files) == 1:
         added = sum(
             1
@@ -383,8 +383,8 @@ def _summarize_apply_patch(text: str) -> tuple[str, str]:
             if ln.startswith("+") and not ln.startswith("+++")
         )
         detail = f"{files[0]} +{added}" if added > 0 else files[0]
-        return ("改", detail[:120])
-    return ("改", "patch")
+        return ("edit", detail[:120])
+    return ("edit", "patch")
 
 
 def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
@@ -397,7 +397,7 @@ def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
     if item_type == "web_search_call":
         action = item.get("action")
         q = str(action.get("query") or "") if isinstance(action, dict) else ""
-        return ("搜", f'"{q}"'[:120] if q else "web")
+        return ("find", f'"{q}"'[:120] if q else "web")
 
     if item_type == "local_shell_call":
         action = item.get("action")
@@ -412,7 +412,7 @@ def _summarize_codex_tool(item: dict[str, Any]) -> tuple[str, str]:
         if "tools.web__run" in text:
             m_q = re.search(r"""q\s*:\s*['"]([^'"]+)['"]""", text)
             if m_q:
-                return ("搜", f'"{m_q.group(1)}"'[:120])
+                return ("find", f'"{m_q.group(1)}"'[:120])
             m_ref = re.search(r"""ref_id\s*:\s*['"]([^'"]+)['"]""", text)
             if m_ref:
                 ref = re.sub(r"^https?://", "", m_ref.group(1)).rstrip("/")

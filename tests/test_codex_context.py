@@ -354,26 +354,26 @@ def test_codex_tool_summary_unwrapping_and_trends_d4_marker():
         "@@\n-old\n+new1\n+new2\n*** End Patch`))"
     )
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": patch_single}) == (
-        "改",
+        "edit",
         "codex_context.py +2",
     )
     patch_multi = "*** Begin Patch\n*** Update File: a.py\n*** Add File: b.py\n*** End Patch"
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": patch_multi}) == (
-        "改",
+        "edit",
         "2 文件",
     )
 
     # eval(load('r')) unwrap + sed line range + extra commands + env/cd stripping
     sed_js = "await eval(load('r'))(`FOO=1 && cd /tmp && sed -n '397,425p' path/to/shared.ts; git diff --stat`)"
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": sed_js}) == (
-        "读",
+        "read",
         "shared.ts 397–425 +1",
     )
 
     # rg search extraction
     rg_js = "await eval(load('r'))(`rg -n 'latestTps' src/ 2>&1 | head -20`)"
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": rg_js}) == (
-        "搜",
+        "find",
         '"latestTps"',
     )
 
@@ -385,7 +385,7 @@ def test_codex_tool_summary_unwrapping_and_trends_d4_marker():
     # web__run search
     web_js = 'const r=await tools.web__run({search_query:[{q:"Codex GPT-6 models"}]});'
     assert _summarize_codex_tool({"type": "custom_tool_call", "name": "exec", "input": web_js}) == (
-        "搜",
+        "find",
         '"Codex GPT-6 models"',
     )
 

@@ -58,7 +58,7 @@
    - 否则：
      - 渲染 **`desk_home`** 主屏。
 
-- **优先级金字塔（三源协同，2026-12 v1.2 同步）**：`AGY > Codex (non-bot) > DSH (non-bot) > Bot`。Codex 采集器（`collectors/codex_context.py`）采用方案 A：纯 Python 增量 JSONL 尾读输出 `AiContextState(source="codex")`，复用 A1 / A2 / Trends 视图模板（**中性银白反色徽标 `CDX`：`#E2E8F0` 底 + `#0D111C` 深字**，15.3:1；四桶共用 AGY 语义色板；A2 工具摘要剥离 JS 外壳并映射为 `sh`/`改`/`读`/`搜` 短动作按像素中间省略 `…`；已完成行降灰 `#64748B`；Trends 顶部 4 格替换为 `请求数` / `缓存命中 ✓` / `压缩次数` / `思考占比`，X 轴补齐 `T{n}`，压缩虚线复用 D4 `#7C93C9` + 顶端矢量 `↓`；多源并发等待合并为 `CDX·DSH 等待中` / `2 源等待`），不读取 Orca 200 MB DB。
+- **优先级金字塔（三源协同，2026-12 v1.2 同步）**：`AGY > Codex (non-bot) > DSH (non-bot) > Bot`。Codex 采集器（`collectors/codex_context.py`）采用方案 A：纯 Python 增量 JSONL 尾读输出 `AiContextState(source="codex")`，复用 A1 / A2 / Trends 视图模板（**中性银白反色徽标 `CDX`：`#E2E8F0` 底 + `#0D111C` 深字**，15.3:1；四桶共用 AGY 语义色板；A2 工具摘要剥离 JS 外壳并映射为 `sh`/`edit`/`read`/`find` 短动作按像素中间省略 `…`；已完成行降灰 `#64748B`；Trends 顶部 4 格替换为 `请求数` / `缓存命中 ✓` / `压缩次数` / `思考占比`，X 轴补齐 `T{n}`，压缩虚线复用 D4 `#7C93C9` + 顶端矢量 `↓`；多源并发等待合并为 `CDX·DSH 等待中` / `2 源等待`），不读取 Orca 200 MB DB。
 - **采集降耗（2026-12 同步）**：
   - `AiContextCollector` 默认启用常驻 Node Worker（stdin/stdout NDJSON 管道，`persistent_worker: true`），传递 `includeToolDetails: false`，复用 `session-parser.mjs` 内部 DB/WAL 缓存与 JIT（热解析由 ~58–102 ms 降至 < 2 ms）；支持空闲超时自动回收（`worker_idle_timeout_sec: 120`）、熄屏/关闭回收与 `session-parser.mjs` `mtime` 热重启。
   - `_build_brain_stamp` 补齐 `telemetry.jsonl` / `powertools-telemetry.jsonl`；`running` 态文件 `stamp` 未变时在 Python 侧本地递增耗时与静默计时，每 `running_reparse_interval_sec`（默认 `30s`）强制走一次 worker 保底校验。
