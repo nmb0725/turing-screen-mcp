@@ -324,15 +324,23 @@ def test_three_source_priority_pyramid_rendering_and_cycle_view():
 
     cyc2 = rt.cycle_ai_view()
     assert cyc2["view"] == "desk_home"
-    assert cyc2["hud_home_dismissed"] is True
-    assert rt.state.codex_auto_suppressed is False
-    assert rt.state.ai_auto_suppressed is False
-    assert rt.state.dsh_auto_suppressed is False
-    assert rt.state.hud_home_dismissed is True
+    assert "hud_home_dismissed" not in cyc2
+    assert rt.state.codex_auto_suppressed is True
+    assert rt.state.ai_auto_suppressed is True
+    assert rt.state.dsh_auto_suppressed is True
     assert renderer._resolve_active_hud_source(rt.state) is None
 
-    # Demoted Codex bot yields to running non-bot DSH (resume HUD resolution)
-    rt.state.hud_home_dismissed = False
+    # Resuming via cycle_ai_view picks active Codex without spuriously activating AGY
+    rt.state.ai_auto_active = False
+    rt.state.codex_auto_active = True
+    rt.state.codex_auto_suppressed = True
+    resumed = rt.cycle_ai_view()
+    assert resumed["view"] == "codex_hud"
+    assert rt.state.ai_auto_active is False
+    assert rt.state.codex_auto_active is True
+    assert rt.state.codex_auto_suppressed is False
+
+    # Demoted Codex bot yields to running non-bot DSH
     rt.state.codex_auto_active = True
     rt.state.dsh_auto_active = True
     rt.state.codex_auto_suppressed = False

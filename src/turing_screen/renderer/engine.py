@@ -173,9 +173,6 @@ class PageRenderer:
         if not self.config.ai_hud.auto_switch:
             self._hud_last_source = None
             return None
-        if state.hud_home_dismissed:
-            self._hud_last_source = None
-            return None
         agy_ready = bool(self.config.ai_hud.enabled and state.ai_auto_active and not state.ai_auto_suppressed)
         codex_ready = bool(
             self.config.codex_hud.enabled
@@ -1639,15 +1636,8 @@ class PageRenderer:
             or (codex_auto_mode and state.get_codex_context().status == "running")
             or (dsh_auto_mode and state.get_dsh_context().status == "running")
         )
-        any_suppressed = (
-            (agy_auto_mode and state.ai_auto_suppressed)
-            or (codex_auto_mode and state.codex_auto_suppressed)
-            or (dsh_auto_mode and state.dsh_auto_suppressed)
-        )
         if page.type == "now_playing":
             return ("AI", "#94A3B8", theme.ok) if (any_auto_mode and any_running) else None
-        if any_auto_mode and any_suppressed:
-            return ("AI 后台", theme.warn, theme.ok) if any_running else ("AI 静音", "#94A3B8", theme.warn)
         return None
 
     def _resolve_desk_home_status_suffix(
@@ -1670,15 +1660,8 @@ class PageRenderer:
             or (codex_auto_mode and state.get_codex_context().status == "running")
             or (dsh_auto_mode and state.get_dsh_context().status == "running")
         )
-        any_suppressed = (
-            (agy_auto_mode and state.ai_auto_suppressed)
-            or (codex_auto_mode and state.codex_auto_suppressed)
-            or (dsh_auto_mode and state.dsh_auto_suppressed)
-        )
         if state.return_snapshot is not None and state.return_target_page_id == page.id:
             return ("临时查看", self.config.theme.ok if (any_auto_mode and any_running) else None)
-        if any_auto_mode and any_suppressed:
-            return ("AI 后台", self.config.theme.ok) if any_running else ("AI 静音", None)
         return None
 
     @staticmethod

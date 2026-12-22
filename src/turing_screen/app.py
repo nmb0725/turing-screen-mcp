@@ -860,6 +860,43 @@ class DisplayRuntime:
         self._last_ai_phase_detail = ctx.phase_detail
         self._last_ai_turn_count = int(ctx.turn_count)
 
+    def _is_unpeeked_desk_home(self) -> bool:
+        active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
+        return (
+            active_page is not None
+            and active_page.type == "desk_home"
+            and self.state.return_snapshot is None
+        )
+
+    def _should_clear_desk_home_suppression(
+        self,
+        *,
+        status: str,
+        prev_status: str,
+        session_id: str,
+        prev_session_id: str,
+        turn_count: int,
+        prev_turn_count: int,
+        fast_turn_ok: bool = False,
+    ) -> bool:
+        active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
+        if active_page is None or active_page.type != "desk_home":
+            return False
+        if fast_turn_ok:
+            return True
+        if status != "running":
+            return False
+        new_conv = bool(session_id) and bool(prev_session_id) and session_id != prev_session_id
+        new_turn = turn_count > prev_turn_count and prev_turn_count > 0
+        reentered_running = prev_status not in ("running", "stale")
+        return reentered_running or new_conv or new_turn
+
+    def _clear_peek_snapshot_on_new_ai_run(self) -> None:
+        snap = self.state.return_snapshot
+        if snap is not None and not snap.media_auto_suppressed:
+            self.state.media_auto_suppressed = False
+        self.state.clear_return_snapshot()
+
     def poll_ai_context_once(self, now_mono: float | None = None, *, force: bool = False) -> bool:
         """Poll local Antigravity session context and drive AI HUD state + alerts."""
         if not self.config.ai_hud.enabled or self._ai_collector is None:
@@ -906,6 +943,14 @@ class DisplayRuntime:
                 self._ai_idle_start_at = 0.0
                 self._clear_auto_trends_if_type(AiTrendsOverlay)
                 return True
+            if (
+                self.state.ai_auto_suppressed
+                and not self.state.ai_auto_active
+                and cur.status not in ("running", "stale")
+                and self._is_unpeeked_desk_home()
+            ):
+                self.state.ai_auto_suppressed = False
+                degraded = True
             return degraded
 
         meaningful_change = (
@@ -922,51 +967,38 @@ class DisplayRuntime:
         # Cold-start / unchanged complete sessions must not pop the HUD: only a
         # running session can activate takeover, while an already-active HUD
         # keeps its idle tail after finishing.
+        fast_turn_ok = (
+            bool(ctx.conversation_id)
+            and self._last_ai_conv_id == ctx.conversation_id
+            and ctx.status == "complete"
+            and ctx.turn_count > self._last_ai_turn_count > 0
+        )
         next_auto = auto_enabled and (
             ctx.status == "running"
             or prev_auto
-            or (
-                bool(ctx.conversation_id)
-                and self._last_ai_conv_id == ctx.conversation_id
-                and ctx.status == "complete"
-                and ctx.turn_count > self._last_ai_turn_count > 0
-            )
+            or fast_turn_ok
         )
         self.state.ai_auto_active = next_auto
-        if self.state.hud_home_dismissed:
-            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
-            on_desk_home = active_page is not None and active_page.type == "desk_home"
-            new_conv = (
-                bool(ctx.conversation_id)
-                and bool(prev_ctx.conversation_id)
-                and ctx.conversation_id != prev_ctx.conversation_id
-            )
-            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
-            reentered_running = prev_ctx.status not in ("running", "stale")
-            if (not auto_enabled) or (
-                ctx.status == "running"
-                and on_desk_home
-                and (reentered_running or new_conv or new_turn)
-            ):
-                self.state.hud_home_dismissed = False
         if not auto_enabled:
             self.state.ai_auto_suppressed = False
-        elif self.state.ai_auto_suppressed and ctx.status == "running":
-            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
-            on_desk_home = active_page is not None and active_page.type == "desk_home"
-            new_conv = (
-                bool(ctx.conversation_id)
-                and bool(prev_ctx.conversation_id)
-                and ctx.conversation_id != prev_ctx.conversation_id
-            )
-            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
-            reentered_running = prev_ctx.status not in ("running", "stale")
-            if on_desk_home and (reentered_running or new_conv or new_turn):
-                self.state.ai_auto_suppressed = False
-                snap = self.state.return_snapshot
-                if snap is not None and not snap.media_auto_suppressed:
-                    self.state.media_auto_suppressed = False
-                self.state.clear_return_snapshot()
+        elif self.state.ai_auto_suppressed and self._should_clear_desk_home_suppression(
+            status=ctx.status,
+            prev_status=prev_ctx.status,
+            session_id=ctx.conversation_id,
+            prev_session_id=prev_ctx.conversation_id,
+            turn_count=ctx.turn_count,
+            prev_turn_count=prev_ctx.turn_count,
+            fast_turn_ok=fast_turn_ok,
+        ):
+            self.state.ai_auto_suppressed = False
+            self._clear_peek_snapshot_on_new_ai_run()
+        elif (
+            self.state.ai_auto_suppressed
+            and not self.state.ai_auto_active
+            and ctx.status not in ("running", "stale")
+            and self._is_unpeeked_desk_home()
+        ):
+            self.state.ai_auto_suppressed = False
         self._handle_ai_alerts(ctx, now_mono=now_m)
 
         idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
@@ -1217,6 +1249,14 @@ class DisplayRuntime:
                 if isinstance(active_ov, AiTrendsOverlay) and active_ov.auto_triggered and active_ov.source == "codex":
                     self.state.clear_overlay()
                 return True
+            if (
+                self.state.codex_auto_suppressed
+                and not self.state.codex_auto_active
+                and cur.status not in ("running", "stale")
+                and self._is_unpeeked_desk_home()
+            ):
+                self.state.codex_auto_suppressed = False
+                degraded = True
             return degraded
 
         meaningful_change = (
@@ -1231,6 +1271,7 @@ class DisplayRuntime:
         self.state.set_codex_context(ctx, updated_at=upd_at)
         auto_enabled = bool(self.config.ai_hud.auto_switch and self.config.codex_hud.auto_switch)
         is_demoted_bot = bool(ctx.is_bot and bot_mode != "include")
+        fast_turn_ok = False
         if ctx.status != "running" and (is_demoted_bot or prev_was_demoted_bot):
             next_auto = False
             self.state.codex_auto_suppressed = False
@@ -1249,40 +1290,26 @@ class DisplayRuntime:
                 or fast_turn_ok
             )
         self.state.codex_auto_active = next_auto
-        if self.state.hud_home_dismissed:
-            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
-            on_desk_home = active_page is not None and active_page.type == "desk_home"
-            new_conv = (
-                bool(ctx.conversation_id)
-                and bool(prev_ctx.conversation_id)
-                and ctx.conversation_id != prev_ctx.conversation_id
-            )
-            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
-            reentered_running = prev_ctx.status not in ("running", "stale")
-            if (not auto_enabled) or (
-                ctx.status == "running"
-                and on_desk_home
-                and (reentered_running or new_conv or new_turn)
-            ):
-                self.state.hud_home_dismissed = False
         if not auto_enabled:
             self.state.codex_auto_suppressed = False
-        elif self.state.codex_auto_suppressed and ctx.status == "running":
-            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
-            on_desk_home = active_page is not None and active_page.type == "desk_home"
-            new_conv = (
-                bool(ctx.conversation_id)
-                and bool(prev_ctx.conversation_id)
-                and ctx.conversation_id != prev_ctx.conversation_id
-            )
-            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
-            reentered_running = prev_ctx.status not in ("running", "stale")
-            if on_desk_home and (reentered_running or new_conv or new_turn):
-                self.state.codex_auto_suppressed = False
-                snap = self.state.return_snapshot
-                if snap is not None and not snap.media_auto_suppressed:
-                    self.state.media_auto_suppressed = False
-                self.state.clear_return_snapshot()
+        elif self.state.codex_auto_suppressed and self._should_clear_desk_home_suppression(
+            status=ctx.status,
+            prev_status=prev_ctx.status,
+            session_id=ctx.conversation_id,
+            prev_session_id=prev_ctx.conversation_id,
+            turn_count=ctx.turn_count,
+            prev_turn_count=prev_ctx.turn_count,
+            fast_turn_ok=fast_turn_ok,
+        ):
+            self.state.codex_auto_suppressed = False
+            self._clear_peek_snapshot_on_new_ai_run()
+        elif (
+            self.state.codex_auto_suppressed
+            and not self.state.codex_auto_active
+            and ctx.status not in ("running", "stale")
+            and self._is_unpeeked_desk_home()
+        ):
+            self.state.codex_auto_suppressed = False
         self._handle_codex_alerts(ctx, now_mono=now_m)
 
         idle_sec = max(0.0, float(self.config.codex_hud.idle_return_sec))
@@ -1567,6 +1594,14 @@ class DisplayRuntime:
                 self._dsh_idle_start_at = 0.0
                 self._clear_auto_trends_if_type(DshTrendsOverlay)
                 return True
+            if (
+                self.state.dsh_auto_suppressed
+                and not self.state.dsh_auto_active
+                and cur.status not in ("running", "stale")
+                and self._is_unpeeked_desk_home()
+            ):
+                self.state.dsh_auto_suppressed = False
+                degraded = True
             return degraded
 
         meaningful_change = (
@@ -1582,6 +1617,7 @@ class DisplayRuntime:
         self.state.set_dsh_context(ctx, updated_at=upd_at)
         auto_enabled = bool(self.config.ai_hud.auto_switch and self.config.dsh_hud.auto_switch)
         is_demoted_bot = bool(ctx.is_bot and bot_mode != "include")
+        fast_turn_ok = False
         if ctx.status != "running" and (is_demoted_bot or prev_was_demoted_bot):
             next_auto = False
             self.state.dsh_auto_suppressed = False
@@ -1600,40 +1636,26 @@ class DisplayRuntime:
                 or fast_turn_ok
             )
         self.state.dsh_auto_active = next_auto
-        if self.state.hud_home_dismissed:
-            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
-            on_desk_home = active_page is not None and active_page.type == "desk_home"
-            new_sess = (
-                bool(ctx.session_id)
-                and bool(prev_ctx.session_id)
-                and ctx.session_id != prev_ctx.session_id
-            )
-            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
-            reentered_running = prev_ctx.status not in ("running", "stale")
-            if (not auto_enabled) or (
-                ctx.status == "running"
-                and on_desk_home
-                and (reentered_running or new_sess or new_turn)
-            ):
-                self.state.hud_home_dismissed = False
         if not auto_enabled:
             self.state.dsh_auto_suppressed = False
-        elif self.state.dsh_auto_suppressed and ctx.status == "running":
-            active_page = self.renderer._pages_by_id.get(self.state.active_page_id)
-            on_desk_home = active_page is not None and active_page.type == "desk_home"
-            new_sess = (
-                bool(ctx.session_id)
-                and bool(prev_ctx.session_id)
-                and ctx.session_id != prev_ctx.session_id
-            )
-            new_turn = ctx.turn_count > prev_ctx.turn_count and prev_ctx.turn_count > 0
-            reentered_running = prev_ctx.status not in ("running", "stale")
-            if on_desk_home and (reentered_running or new_sess or new_turn):
-                self.state.dsh_auto_suppressed = False
-                snap = self.state.return_snapshot
-                if snap is not None and not snap.media_auto_suppressed:
-                    self.state.media_auto_suppressed = False
-                self.state.clear_return_snapshot()
+        elif self.state.dsh_auto_suppressed and self._should_clear_desk_home_suppression(
+            status=ctx.status,
+            prev_status=prev_ctx.status,
+            session_id=ctx.session_id,
+            prev_session_id=prev_ctx.session_id,
+            turn_count=ctx.turn_count,
+            prev_turn_count=prev_ctx.turn_count,
+            fast_turn_ok=fast_turn_ok,
+        ):
+            self.state.dsh_auto_suppressed = False
+            self._clear_peek_snapshot_on_new_ai_run()
+        elif (
+            self.state.dsh_auto_suppressed
+            and not self.state.dsh_auto_active
+            and ctx.status not in ("running", "stale")
+            and self._is_unpeeked_desk_home()
+        ):
+            self.state.dsh_auto_suppressed = False
         self._handle_dsh_alerts(ctx, now_mono=now_m)
 
         idle_sec = max(0.0, float(self.config.ai_hud.idle_return_sec))
@@ -1697,6 +1719,8 @@ class DisplayRuntime:
                 self._last_ai_retry_count = 0
                 self._last_ai_silent_alert_key = None
             elif self.enable_ai_hud:
+                if self._is_unpeeked_desk_home():
+                    self.state.ai_auto_suppressed = False
                 if self._ai_collector is None:
                     self._ai_collector = AiContextCollector(self.config.ai_hud)
                 try:
@@ -1736,6 +1760,8 @@ class DisplayRuntime:
                 self._last_codex_phase = ""
                 self._last_codex_turn_count = 0
             elif self.enable_codex_hud:
+                if self._is_unpeeked_desk_home():
+                    self.state.codex_auto_suppressed = False
                 if self._codex_collector is None:
                     self._codex_collector = CodexContextCollector(self.config.codex_hud)
                 try:
@@ -1809,6 +1835,8 @@ class DisplayRuntime:
                 self._last_dsh_waiting_sig = None
                 self._last_dsh_retry_count = 0
             elif self.enable_dsh_hud:
+                if self._is_unpeeked_desk_home():
+                    self.state.dsh_auto_suppressed = False
                 if self._dsh_collector is None:
                     self._dsh_collector = DshContextCollector(self.config.dsh_hud)
                 try:
@@ -2273,7 +2301,6 @@ class DisplayRuntime:
         return self._frame_epoch
 
     def _sync_ai_suppression_for_page(self, page_id: str) -> None:
-        self.state.hud_home_dismissed = False
         page_cfg = self.renderer._pages_by_id.get(page_id)
         if page_cfg is not None and page_cfg.type == "desk_home":
             self.state.ai_auto_suppressed = False
@@ -3148,17 +3175,44 @@ class DisplayRuntime:
         if isinstance(active_ov, (AiTrendsOverlay, DshTrendsOverlay)):
             self.state.clear_overlay()
             self.state.clear_return_snapshot()
-            # Exiting the trends view returns to the default home state: clear every
-            # auto-takeover suppression flag AND the HUD takeover slot itself so the
-            # plain desk_home shows (no "AI 静音"/"AI 后台" chip, no HUD overlay).
-            self.state.ai_auto_suppressed = False
-            self.state.codex_auto_suppressed = False
-            self.state.dsh_auto_suppressed = False
             self.state.media_auto_suppressed = False
-            self.state.ai_auto_active = False
-            self.state.codex_auto_active = False
-            self.state.dsh_auto_active = False
-            self.state.hud_home_dismissed = True
+            agy_running = (
+                self.config.ai_hud.enabled
+                and self.config.ai_hud.auto_switch
+                and self.state.get_ai_context().status in ("running", "stale")
+            )
+            if agy_running:
+                self.state.ai_auto_suppressed = True
+            else:
+                self.state.ai_auto_active = False
+                self.state.ai_auto_suppressed = False
+                self._ai_idle_start_at = 0.0
+
+            codex_running = (
+                self.config.codex_hud.enabled
+                and self.config.ai_hud.auto_switch
+                and self.config.codex_hud.auto_switch
+                and self.state.get_codex_context().status in ("running", "stale")
+            )
+            if codex_running:
+                self.state.codex_auto_suppressed = True
+            else:
+                self.state.codex_auto_active = False
+                self.state.codex_auto_suppressed = False
+                self._codex_idle_start_at = 0.0
+
+            dsh_running = (
+                self.config.dsh_hud.enabled
+                and self.config.ai_hud.auto_switch
+                and self.config.dsh_hud.auto_switch
+                and self.state.get_dsh_context().status in ("running", "stale")
+            )
+            if dsh_running:
+                self.state.dsh_auto_suppressed = True
+            else:
+                self.state.dsh_auto_active = False
+                self.state.dsh_auto_suppressed = False
+                self._dsh_idle_start_at = 0.0
             if "desk_home" in self.state.page_ids:
                 self.state.set_page("desk_home")
             self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
@@ -3169,10 +3223,9 @@ class DisplayRuntime:
                 "ok": True,
                 "view": view,
                 "active_page_id": self.state.active_page_id,
-                "ai_auto_suppressed": False,
-                "codex_auto_suppressed": False,
-                "dsh_auto_suppressed": False,
-                "hud_home_dismissed": True,
+                "ai_auto_suppressed": self.state.ai_auto_suppressed,
+                "codex_auto_suppressed": self.state.codex_auto_suppressed,
+                "dsh_auto_suppressed": self.state.dsh_auto_suppressed,
             }
 
         active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
@@ -3215,9 +3268,16 @@ class DisplayRuntime:
         self.state.codex_auto_suppressed = False
         self.state.dsh_auto_suppressed = False
         self.state.media_auto_suppressed = False
-        self.state.hud_home_dismissed = False
-        use_codex = bool(self.config.codex_hud.enabled and not self.config.ai_hud.enabled)
-        use_dsh = bool(self.config.dsh_hud.enabled and not self.config.ai_hud.enabled and not self.config.codex_hud.enabled)
+        resumed_src = self.renderer._resolve_active_hud_source(self.state)
+        use_dsh = resumed_src == "dsh" or bool(
+            self.config.dsh_hud.enabled
+            and not self.config.ai_hud.enabled
+            and not self.config.codex_hud.enabled
+        )
+        use_codex = (not use_dsh) and (
+            resumed_src == "codex"
+            or bool(self.config.codex_hud.enabled and not self.config.ai_hud.enabled)
+        )
         if use_dsh:
             if self._dsh_collector is not None:
                 try:

@@ -573,7 +573,7 @@ def test_api_sd_ai_cycle_with_and_without_music():
     assert st2["ai_auto_suppressed"] is False
     assert st2["codex_auto_suppressed"] is False
     assert st2["dsh_auto_suppressed"] is False
-    assert st2["hud_home_dismissed"] is True
+    assert "hud_home_dismissed" not in st2
     assert st2["ai_auto_active"] is False
     assert rt.renderer._resolve_active_hud_source(rt.state) is None
 
@@ -584,7 +584,6 @@ def test_api_sd_ai_cycle_with_and_without_music():
     st3 = client.get("/api/status").json()
     assert st3["ai_auto_active"] is True
     assert st3["ai_auto_suppressed"] is False
-    assert st3["hud_home_dismissed"] is False
 
     # 2. With music playing: ai_hud (mini bar) -> ai_trends -> now_playing -> ai_hud
     rt.state.set_media(
@@ -602,9 +601,9 @@ def test_api_sd_ai_cycle_with_and_without_music():
     img_ai_music = renderer.render(rt.state, now=fixed_dt)
 
     assert client.get("/api/sd/ai/cycle").json()["view"] == "ai_trends"
-    rt.state.ai_auto_active = False  # simulate idle so default home shows full now_playing
     m2 = client.get("/api/sd/ai/cycle").json()
     assert m2["view"] == "now_playing"
+    assert rt.state.ai_auto_active is False
     assert rt.state.ai_auto_suppressed is False
     assert rt.state.codex_auto_suppressed is False
     assert rt.state.dsh_auto_suppressed is False
@@ -1367,13 +1366,13 @@ def test_now_playing_and_desk_home_mode_badges():
     rt.state.ai_auto_suppressed = False
     img_auto_clean = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
 
-    # 2. desk_home auto-music with AI suppressed & idle/complete (right cue "● AI 静音")
+    # 2. desk_home auto-music with AI suppressed & idle/complete stays clean (no AI muted chip)
     rt.state.set_ai_context(parse_session_payload(_sample_payload(status="complete")))
     rt.state.ai_auto_active = True
     rt.state.ai_auto_suppressed = True
     img_desk_muted = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
 
-    # 3. desk_home auto-music with AI suppressed & running (right cue "● AI 后台")
+    # 3. desk_home auto-music with AI suppressed & running stays clean (no AI background chip)
     rt.state.set_ai_context(parse_session_payload(_sample_payload(status="running")))
     img_desk_bg = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
 
@@ -1386,11 +1385,10 @@ def test_now_playing_and_desk_home_mode_badges():
     img_pinned_run = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
 
     badge_box = (220, 126, 458, 150)
-    badge_crops = [
-        img.crop(badge_box).tobytes()
-        for img in (img_auto_clean, img_desk_muted, img_desk_bg, img_pinned_idle, img_pinned_run)
-    ]
-    assert len(set(badge_crops)) == 5
+    assert img_desk_muted.crop(badge_box).tobytes() == img_auto_clean.crop(badge_box).tobytes()
+    assert img_desk_bg.crop(badge_box).tobytes() == img_auto_clean.crop(badge_box).tobytes()
+    badge_crops = [img.crop(badge_box).tobytes() for img in (img_auto_clean, img_pinned_idle, img_pinned_run)]
+    assert len(set(badge_crops)) == 3
 
     # Pinned now_playing without music & with AI HUD disabled both render cleanly
     rt.state.set_media(MediaPlaybackState())
@@ -1424,8 +1422,9 @@ def test_now_playing_and_desk_home_mode_badges():
     img_home_peek = rt.render_once(push_hardware=False, sample_system=False, now=fixed_dt)
 
     home_badge_box = (20, 186, 268, 210)
-    home_crops = [img.crop(home_badge_box).tobytes() for img in (img_home_clean, img_home_muted, img_home_bg, img_home_peek)]
-    assert len(set(home_crops)) == 4
+    assert img_home_muted.crop(home_badge_box).tobytes() == img_home_clean.crop(home_badge_box).tobytes()
+    assert img_home_bg.crop(home_badge_box).tobytes() == img_home_clean.crop(home_badge_box).tobytes()
+    assert img_home_peek.crop(home_badge_box).tobytes() != img_home_clean.crop(home_badge_box).tobytes()
 
 
 def test_desk_home_ai_suppression_auto_resets_on_new_run():
@@ -1458,21 +1457,17 @@ def test_desk_home_ai_suppression_auto_resets_on_new_run():
     assert rt.state.ai_auto_active is True
     assert rt.state.ai_auto_suppressed is False
 
-    # Exit via cycle_ai_view -> desk_home clears all suppression flags (default home state)
+    # Exit via cycle_ai_view while AGY is running suppresses only AGY for this turn
     assert rt.cycle_ai_view()["view"] == "ai_trends"
-    assert rt.cycle_ai_view()["ai_auto_suppressed"] is False
+    exit_res = rt.cycle_ai_view()
+    assert exit_res["ai_auto_suppressed"] is True
+    assert "hud_home_dismissed" not in exit_res
     assert rt.state.active_page_id == "desk_home"
-    assert rt.state.ai_auto_suppressed is False
+    assert rt.state.ai_auto_active is True
+    assert rt.state.ai_auto_suppressed is True
     assert rt.state.codex_auto_suppressed is False
     assert rt.state.dsh_auto_suppressed is False
-    assert rt.state.hud_home_dismissed is True
-    # Dismissed HUD slot blocks takeover even when auto_active is re-armed
-    rt.state.ai_auto_active = True
     assert rt.renderer._resolve_active_hud_source(rt.state) is None
-    rt.state.ai_auto_active = False
-
-    # Suppress explicitly (as peek/cycle-exit would previously) to verify auto-reset on new run
-    rt.state.ai_auto_suppressed = True
 
     # Same running turn stays suppressed
     mock_ai.poll.return_value = _make_ctx("c1", "running", 3)
@@ -1491,17 +1486,16 @@ def test_desk_home_ai_suppression_auto_resets_on_new_run():
     rt.poll_ai_context_once(now_mono=19.0)
     assert rt.state.ai_auto_suppressed is True
 
-    # Completion stays suppressed (until idle_return_sec or next run)
+    # Completion stays suppressed and does NOT pop auto-trends for the dismissed turn
     mock_ai.poll.return_value = _make_ctx("c1", "complete", 3)
     rt.poll_ai_context_once(now_mono=22.0)
     assert rt.state.ai_auto_suppressed is True
-    rt.clear_overlay()
+    assert rt.state.get_active_overlay() is None
 
     # New run (complete -> running, turn 4) clears suppression and wakes loop
     mock_ai.poll.return_value = _make_ctx("c1", "running", 4)
     assert rt.poll_ai_context_once(now_mono=30.0) is True
     assert rt.state.ai_auto_suppressed is False
-    assert rt.state.hud_home_dismissed is False
 
     # Direct turn increment while still running also clears suppression
     rt.state.ai_auto_suppressed = True
@@ -1549,6 +1543,109 @@ def test_desk_home_ai_suppression_auto_resets_on_new_run():
     mock_ai.poll.return_value = _make_ctx("c3", "running", 2)
     rt.poll_ai_context_once(now_mono=80.0)
     assert rt.state.ai_auto_suppressed is True
+
+
+def test_per_source_suppression_isolation_and_stale_cleanup():
+    from turing_screen.state import DshContextState
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.auto_show_trends = True
+    cfg.codex_hud.enabled = True
+    cfg.codex_hud.auto_switch = False
+    cfg.dsh_hud.enabled = True
+    cfg.dsh_hud.auto_switch = True
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=True,
+        enable_codex_hud=True,
+        enable_dsh_hud=True,
+    )
+    mock_ai = MagicMock(fail_streak=0, last_error="")
+    mock_codex = MagicMock(fail_streak=0, last_error="")
+    mock_dsh = MagicMock(fail_streak=0, last_error="")
+    rt._ai_collector = mock_ai
+    rt._codex_collector = mock_codex
+    rt._dsh_collector = mock_dsh
+
+    def _agy(conv_id: str, status: str, turn_count: int) -> AiContextState:
+        p = _sample_payload(status=status)
+        p["conversationId"] = conv_id
+        p["telemetry"]["turnCount"] = turn_count
+        return parse_session_payload(p, updated_at=100.0)
+
+    # Dismiss running AGY via cycle_ai_view
+    mock_ai.poll.return_value = _agy("a1", "running", 2)
+    assert rt.poll_ai_context_once(now_mono=10.0) is True
+    assert rt.cycle_ai_view()["view"] == "ai_trends"
+    assert rt.cycle_ai_view()["ai_auto_suppressed"] is True
+    assert rt.state.ai_auto_suppressed is True
+    assert rt.renderer._resolve_active_hud_source(rt.state) is None
+
+    # 1. Codex enabled with auto_switch=False polling must NOT clear AGY suppression
+    mock_codex.poll.return_value = AiContextState(
+        conversation_id="cdx-1", status="running", source="codex", turn_count=1
+    )
+    rt.poll_codex_context_once(now_mono=11.0)
+    assert rt.state.ai_auto_suppressed is True
+    assert rt.renderer._resolve_active_hud_source(rt.state) is None
+
+    # 2. Background Codex/DSH bot starting a run must NOT clear AGY suppression
+    cfg.codex_hud.auto_switch = True
+    mock_codex.poll.return_value = AiContextState(
+        conversation_id="cdx-bot", is_bot=True, status="running", source="codex", turn_count=1
+    )
+    rt.poll_codex_context_once(now_mono=12.0)
+    mock_dsh.poll.return_value = DshContextState(
+        session_id="dsh-bot", is_bot=True, status="running", turn_count=1
+    )
+    rt.poll_dsh_context_once(now_mono=13.0)
+    assert rt.state.ai_auto_suppressed is True
+    assert rt.renderer._resolve_active_hud_source(rt.state) != "agy"
+
+    # 3. Peek event_feed and return preserves ai_auto_suppressed on desk_home
+    rt.toggle_page("desk_home", "event_feed")
+    assert rt.state.active_page_id == "event_feed"
+    rt.toggle_page("desk_home", "event_feed")
+    assert rt.state.active_page_id == "desk_home"
+    assert rt.state.ai_auto_suppressed is True
+
+    # 4. Fast turn (complete N -> complete N+1) clears suppression and triggers trends + summary HUD
+    rt.state.ai_auto_active = True
+    rt.state.set_ai_context(_agy("a1", "complete", 2), updated_at=14.0)
+    rt._last_ai_conv_id = "a1"
+    rt._last_ai_status = "complete"
+    rt._last_ai_turn_count = 2
+    mock_ai.poll.return_value = _agy("a1", "complete", 3)
+    assert rt.poll_ai_context_once(now_mono=15.0) is True
+    assert rt.state.ai_auto_suppressed is False
+    assert rt.state.ai_auto_active is True
+    assert isinstance(rt.state.get_active_overlay(), AiTrendsOverlay)
+    rt.clear_overlay()
+
+    # 5. Stale idle suppression on unpeeked desk_home is auto-cleaned by poll and set_ai_hud_enabled(True)
+    rt.state.ai_auto_active = False
+    rt.state.ai_auto_suppressed = True
+    rt.state.set_ai_context(_agy("a1", "complete", 3), updated_at=16.0)
+    mock_ai.poll.return_value = None
+    assert rt.poll_ai_context_once(now_mono=18.0) is True
+    assert rt.state.ai_auto_suppressed is False
+
+    rt.state.ai_auto_active = False
+    rt.state.ai_auto_suppressed = True
+    mock_ai.poll.return_value = _agy("a1", "complete", 3)
+    assert rt.poll_ai_context_once(now_mono=19.0) is True
+    assert rt.state.ai_auto_suppressed is False
+
+    rt.state.ai_auto_active = False
+    rt.state.ai_auto_suppressed = True
+    rt.set_ai_hud_enabled(True)
+    assert rt.state.ai_auto_suppressed is False
 
 
 def test_agy_10s_trends_then_20s_bar_summary_lifecycle():
