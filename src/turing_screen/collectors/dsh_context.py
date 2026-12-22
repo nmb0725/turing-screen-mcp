@@ -533,6 +533,7 @@ class _StepEntry:
     tool_names: list[str] = field(default_factory=list)
     tool_details: list[str] = field(default_factory=list)
     failed_tag: str = ""
+    failed_detail: str = ""
 
 
 class DshSessionFolder:
@@ -629,6 +630,7 @@ class DshSessionFolder:
         self._turn_steps: list[_StepEntry] = []
         self._active_step_entry: _StepEntry | None = None
         self._step_by_call_id: dict[str, _StepEntry] = {}
+        self._detail_by_call_id: dict[str, str] = {}
 
         self.active_subagents: int = 0
         self.last_event_seq: int = -1
@@ -820,6 +822,7 @@ class DshSessionFolder:
             self._turn_steps.clear()
             self._active_step_entry = None
             self._step_by_call_id.clear()
+            self._detail_by_call_id.clear()
             self.todos = []
             self.open_step_num = 0
             self.open_step_start_ms = None
@@ -929,6 +932,7 @@ class DshSessionFolder:
             step_entry.tool_names.append(tool_name)
             step_entry.tool_details.append(detail)
             self._step_by_call_id[key] = step_entry
+            self._detail_by_call_id[key] = detail
             if tool_name == "ask_user_question":
                 self.pending_waiting[key] = DshWaitingInfo(
                     kind="question",
@@ -991,6 +995,11 @@ class DshSessionFolder:
                 if act_status in ("failed", "killed"):
                     step_entry.status = act_status
                     step_entry.failed_tag = tag
+                    step_entry.failed_detail = (
+                        pending.detail
+                        if pending is not None and pending.detail
+                        else self._detail_by_call_id.get(call_id, "")
+                    ) or step_entry.failed_detail
                 if not self.pending_tools and self.open_step_start_ms is None:
                     if step_entry.status == "running":
                         step_entry.status = "complete"
@@ -1104,6 +1113,9 @@ class DshSessionFolder:
                 if step_entry is not None:
                     step_entry.status = norm_status
                     step_entry.failed_tag = tag
+                    step_entry.failed_detail = (
+                        self._detail_by_call_id.get(cid) or label or step_entry.failed_detail
+                    )
             return
 
         if ev_type == "todo/write":
@@ -1300,92 +1312,76 @@ class DshSessionFolder:
         return f"第 {cur_step} 步 · 理解任务需求"
 
     @staticmethod
-    def _format_active_tool_summary(tool_name: str, pending_count: int) -> str:
-        if pending_count > 1:
-            return f"执行 {pending_count} 项工具"
+    def _format_tool_action(tool_name: str, detail: str, *, active: bool = False) -> str:
         low = (tool_name or "").strip().lower()
+        det = (detail or "").strip()
         if low == "bash":
-            return "执行命令中"
-        if low in ("read", "read_image"):
-            return "研读文件中"
-        if low in ("grep", "glob"):
-            return "检索代码中"
+            return det if det else ("执行命令中" if active else "执行命令")
         if low in ("edit", "write", "apply_patch"):
-            return "修改文件中"
+            if det and det != "apply_patch":
+                return f"修改 {det}"
+            return "修改文件中" if active else "修改文件"
+        if low in ("read", "read_image"):
+            return f"研读 {det}" if det else ("研读文件中" if active else "研读文件")
+        if low in ("grep", "glob"):
+            return f"检索 {det}" if det else ("检索代码中" if active else "检索代码")
         if low in ("web_search", "fetch"):
-            return "联网检索中"
+            return f"联网 {det}" if det else ("联网检索中" if active else "联网检索")
+        if low == "skill":
+            return f"技能 {det}" if det else ("加载技能中" if active else "加载技能")
+        if low in ("todo_write", "todo/write"):
+            return "更新计划中" if active else "更新计划"
         if low in ("ask_user_question", "exit_plan_mode"):
-            return "等待人工确认"
-        return "执行工具中"
+            return "等待人工确认" if active else "人工确认"
+        return det if det else ("执行工具中" if active else "调用工具")
+
+    @staticmethod
+    def _format_active_tool_summary(tool_name: str, detail: str, pending_count: int) -> str:
+        base = DshSessionFolder._format_tool_action(tool_name, detail, active=True)
+        if pending_count > 1:
+            return f"{pending_count}项 · {base}"
+        return base
 
     @staticmethod
     def _format_completed_step_summary(entry: _StepEntry) -> str:
-        if entry.status == "killed":
-            return f"执行中止 {entry.failed_tag}".strip()
-        if entry.status == "failed":
+        if entry.status in ("failed", "killed"):
+            code_lbl = entry.failed_tag.strip("[]").strip()
+            det = (entry.failed_detail or "").strip()
+            if not det:
+                for d in reversed(entry.tool_details):
+                    if d and d.strip():
+                        det = d.strip()
+                        break
+            if det:
+                if code_lbl:
+                    return f"{code_lbl} · {det}"
+                return f"已中止 · {det}" if entry.status == "killed" else f"异常 · {det}"
+            if entry.status == "killed":
+                return f"执行中止 {entry.failed_tag}".strip()
             return f"执行异常 {entry.failed_tag}".strip()
         if not entry.tool_names:
             return "完成推理"
 
-        def _cat(name: str) -> str:
-            low = (name or "").strip().lower()
-            if low in ("edit", "write", "apply_patch"):
-                return "edit"
-            if low in ("read", "read_image"):
-                return "read"
-            if low in ("grep", "glob"):
-                return "search"
-            if low == "bash":
-                return "cmd"
-            if low in ("web_search", "fetch"):
-                return "web"
-            if low == "skill":
-                return "skill"
-            if low in ("todo_write", "todo/write"):
-                return "todo"
-            if low in ("ask_user_question", "exit_plan_mode"):
-                return "ask"
-            return "tool"
+        pairs = [
+            (name, entry.tool_details[i] if i < len(entry.tool_details) else "")
+            for i, name in enumerate(entry.tool_names)
+        ]
+        if len(pairs) == 1:
+            chosen_name, chosen_det = pairs[0]
+        else:
+            edit_pairs = [
+                p for p in pairs if (p[0] or "").strip().lower() in ("edit", "write", "apply_patch")
+            ]
+            if edit_pairs:
+                chosen_name, chosen_det = edit_pairs[-1]
+            else:
+                non_empty = [p for p in pairs if (p[1] or "").strip()]
+                chosen_name, chosen_det = non_empty[-1] if non_empty else pairs[-1]
 
-        mapped = [_cat(name) for name in entry.tool_names]
-        n = len(mapped)
-        cats = set(mapped)
-        if n == 1:
-            cat = mapped[0]
-            det = entry.tool_details[0] if entry.tool_details else ""
-            if cat == "edit":
-                if det and len(det) <= 12 and det != "apply_patch":
-                    return f"修改 {det}"
-                return "修改文件"
-            if cat == "read":
-                if det and len(det) <= 12:
-                    return f"研读 {det}"
-                return "研读文件"
-            if cat == "search":
-                return "检索代码"
-            if cat == "cmd":
-                return "执行命令"
-            if cat == "web":
-                return "联网检索"
-            if cat == "skill":
-                return "加载技能"
-            if cat == "todo":
-                return "更新计划"
-            if cat == "ask":
-                return "人工确认"
-            return "调用工具"
-
-        if "edit" in cats:
-            return f"修改代码 ({n} 工具)" if len(cats) > 1 else f"修改文件 ×{n}"
-        if cats == {"cmd"}:
-            return f"执行命令 ×{n}"
-        if cats == {"read"}:
-            return f"研读文件 ×{n}"
-        if cats == {"search"}:
-            return f"检索代码 ×{n}"
-        if cats == {"tool"}:
-            return f"调用工具 ×{n}"
-        return f"执行 {n} 项工具"
+        base = DshSessionFolder._format_tool_action(chosen_name, chosen_det, active=False)
+        if len(pairs) > 1 and len(base) <= 16:
+            return f"{base} (+{len(pairs) - 1})"
+        return base
 
     def _build_recent_steps(
         self,
@@ -1415,10 +1411,14 @@ class DshSessionFolder:
                 elif st_phase == "tool":
                     summary = self._format_active_tool_summary(
                         last_pt.name if last_pt is not None else "",
+                        last_pt.detail if last_pt is not None else "",
                         len(self.pending_tools),
                     )
                 elif st_phase == "background":
-                    summary = "后台任务运行中"
+                    last_job = list(self.active_jobs_by_id.values())[-1] if self.active_jobs_by_id else None
+                    summary = (last_job.label or "").strip() if last_job is not None else ""
+                    if not summary:
+                        summary = "后台任务运行中"
                 else:
                     summary = "模型推理决策中"
             else:

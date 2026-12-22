@@ -4053,10 +4053,13 @@ class PageRenderer:
                         )
                     ]
                 elif ph_low == "tool":
+                    tool_sum = (dsh.phase_detail or "").strip()
+                    if " · " in tool_sum:
+                        tool_sum = tool_sum.split(" · ", 1)[1].strip()
                     vis_steps = [
                         DshStepItem(
                             step=step_n,
-                            summary="执行工具中",
+                            summary=tool_sum or "执行工具中",
                             status="running",
                             phase="tool",
                             duration_ms=dsh.phase_elapsed_ms,

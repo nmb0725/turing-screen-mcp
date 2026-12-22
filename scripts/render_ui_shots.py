@@ -299,8 +299,8 @@ def _dsh_d1() -> DshContextState:
         ],
         recent_steps=[
             DshStepItem(13, "修改 engine.py", "complete", "complete", 2_100.0, 1),
-            DshStepItem(14, "执行异常 [exit 2]", "failed", "failed", 1_840.0, 1, "[exit 2]"),
-            DshStepItem(15, "执行命令中", "running", "tool", 6_000.0, 1),
+            DshStepItem(14, "exit 2 · ruff check src", "failed", "failed", 1_840.0, 1, "[exit 2]"),
+            DshStepItem(15, "pytest -v", "running", "tool", 6_000.0, 1),
         ],
     )
 

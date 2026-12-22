@@ -2018,7 +2018,7 @@ def test_dsh_recent_steps_real_ordering_collapses_bash_and_tracks_failures():
     assert mid_tool.recent_steps[0].step == 1
     assert mid_tool.recent_steps[0].status == "running"
     assert mid_tool.recent_steps[0].phase == "tool"
-    assert mid_tool.recent_steps[0].summary == "执行命令中"
+    assert mid_tool.recent_steps[0].summary == "pytest -q"
     assert "bash" not in mid_tool.recent_steps[0].summary.lower()
 
     folder.feed_event({"type": "tool/result", "seq": 5, "time": t0 + 1500, "data": {"callId": "b1", "content": "ok"}})
@@ -2048,7 +2048,7 @@ def test_dsh_recent_steps_real_ordering_collapses_bash_and_tracks_failures():
     after_retry = folder.build_snapshot(now_wall_ms=t0 + 3000, now_mono=3.0)
     assert [s.step for s in after_retry.recent_steps] == [1, 2]
     assert after_retry.recent_steps[0].status == "complete"
-    assert after_retry.recent_steps[0].summary == "执行命令 ×2"
+    assert after_retry.recent_steps[0].summary == "git status (+1)"
     assert after_retry.recent_steps[0].tool_count == 2
     assert after_retry.recent_steps[0].duration_ms == 1900.0
     assert "bash" not in after_retry.recent_steps[0].summary.lower()
@@ -2097,7 +2097,7 @@ def test_dsh_recent_steps_real_ordering_collapses_bash_and_tracks_failures():
     )
     folder.feed_event({"type": "step/end", "seq": 21, "time": t0 + 4020, "data": {"turn": 1, "step": 3}})
 
-    # Step 4 edit single file + Step 5 thinking
+    # Step 4 edit single file + Step 5 long bash description (2 calls) + Step 6 thinking
     folder.feed_event({"type": "step/start", "seq": 22, "time": t0 + 4100, "data": {"turn": 1, "step": 4}})
     folder.feed_event(
         {
@@ -2110,33 +2110,67 @@ def test_dsh_recent_steps_real_ordering_collapses_bash_and_tracks_failures():
     folder.feed_event({"type": "tool/result", "seq": 24, "time": t0 + 4250, "data": {"callId": "e1", "content": "ok"}})
     folder.feed_event({"type": "step/end", "seq": 25, "time": t0 + 4260, "data": {"turn": 1, "step": 4}})
     folder.feed_event({"type": "step/start", "seq": 26, "time": t0 + 4300, "data": {"turn": 1, "step": 5}})
+    folder.feed_event(
+        {
+            "type": "tool/call",
+            "seq": 27,
+            "time": t0 + 4320,
+            "data": {
+                "callId": "d1",
+                "name": "bash",
+                "arguments": json.dumps({"description": "Run full test suite", "command": "pytest -q"}),
+            },
+        }
+    )
+    folder.feed_event({"type": "tool/result", "seq": 28, "time": t0 + 4350, "data": {"callId": "d1", "content": "ok"}})
+    folder.feed_event(
+        {
+            "type": "tool/call",
+            "seq": 29,
+            "time": t0 + 4360,
+            "data": {
+                "callId": "d2",
+                "name": "bash",
+                "arguments": json.dumps(
+                    {"description": "Check working tree status and recent commits", "command": "git status"}
+                ),
+            },
+        }
+    )
+    folder.feed_event({"type": "tool/result", "seq": 30, "time": t0 + 4390, "data": {"callId": "d2", "content": "ok"}})
+    folder.feed_event({"type": "step/end", "seq": 31, "time": t0 + 4400, "data": {"turn": 1, "step": 5}})
+    folder.feed_event({"type": "step/start", "seq": 32, "time": t0 + 4450, "data": {"turn": 1, "step": 6}})
 
     snap = folder.build_snapshot(now_wall_ms=t0 + 4800, now_mono=5.0)
-    assert [s.step for s in snap.recent_steps] == [1, 2, 3, 4, 5]
+    assert [s.step for s in snap.recent_steps] == [1, 2, 3, 4, 5, 6]
     assert snap.recent_steps[1].status == "failed"
     assert snap.recent_steps[1].failed_tag == "[exit 2]"
-    assert snap.recent_steps[1].summary == "执行异常 [exit 2]"
+    assert snap.recent_steps[1].summary == "exit 2 · ruff check"
     assert snap.recent_steps[2].status == "killed"
     assert snap.recent_steps[2].failed_tag == "[killed]"
-    assert snap.recent_steps[2].summary == "执行中止 [killed]"
+    assert snap.recent_steps[2].summary == "killed · sleep 999"
     assert snap.recent_steps[3].summary == "修改 engine.py"
-    assert snap.recent_steps[4].status == "running"
-    assert snap.recent_steps[4].summary == "模型推理决策中"
-    assert len(snap.to_dict()["recent_steps"]) == 5
+    assert snap.recent_steps[4].summary == "Check working tree status and recent commits"
+    assert snap.recent_steps[4].tool_count == 2
+    assert "bash" not in snap.recent_steps[4].summary.lower()
+    assert "(+1)" not in snap.recent_steps[4].summary
+    assert snap.recent_steps[5].status == "running"
+    assert snap.recent_steps[5].summary == "模型推理决策中"
+    assert len(snap.to_dict()["recent_steps"]) == 6
 
     # Next turn clears previous turn's steps
-    folder.feed_event({"type": "turn/start", "seq": 27, "time": t0 + 5000, "data": {"turn": 2}})
+    folder.feed_event({"type": "turn/start", "seq": 33, "time": t0 + 5000, "data": {"turn": 2}})
     assert folder.build_snapshot(now_wall_ms=t0 + 5100, now_mono=6.0).recent_steps == []
 
 
 def test_dsh_d1_renders_step_only_rows_across_orientations_and_music():
     steps_tool = [
         DshStepItem(12, "研读 engine.py", "complete", "complete", 900.0, 1),
-        DshStepItem(13, "执行异常 [exit 2]", "failed", "failed", 1500.0, 1, "[exit 2]"),
-        DshStepItem(14, "执行命令中", "running", "tool", 4200.0, 1),
+        DshStepItem(13, "exit 2 · ruff check src", "failed", "failed", 1500.0, 1, "[exit 2]"),
+        DshStepItem(14, "pytest -v", "running", "tool", 4200.0, 1),
     ]
     steps_think = [
-        DshStepItem(13, "执行命令 ×2", "complete", "complete", 2100.0, 2),
+        DshStepItem(13, "git status (+1)", "complete", "complete", 2100.0, 2),
         DshStepItem(14, "模型推理决策中", "running", "thinking", 5000.0, 0),
     ]
     danger_bg = parse_color("#3A1A20")
