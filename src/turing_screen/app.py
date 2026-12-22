@@ -3099,9 +3099,11 @@ class DisplayRuntime:
         if isinstance(active_ov, (AiTrendsOverlay, DshTrendsOverlay)):
             self.state.clear_overlay()
             self.state.clear_return_snapshot()
-            self.state.ai_auto_suppressed = True
-            self.state.codex_auto_suppressed = True
-            self.state.dsh_auto_suppressed = True
+            # Exiting the trends view returns to the default home state: clear every
+            # auto-takeover suppression flag so no "AI 静音"/"AI 后台" state lingers.
+            self.state.ai_auto_suppressed = False
+            self.state.codex_auto_suppressed = False
+            self.state.dsh_auto_suppressed = False
             self.state.media_auto_suppressed = False
             if "desk_home" in self.state.page_ids:
                 self.state.set_page("desk_home")
@@ -3113,9 +3115,9 @@ class DisplayRuntime:
                 "ok": True,
                 "view": view,
                 "active_page_id": self.state.active_page_id,
-                "ai_auto_suppressed": True,
-                "codex_auto_suppressed": True,
-                "dsh_auto_suppressed": True,
+                "ai_auto_suppressed": False,
+                "codex_auto_suppressed": False,
+                "dsh_auto_suppressed": False,
             }
 
         active_page = self.renderer._pages_by_id.get(self.state.active_page_id) or self.config.pages[0]
@@ -3154,6 +3156,10 @@ class DisplayRuntime:
 
         self.state.clear_overlay()
         self.state.clear_return_snapshot()
+        self.state.ai_auto_suppressed = False
+        self.state.codex_auto_suppressed = False
+        self.state.dsh_auto_suppressed = False
+        self.state.media_auto_suppressed = False
         use_codex = bool(self.config.codex_hud.enabled and not self.config.ai_hud.enabled)
         use_dsh = bool(self.config.dsh_hud.enabled and not self.config.ai_hud.enabled and not self.config.codex_hud.enabled)
         if use_dsh:

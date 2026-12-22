@@ -324,9 +324,9 @@ def test_three_source_priority_pyramid_rendering_and_cycle_view():
 
     cyc2 = rt.cycle_ai_view()
     assert cyc2["view"] == "desk_home"
-    assert rt.state.codex_auto_suppressed is True
-    assert rt.state.ai_auto_suppressed is True
-    assert rt.state.dsh_auto_suppressed is True
+    assert rt.state.codex_auto_suppressed is False
+    assert rt.state.ai_auto_suppressed is False
+    assert rt.state.dsh_auto_suppressed is False
 
     # Demoted Codex bot yields to running non-bot DSH
     rt.state.codex_auto_suppressed = False

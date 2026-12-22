@@ -570,7 +570,9 @@ def test_api_sd_ai_cycle_with_and_without_music():
     st2 = client.get("/api/status").json()
     assert st2["overlay_active"] is False
     assert st2["active_page_id"] == "desk_home"
-    assert st2["ai_auto_suppressed"] is True
+    assert st2["ai_auto_suppressed"] is False
+    assert st2["codex_auto_suppressed"] is False
+    assert st2["dsh_auto_suppressed"] is False
 
     # Simulate idle timeout before pressing again: should still jump into ai_hud
     rt.state.ai_auto_active = False
@@ -596,9 +598,12 @@ def test_api_sd_ai_cycle_with_and_without_music():
     img_ai_music = renderer.render(rt.state, now=fixed_dt)
 
     assert client.get("/api/sd/ai/cycle").json()["view"] == "ai_trends"
+    rt.state.ai_auto_active = False  # simulate idle so default home shows full now_playing
     m2 = client.get("/api/sd/ai/cycle").json()
     assert m2["view"] == "now_playing"
-    assert rt.state.ai_auto_suppressed is True
+    assert rt.state.ai_auto_suppressed is False
+    assert rt.state.codex_auto_suppressed is False
+    assert rt.state.dsh_auto_suppressed is False
     assert rt.state.media_auto_suppressed is False
     img_full_music = renderer.render(rt.state, now=fixed_dt)
     assert img_full_music.tobytes() != img_ai_music.tobytes()
@@ -1449,10 +1454,16 @@ def test_desk_home_ai_suppression_auto_resets_on_new_run():
     assert rt.state.ai_auto_active is True
     assert rt.state.ai_auto_suppressed is False
 
-    # Exit via cycle_ai_view -> desk_home with ai_auto_suppressed=True
+    # Exit via cycle_ai_view -> desk_home clears all suppression flags (default home state)
     assert rt.cycle_ai_view()["view"] == "ai_trends"
-    assert rt.cycle_ai_view()["ai_auto_suppressed"] is True
+    assert rt.cycle_ai_view()["ai_auto_suppressed"] is False
     assert rt.state.active_page_id == "desk_home"
+    assert rt.state.ai_auto_suppressed is False
+    assert rt.state.codex_auto_suppressed is False
+    assert rt.state.dsh_auto_suppressed is False
+
+    # Suppress explicitly (as peek/cycle-exit would previously) to verify auto-reset on new run
+    rt.state.ai_auto_suppressed = True
 
     # Same running turn stays suppressed
     mock_ai.poll.return_value = _make_ctx("c1", "running", 3)
@@ -1483,15 +1494,13 @@ def test_desk_home_ai_suppression_auto_resets_on_new_run():
     assert rt.state.ai_auto_suppressed is False
 
     # Direct turn increment while still running also clears suppression
-    assert rt.cycle_ai_view()["view"] == "ai_trends"
-    assert rt.cycle_ai_view()["ai_auto_suppressed"] is True
+    rt.state.ai_auto_suppressed = True
     mock_ai.poll.return_value = _make_ctx("c1", "running", 5)
     assert rt.poll_ai_context_once(now_mono=40.0) is True
     assert rt.state.ai_auto_suppressed is False
 
     # Switching to a different running conversation also clears suppression
-    assert rt.cycle_ai_view()["view"] == "ai_trends"
-    assert rt.cycle_ai_view()["ai_auto_suppressed"] is True
+    rt.state.ai_auto_suppressed = True
     mock_ai.poll.return_value = _make_ctx("c2", "running", 1)
     assert rt.poll_ai_context_once(now_mono=50.0) is True
     assert rt.state.ai_auto_suppressed is False
