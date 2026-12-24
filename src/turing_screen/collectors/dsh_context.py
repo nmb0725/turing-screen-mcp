@@ -1466,10 +1466,10 @@ class DshSessionFolder:
 
     def _build_categories(self) -> list[AiContextCategory]:
         bucket_specs = (
-            ("工具定义", "#14B8A6", self.tools_def_tokens),
-            ("工具输出", "#5EEAD4", self.tool_output_tokens),
-            ("对话消息", "#A5B4FC", self.message_tokens),
-            ("系统指令", "#6366F1", self.system_tokens),
+            ("对话消息", "#7DD3FC", self.message_tokens),
+            ("工具定义", "#A78BFA", self.tools_def_tokens),
+            ("系统指令", "#7C93C9", self.system_tokens),
+            ("工具输出", "#C4B5FD", self.tool_output_tokens),
         )
         raw_sum = sum(max(0, tok) for _, _, tok in bucket_specs)
         target_total = self.used_tokens

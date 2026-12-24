@@ -327,10 +327,10 @@ def _set_cdx(state: AppState, ctx: AiContextState, *, active: bool = True) -> No
 
 
 _DSH_CATS = [
-    AiContextCategory("工具定义", 21_400, 2.0, "#14B8A6"),
-    AiContextCategory("工具输出", 18_900, 1.8, "#5EEAD4"),
-    AiContextCategory("对话消息", 7_100, 0.7, "#A5B4FC"),
-    AiContextCategory("系统指令", 1_500, 0.1, "#6366F1"),
+    AiContextCategory("对话消息", 7_100, 0.7, "#7DD3FC"),
+    AiContextCategory("工具定义", 21_400, 2.0, "#A78BFA"),
+    AiContextCategory("系统指令", 1_500, 0.1, "#7C93C9"),
+    AiContextCategory("工具输出", 18_900, 1.8, "#C4B5FD"),
 ]
 
 

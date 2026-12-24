@@ -624,21 +624,21 @@ def test_dsh_v2_bucket_colors_and_pillow_render_smoke():
         folder.feed_event(ev)
 
     snap_col = folder.build_snapshot(now_wall_ms=t0 + 1000, now_mono=1.0)
-    assert [c.label for c in snap_col.categories] == ["工具定义", "工具输出", "对话消息", "系统指令"]
+    assert [c.label for c in snap_col.categories] == ["对话消息", "工具定义", "系统指令", "工具输出"]
     color_map = {c.label: c.color for c in snap_col.categories}
     assert color_map == {
-        "对话消息": "#A5B4FC",
-        "工具定义": "#14B8A6",
-        "工具输出": "#5EEAD4",
-        "系统指令": "#6366F1",
+        "对话消息": "#7DD3FC",
+        "工具定义": "#A78BFA",
+        "系统指令": "#7C93C9",
+        "工具输出": "#C4B5FD",
     }
 
     # Smoke-render D1 (activity + red exit code + todo + music), D2 (telemetry + empty), D3, D4 in 480x320 and 320x480
     sample_cats = [
-        AiContextCategory("工具定义", 25800, 2.5, "#14B8A6"),
-        AiContextCategory("工具输出", 14300, 1.4, "#5EEAD4"),
-        AiContextCategory("对话消息", 7200, 0.7, "#A5B4FC"),
-        AiContextCategory("系统指令", 1500, 0.1, "#6366F1"),
+        AiContextCategory("对话消息", 7200, 0.7, "#7DD3FC"),
+        AiContextCategory("工具定义", 25800, 2.5, "#A78BFA"),
+        AiContextCategory("系统指令", 1500, 0.1, "#7C93C9"),
+        AiContextCategory("工具输出", 14300, 1.4, "#C4B5FD"),
     ]
     dsh_running_act = DshContextState(
         session_id="s-d1",
@@ -805,10 +805,10 @@ def test_dsh_header_pills_clear_top_accent_stripe():
     rt.state.set_page("dsh_hud")
 
     buckets = [
-        AiContextCategory(label="工具定义", tokens=25800, percent=2.5, color="#14B8A6"),
-        AiContextCategory(label="工具输出", tokens=14300, percent=1.4, color="#5EEAD4"),
-        AiContextCategory(label="对话消息", tokens=7200, percent=0.7, color="#A5B4FC"),
-        AiContextCategory(label="系统指令", tokens=1500, percent=0.1, color="#6366F1"),
+        AiContextCategory(label="对话消息", tokens=7200, percent=0.7, color="#7DD3FC"),
+        AiContextCategory(label="工具定义", tokens=25800, percent=2.5, color="#A78BFA"),
+        AiContextCategory(label="系统指令", tokens=1500, percent=0.1, color="#7C93C9"),
+        AiContextCategory(label="工具输出", tokens=14300, percent=1.4, color="#C4B5FD"),
     ]
     d2_state = DshContextState(
         session_id="s-hdr-d2",
@@ -1293,7 +1293,8 @@ def test_dsh_d1_thinking_row_slow_warn_and_split_bar_render():
 
     highlight_bg = parse_color("#1E293B")
     brand_rgb = parse_color("#7C8CFF")
-    teal_rgb = parse_color("#2DD4BF")
+    brand_soft_rgb = parse_color("#A5B4FC")
+    old_teal_rgb = parse_color("#2DD4BF")
     warn_rgb = parse_color("#FBBF24")
 
     for orient, exp_size in ((Orientation.LANDSCAPE, (480, 320)), (Orientation.PORTRAIT, (320, 480))):
@@ -1317,18 +1318,19 @@ def test_dsh_d1_thinking_row_slow_warn_and_split_bar_render():
         rt.state.set_dsh_context(step1_think)
         im1 = renderer.render(rt.state)
         assert im1.size == exp_size
-        # Step 1 shows active highlighted reasoning row in lower card instead of blank placeholder
+        # Step 1 shows active highlighted reasoning row in lower card using #A5B4FC (zero #2DD4BF)
         lower_px = [im1.getpixel((x, y)) for x in range(20, exp_size[0] - 20, 6) for y in range(130, exp_size[1] - 20, 4)]
         assert highlight_bg in lower_px
-        assert brand_rgb in lower_px
+        assert brand_soft_rgb in lower_px
+        assert old_teal_rgb not in lower_px
 
         rt.state.set_dsh_context(step6_slow_think)
         im6 = renderer.render(rt.state)
         assert im6.size == exp_size
-        # 4px slim split ratio bar exists near upper card bottom (contains both indigo & teal without hitting +1 后台)
+        # 4px slim split ratio bar uses #7C8CFF (LLM) and #A5B4FC (tool), zero #2DD4BF
         upper_y1 = 120 if orient == Orientation.PORTRAIT else 106
         split_px = [im6.getpixel((x, upper_y1 - 7)) for x in range(24, exp_size[0] - 24, 4)]
-        assert brand_rgb in split_px and teal_rgb in split_px
+        assert brand_rgb in split_px and brand_soft_rgb in split_px and old_teal_rgb not in split_px
         # Slow thinking timer uses bold brand indigo instead of amber warn color
         slow_px = [im6.getpixel((x, y)) for x in range(exp_size[0] - 130, exp_size[0] - 24, 2) for y in range(130, exp_size[1] - 18, 2)]
         assert warn_rgb not in slow_px
@@ -1874,7 +1876,7 @@ def test_v1_1_dsh_yolo_solid_pill_running_tool_blue_d2_checkerboard_and_q7():
     )
     rt.state.set_page("dsh_hud")
 
-    # 1. D1: solid #DC2626 全权限 badge + info-blue #38BDF8 running tool row
+    # 1. D1: solid #DC2626 全权限 badge + brand indigo #7C8CFF running tool row (white right label)
     d1 = DshContextState(
         session_id="s-v11-d1",
         repo_label="turing-screen-mcp · main",
@@ -1899,9 +1901,12 @@ def test_v1_1_dsh_yolo_solid_pill_running_tool_blue_d2_checkerboard_and_q7():
     header_px = [im_d1.getpixel((x, y)) for x in range(180, 440, 2) for y in range(16, 42)]
     lower_px = [im_d1.getpixel((x, y)) for x in range(20, 460, 4) for y in range(120, 300, 3)]
     assert (220, 38, 38) in header_px  # solid #DC2626 全权限 pill
-    assert (56, 189, 248) in lower_px  # info-blue #38BDF8 running tool row
+    assert (124, 140, 255) in lower_px  # DSH brand #7C8CFF running tool row
+    assert (248, 250, 252) in lower_px  # white text-1 running tool label/status
+    assert (56, 189, 248) not in lower_px  # zero AGY sky-blue leak
+    assert (45, 212, 191) not in lower_px  # zero teal #2DD4BF leak
 
-    # 2. D2: checkerboard 2x2 so horizontal & vertical neighbors differ in hue
+    # 2. D2: shared semantic 4-bucket order bound by semantic key (no old checkerboard reorder)
     d2 = DshContextState(
         session_id="s-v11-d2",
         repo_label="turing-screen-mcp · main",
@@ -1926,10 +1931,10 @@ def test_v1_1_dsh_yolo_solid_pill_running_tool_blue_d2_checkerboard_and_q7():
     tr_px = [im_d2.getpixel((x, y)) for x in range(245, 460, 3) for y in range(188, 236, 2)]
     bl_px = [im_d2.getpixel((x, y)) for x in range(20, 235, 3) for y in range(240, 295, 2)]
     br_px = [im_d2.getpixel((x, y)) for x in range(245, 460, 3) for y in range(240, 295, 2)]
-    assert (20, 184, 166) in tl_px   # #14B8A6 工具定义
-    assert (165, 180, 252) in tr_px  # #A5B4FC 对话消息
-    assert (99, 102, 241) in bl_px   # #6366F1 系统指令
-    assert (94, 234, 212) in br_px   # #5EEAD4 工具输出
+    assert (125, 211, 252) in tl_px  # #7DD3FC 对话消息
+    assert (167, 139, 250) in tr_px  # #A78BFA 工具定义
+    assert (124, 147, 201) in bl_px  # #7C93C9 系统指令
+    assert (196, 181, 253) in br_px  # #C4B5FD 工具输出
 
     # 3. D4 merged lower bound formula: max(0, min-10% span, min*0.8) avoids cliff at 10*min
     lo, hi, _ = PageRenderer._auto_scale_history([10_000.0, 50_000.0, 150_000.0])
@@ -2175,8 +2180,11 @@ def test_dsh_d1_renders_step_only_rows_across_orientations_and_music():
     ]
     danger_bg = parse_color("#3A1A20")
     danger_fg = parse_color("#F87171")
-    info_blue = parse_color("#38BDF8")
+    old_teal = parse_color("#2DD4BF")
+    agy_blue = parse_color("#38BDF8")
     brand_rgb = parse_color("#7C8CFF")
+    brand_soft_rgb = parse_color("#A5B4FC")
+    white_rgb = parse_color("#F8FAFC")
 
     for orient, exp_size in ((Orientation.LANDSCAPE, (480, 320)), (Orientation.PORTRAIT, (320, 480))):
         for with_music in (False, True):
@@ -2209,7 +2217,7 @@ def test_dsh_d1_renders_step_only_rows_across_orientations_and_music():
             else:
                 rt.state.set_media(MediaPlaybackState(is_playing=False))
 
-            # Active tool step shows info-blue #38BDF8; failed step shows #3A1A20 bg & #F87171 fg
+            # Active tool step shows DSH brand #7C8CFF + white right label; failed step shows #3A1A20 bg & #F87171 fg
             rt.state.set_dsh_context(
                 DshContextState(
                     session_id="s-step-tool",
@@ -2238,11 +2246,14 @@ def test_dsh_d1_renders_step_only_rows_across_orientations_and_music():
                 for x in range(20, exp_size[0] - 20, 4)
                 for y in range(120, lower_y1 - 4, 3)
             ]
-            assert info_blue in lower_px
+            assert brand_rgb in lower_px
+            assert white_rgb in lower_px
+            assert old_teal not in lower_px
+            assert agy_blue not in lower_px
             assert danger_bg in lower_px
             assert danger_fg in lower_px
 
-            # Active thinking step uses indigo #7C8CFF without tool info-blue #38BDF8
+            # Active thinking step uses #A5B4FC without tool teal #2DD4BF or AGY #38BDF8
             rt.state.set_dsh_context(
                 DshContextState(
                     session_id="s-step-think",
@@ -2270,8 +2281,9 @@ def test_dsh_d1_renders_step_only_rows_across_orientations_and_music():
                 for x in range(20, exp_size[0] - 20, 4)
                 for y in range(120, lower_y1 - 4, 3)
             ]
-            assert brand_rgb in lower_px_th
-            assert info_blue not in lower_px_th
+            assert brand_soft_rgb in lower_px_th
+            assert old_teal not in lower_px_th
+            assert agy_blue not in lower_px_th
 
             # Todo tasks still override step list in lower card
             rt.state.set_dsh_context(
@@ -2302,6 +2314,346 @@ def test_dsh_d1_renders_step_only_rows_across_orientations_and_music():
                 for y in range(120, lower_y1 - 4, 3)
             ]
             assert danger_bg not in lower_px_td
-            assert info_blue not in lower_px_td
+            assert old_teal not in lower_px_td
+            assert agy_blue not in lower_px_td
+
+
+def test_dsh_d2_categories_bound_by_semantic_key_across_permutations():
+    cats_a = [
+        AiContextCategory("对话消息", 7_100, 0.7, "#7DD3FC"),
+        AiContextCategory("工具定义", 21_400, 2.0, "#A78BFA"),
+        AiContextCategory("系统指令", 1_500, 0.1, "#7C93C9"),
+        AiContextCategory("工具输出", 18_900, 1.8, "#C4B5FD"),
+    ]
+    # Reversed order + stale pre-v1.3 colors must render pixel-identically
+    cats_b = [
+        AiContextCategory("工具输出", 18_900, 1.8, "#5EEAD4"),
+        AiContextCategory("系统指令", 1_500, 0.1, "#6366F1"),
+        AiContextCategory("工具定义", 21_400, 2.0, "#14B8A6"),
+        AiContextCategory("对话消息", 7_100, 0.7, "#A5B4FC"),
+    ]
+    for orient, exp_size in ((Orientation.LANDSCAPE, (480, 320)), (Orientation.PORTRAIT, (320, 480))):
+        cfg = load_config(DEFAULT_CONFIG_PATH)
+        cfg.display.orientation = orient
+        cfg.dsh_hud.enabled = True
+        cfg.pages.append(PageConfig(id="dsh_hud", title="DSH", type="dsh_hud"))
+        renderer = PageRenderer(cfg)
+        rt = DisplayRuntime(
+            config=cfg,
+            enable_hardware=False,
+            enable_mqtt=False,
+            enable_ha_api=False,
+            enable_media=False,
+            enable_ai_hud=False,
+            enable_dsh_hud=False,
+            enable_sleep_sync=False,
+        )
+        rt.state.set_page("dsh_hud")
+
+        rt.state.set_dsh_context(
+            DshContextState(
+                session_id="s-perm",
+                repo_label="turing-screen-mcp · main",
+                model_badge="qw38 本地",
+                is_local_model=True,
+                used_tokens=48_900,
+                max_tokens=1_048_576,
+                used_percent=4.7,
+                status="complete",
+                categories=cats_a,
+                llm_ms=42_000.0,
+                tool_ms=30_000.0,
+            )
+        )
+        im_a = renderer.render(rt.state)
+        rt.state.set_dsh_context(
+            DshContextState(
+                session_id="s-perm",
+                repo_label="turing-screen-mcp · main",
+                model_badge="qw38 本地",
+                is_local_model=True,
+                used_tokens=48_900,
+                max_tokens=1_048_576,
+                used_percent=4.7,
+                status="complete",
+                categories=cats_b,
+                llm_ms=42_000.0,
+                tool_ms=30_000.0,
+            )
+        )
+        im_b = renderer.render(rt.state)
+        assert im_a.size == exp_size
+        assert im_a.tobytes() == im_b.tobytes()
+
+
+def test_v1_3_dsh_shape_cue_and_cross_source_brand_isolation():
+    def _pixel_set(im: Image.Image) -> set[tuple[int, int, int]]:
+        if hasattr(im, "get_flattened_data"):
+            return set(im.get_flattened_data())
+        return set(im.getdata())
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.display.orientation = Orientation.LANDSCAPE
+    cfg.ai_hud.enabled = True
+    cfg.codex_hud.enabled = True
+    cfg.dsh_hud.enabled = True
+    for pid, ptype in (("ai_hud", "ai_hud"), ("codex_hud", "codex_hud"), ("dsh_hud", "dsh_hud")):
+        if not any(p.type == ptype for p in cfg.pages):
+            cfg.pages.append(PageConfig(id=pid, title=pid, type=ptype))
+    renderer = PageRenderer(cfg)
+
+    # P2-6 title verb alignment
+    assert (
+        renderer._format_dsh_phase_title(
+            DshContextState(status="running", phase="tool", phase_detail="pytest -v")
+        )
+        == "执行中 · pytest -v"
+    )
+
+    rt = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_dsh_hud=False,
+        enable_sleep_sync=False,
+    )
+
+    shared_cats = [
+        AiContextCategory("对话消息", 7_100, 0.7, "#7DD3FC"),
+        AiContextCategory("工具定义", 21_400, 2.0, "#A78BFA"),
+        AiContextCategory("系统指令", 1_500, 0.1, "#7C93C9"),
+        AiContextCategory("工具输出", 18_900, 1.8, "#C4B5FD"),
+    ]
+    agy_blue = parse_color("#38BDF8")
+    dsh_indigo = parse_color("#7C8CFF")
+    d3_teal = parse_color("#2DD4BF")
+    card_hi = parse_color("#1E293B")
+
+    # DSH views: D1 tool, D1 think, D2, D4
+    rt.state.set_page("dsh_hud")
+    rt.state.set_dsh_context(
+        DshContextState(
+            session_id="s-iso-tool",
+            repo_label="turing-screen-mcp · main",
+            model_badge="qw38 本地",
+            is_local_model=True,
+            used_tokens=48_900,
+            max_tokens=1_048_576,
+            used_percent=4.7,
+            turn_count=3,
+            step_count=15,
+            current_step=15,
+            tool_count=16,
+            llm_ms=42_000.0,
+            tool_ms=30_000.0,
+            elapsed_ms=72_000.0,
+            phase_elapsed_ms=6_000.0,
+            status="running",
+            phase="tool",
+            phase_detail="pytest -v",
+            concurrent_running_sessions=2,
+            recent_steps=[
+                DshStepItem(14, "修改 engine.py", "complete", "complete", 2_100.0, 1),
+                DshStepItem(15, "pytest -v", "running", "tool", 6_000.0, 1),
+            ],
+        )
+    )
+    im_dsh_tool = renderer.render(rt.state)
+
+    rt.state.set_dsh_context(
+        DshContextState(
+            session_id="s-iso-think",
+            repo_label="turing-screen-mcp · main",
+            model_badge="qw38 本地",
+            is_local_model=True,
+            used_tokens=48_900,
+            max_tokens=1_048_576,
+            used_percent=4.7,
+            turn_count=3,
+            step_count=15,
+            current_step=15,
+            tool_count=16,
+            llm_ms=42_000.0,
+            tool_ms=30_000.0,
+            elapsed_ms=72_000.0,
+            phase_elapsed_ms=8_400.0,
+            status="running",
+            phase="thinking",
+            phase_detail="第 15 步 · 分析结果",
+            concurrent_running_sessions=2,
+            recent_steps=[
+                DshStepItem(14, "修改 engine.py", "complete", "complete", 2_100.0, 1),
+                DshStepItem(15, "模型推理决策中", "running", "thinking", 8_400.0, 0),
+            ],
+        )
+    )
+    im_dsh_think = renderer.render(rt.state)
+
+    # Icon slot shape mask must differ between tool (◉) and thinking (✳)
+    tool_mask = [im_dsh_tool.getpixel((x, y)) != card_hi for y in range(224, 245) for x in range(28, 47)]
+    think_mask = [im_dsh_think.getpixel((x, y)) != card_hi for y in range(224, 245) for x in range(28, 47)]
+    assert any(tool_mask) and any(think_mask)
+    assert tool_mask != think_mask
+
+    rt.state.set_dsh_context(
+        DshContextState(
+            session_id="s-iso-d2",
+            repo_label="turing-screen-mcp · main",
+            model_badge="qw38 本地",
+            is_local_model=True,
+            used_tokens=48_900,
+            max_tokens=1_048_576,
+            used_percent=4.7,
+            status="complete",
+            categories=shared_cats,
+            llm_ms=42_000.0,
+            tool_ms=30_000.0,
+        )
+    )
+    im_dsh_d2 = renderer.render(rt.state)
+
+    rt.state.show_dsh_trends(
+        repo_label="turing-screen-mcp · main",
+        model_badge="qw38 本地",
+        is_local_model=True,
+        turns_steps_badge="3 轮 15 步",
+        compaction_count=1,
+        elapsed_text="1m 12s",
+        latest_tps=116.1,
+        avg_ttft_sec=1.38,
+        cache_hit_percent=95.2,
+        thinking_percent=64.0,
+        llm_ms=42_000.0,
+        tool_ms=30_000.0,
+        context_history=[48_000, 74_000, 108_000, 52_000, 68_000, 84_000, 96_000],
+        max_tokens=1_048_576,
+        duration_sec=30.0,
+    )
+    im_dsh_d4 = renderer.render(rt.state)
+    rt.state.clear_overlay()
+
+    for name, im in (("D1 tool", im_dsh_tool), ("D1 think", im_dsh_think), ("D2", im_dsh_d2), ("D4", im_dsh_d4)):
+        px = _pixel_set(im)
+        assert agy_blue not in px, f"DSH {name} leaked #38BDF8"
+        assert d3_teal not in px, f"DSH {name} leaked #2DD4BF"
+
+    # AGY views: A1, A2 tool, A2 think, Trends
+    rt.state.set_page("ai_hud")
+    rt.state.set_ai_context(
+        AiContextState(
+            source="agy",
+            conversation_id="agy-iso-a1",
+            repo_label="turing-screen-mcp · main",
+            model_badge="G4 Neon",
+            used_tokens=142_000,
+            max_tokens=400_000,
+            used_percent=35.5,
+            categories=shared_cats,
+            llm_ms=42_000.0,
+            tool_ms=30_000.0,
+            status="complete",
+        )
+    )
+    im_agy_a1 = renderer.render(rt.state)
+    for ph in ("tool", "thinking"):
+        rt.state.set_ai_context(
+            AiContextState(
+                source="agy",
+                conversation_id=f"agy-iso-{ph}",
+                repo_label="turing-screen-mcp · main",
+                model_badge="G4 Neon",
+                used_tokens=142_000,
+                max_tokens=400_000,
+                used_percent=35.5,
+                llm_ms=42_000.0,
+                tool_ms=30_000.0,
+                status="running",
+                phase=ph,
+                phase_detail="pytest -v" if ph == "tool" else "thinking",
+                recent_activity=[AiActivityItem("修改 engine.py", "", "complete", 1_200.0)],
+            )
+        )
+        px = _pixel_set(renderer.render(rt.state))
+        assert dsh_indigo not in px and d3_teal not in px
+    rt.state.show_ai_trends(
+        model_badge="G4 Neon",
+        request_count=12,
+        elapsed_text="1m 12s",
+        latest_tps=116.1,
+        avg_ttft_sec=1.38,
+        cache_hit_percent=91.2,
+        thinking_percent=58.0,
+        context_history=[60_000, 90_000, 140_000],
+        max_tokens=400_000,
+        duration_sec=30.0,
+        source="agy",
+    )
+    im_agy_tr = renderer.render(rt.state)
+    rt.state.clear_overlay()
+    for name, im in (("A1", im_agy_a1), ("Trends", im_agy_tr)):
+        px = _pixel_set(im)
+        assert dsh_indigo not in px, f"AGY {name} leaked #7C8CFF"
+        assert d3_teal not in px, f"AGY {name} leaked #2DD4BF"
+
+    # CDX views: A1, A2 tool, A2 think, Trends
+    rt.state.set_page("codex_hud")
+    rt.state.set_codex_context(
+        AiContextState(
+            source="codex",
+            conversation_id="cdx-iso-a1",
+            repo_label="turing-screen-mcp · main",
+            model_badge="GPT-6.2 Sol",
+            used_tokens=142_000,
+            max_tokens=400_000,
+            used_percent=35.5,
+            categories=shared_cats,
+            llm_ms=42_000.0,
+            tool_ms=30_000.0,
+            status="complete",
+        )
+    )
+    im_cdx_a1 = renderer.render(rt.state)
+    for ph in ("tool", "thinking"):
+        rt.state.set_codex_context(
+            AiContextState(
+                source="codex",
+                conversation_id=f"cdx-iso-{ph}",
+                repo_label="turing-screen-mcp · main",
+                model_badge="GPT-6.2 Sol",
+                used_tokens=142_000,
+                max_tokens=400_000,
+                used_percent=35.5,
+                llm_ms=42_000.0,
+                tool_ms=30_000.0,
+                status="running",
+                phase=ph,
+                phase_detail="pytest -v" if ph == "tool" else "thinking",
+                recent_activity=[AiActivityItem("修改 engine.py", "", "complete", 1_200.0)],
+            )
+        )
+        px = _pixel_set(renderer.render(rt.state))
+        assert agy_blue not in px and dsh_indigo not in px and d3_teal not in px
+    rt.state.show_ai_trends(
+        model_badge="GPT-6.2 Sol",
+        request_count=18,
+        elapsed_text="1m 12s",
+        cache_hit_percent=88.4,
+        thinking_percent=52.0,
+        context_history=[62_000, 118_000, 186_000],
+        max_tokens=400_000,
+        duration_sec=30.0,
+        source="codex",
+        compaction_count=1,
+    )
+    im_cdx_tr = renderer.render(rt.state)
+    rt.state.clear_overlay()
+    for name, im in (("A1", im_cdx_a1), ("Trends", im_cdx_tr)):
+        px = _pixel_set(im)
+        assert agy_blue not in px, f"CDX {name} leaked #38BDF8"
+        assert dsh_indigo not in px, f"CDX {name} leaked #7C8CFF"
+        assert d3_teal not in px, f"CDX {name} leaked #2DD4BF"
 
 

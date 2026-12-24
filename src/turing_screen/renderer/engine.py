@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 import math
 import time
@@ -9,6 +10,7 @@ import time
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from ..state import (
+    AiContextCategory,
     AiContextState,
     AiTaskItem,
     AiTrendsOverlay,
@@ -149,12 +151,37 @@ class PageRenderer:
     _DSH_BRAND = "#7C8CFF"
     _CODEX_BRAND = "#E2E8F0"
     _DSH_BRAND_SOFT = "#A5B4FC"
-    _DSH_TOOL_TIME = "#2DD4BF"
+    _DSH_TOOL_TIME = "#A5B4FC"
     _DSH_OK = "#34D399"
     _DSH_WARN = "#FBBF24"
     _DSH_DANGER = "#F87171"
     _DSH_COMPLETE_ICON = "#64748B"
     _DSH_COMPLETE_TEXT = "#94A3B8"
+    _DSH_BUCKET_ORDER = ("对话消息", "工具定义", "系统指令", "工具输出")
+    _DSH_SHARED_BUCKET_COLORS = {
+        "对话消息": "#7DD3FC",
+        "工具定义": "#A78BFA",
+        "系统指令": "#7C93C9",
+        "工具输出": "#C4B5FD",
+    }
+
+    @classmethod
+    def _order_dsh_categories_by_key(cls, buckets: Sequence[AiContextCategory]) -> list[AiContextCategory]:
+        by_label: dict[str, AiContextCategory] = {}
+        extras: list[AiContextCategory] = []
+        for cat in buckets:
+            if cat.label in cls._DSH_SHARED_BUCKET_COLORS and cat.label not in by_label:
+                by_label[cat.label] = AiContextCategory(
+                    label=cat.label,
+                    tokens=cat.tokens,
+                    percent=cat.percent,
+                    color=cls._DSH_SHARED_BUCKET_COLORS[cat.label],
+                )
+            else:
+                extras.append(cat)
+        ordered = [by_label[k] for k in cls._DSH_BUCKET_ORDER if k in by_label]
+        ordered.extend(extras)
+        return ordered[:4]
 
     def _ai_brand(self, source: str) -> tuple[str, str, str]:
         if (source or "agy").strip().lower() == "codex":
@@ -3723,9 +3750,17 @@ class PageRenderer:
         status: str,
         *,
         running_hex: str | None = None,
+        is_thinking: bool = False,
     ) -> None:
         st = (status or "pending").lower()
         if st == "running":
+            if is_thinking:
+                col = parse_color(running_hex or self._DSH_BRAND_SOFT)
+                r, dx, dy = 6.5, 5.6, 3.25
+                draw.line([(cx, cy - r), (cx, cy + r)], fill=col, width=2)
+                draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill=col, width=2)
+                draw.line([(cx - dx, cy + dy), (cx + dx, cy - dy)], fill=col, width=2)
+                return
             col = parse_color(running_hex or self._DSH_BRAND)
             draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
             draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=col)
@@ -4021,7 +4056,7 @@ class PageRenderer:
         ph = (dsh.phase or "").lower()
         det = (dsh.phase_detail or "").strip()
         if ph == "tool":
-            return f"执行命令 · {det}" if det else "执行工具中"
+            return f"执行中 · {det}" if det else "执行工具中"
         if ph == "background":
             return f"后台任务 · {det}" if det else "后台任务运行中"
         if ph == "thinking":
@@ -4169,13 +4204,12 @@ class PageRenderer:
             meta_y = 83 if has_split_bar else 85
             draw_text_exact(draw, ctx_x, meta_y, ctx_mid, f_meta, parse_color("#CBD5E1"), anchor="rm")
             if bg_pill_txt:
-                self._draw_dsh_outline_pill(
+                self._draw_neutral_pill(
                     draw,
                     width - 22 - (bg_pill_w - 1),
                     meta_y,
                     bg_pill_txt,
-                    self._DSH_BRAND,
-                    bg_hex=theme.ai_bg,
+                    fg_hex="#CBD5E1",
                     font_size=12,
                     pad_x=7,
                     height=20,
@@ -4227,6 +4261,7 @@ class PageRenderer:
                     t.status,
                     ("进行中" if t.status == "running" else ("已完成" if t.status in ("complete", "done") else ("失败" if t.status == "failed" else "待执行"))),
                     "",
+                    False,
                     False,
                 )
                 for t in vis_tasks
@@ -4322,6 +4357,7 @@ class PageRenderer:
                 st_low = (st.status or "complete").lower()
                 ph_low = (st.phase or "").lower()
                 is_tool_row = st_low == "running" and ph_low in ("tool", "background")
+                is_think_row = st_low == "running" and ph_low in ("thinking", "compacting")
                 meta_tone = ""
                 if st_low == "running":
                     dur_ms = dsh.phase_elapsed_ms if dsh.phase_elapsed_ms is not None else st.duration_ms
@@ -4348,29 +4384,44 @@ class PageRenderer:
                     meta = dur_s or ("killed" if st_low == "killed" else "失败")
                 else:
                     meta = self._format_duration_short(st.duration_ms) or "完成"
-                rows_spec.append((lbl, st_low, meta, meta_tone, is_tool_row))
+                rows_spec.append((lbl, st_low, meta, meta_tone, is_tool_row, is_think_row))
 
         n_rows = max(1, len(rows_spec))
         row_h = min(50, max(40, (avail_h - 10) // max(n_rows, limit)))
         sy = lower_y0 + max(6, (avail_h - n_rows * row_h) // 2)
 
-        for idx, (lbl, st_low, meta, meta_tone, is_tool_row) in enumerate(rows_spec):
+        for idx, (lbl, st_low, meta, meta_tone, is_tool_row, is_think_row) in enumerate(rows_spec):
             y0 = sy + idx * row_h
             y1 = y0 + row_h - 3
             cy = (y0 + y1) / 2
             is_err = st_low in ("failed", "killed")
             is_run = st_low == "running"
+            icon_hex: str | None = None
+            icon_thinking = False
 
             if is_run:
-                run_hex = theme.accent if is_tool_row else self._DSH_BRAND
                 if meta_tone == "warn":
+                    run_hex = self._DSH_WARN
                     r_hex = self._DSH_WARN
-                elif meta_tone == "slow":
-                    r_hex = self._DSH_BRAND
+                    icon_hex = self._DSH_WARN
                 elif is_tool_row:
-                    r_hex = theme.accent
+                    run_hex = self._DSH_BRAND
+                    r_hex = theme.text_primary
+                    icon_hex = self._DSH_BRAND
+                elif is_think_row:
+                    icon_thinking = True
+                    if meta_tone == "slow":
+                        run_hex = self._DSH_BRAND
+                        r_hex = self._DSH_BRAND
+                        icon_hex = self._DSH_BRAND
+                    else:
+                        run_hex = self._DSH_BRAND_SOFT
+                        r_hex = self._DSH_BRAND_SOFT
+                        icon_hex = self._DSH_BRAND_SOFT
                 else:
-                    r_hex = self._DSH_BRAND_SOFT
+                    run_hex = self._DSH_BRAND
+                    r_hex = theme.text_primary
+                    icon_hex = self._DSH_BRAND
                 draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.card_hi))
                 draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(run_hex))
                 lcol = parse_color(theme.text_primary)
@@ -4393,7 +4444,8 @@ class PageRenderer:
                 37,
                 cy,
                 st_low,
-                running_hex=(theme.accent if (is_run and is_tool_row) else None),
+                running_hex=(icon_hex if is_run else None),
+                is_thinking=icon_thinking,
             )
             mw = text_size(draw, meta, f_rmeta)[0]
             draw_text_exact(draw, width - 26, cy, meta, f_rmeta, rcol, anchor="rm")
@@ -4592,8 +4644,8 @@ class PageRenderer:
         max_tok = max((cat.tokens for cat in buckets), default=1)
         grid_top = div_y + (12 if (narrow or not show_music) else 9)
 
+        display_buckets = self._order_dsh_categories_by_key(buckets)
         if narrow:
-            display_buckets = [buckets[0], buckets[2], buckets[1], buckets[3]] if len(buckets) == 4 else buckets
             avail_grid = max(120, bottom_y - grid_top - 10)
             row_h = min(64, max(42, avail_grid // max(1, len(display_buckets))))
             for idx, cat in enumerate(display_buckets):
@@ -4605,8 +4657,6 @@ class PageRenderer:
                 pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
                 draw_progress_bar(draw, (22, int(cy + 14), width - 22, int(cy + 20)), pct_val, col, theme, radius=3)
         else:
-            # Checkerboard 2x2 ordering so adjacent cells always differ in hue (Teal vs Indigo)
-            display_buckets = [buckets[0], buckets[2], buckets[3], buckets[1]] if len(buckets) == 4 else buckets
             gap_x = 18
             cell_w = (width - 44 - gap_x) // 2
             avail_grid = max(68, bottom_y - grid_top - 8)

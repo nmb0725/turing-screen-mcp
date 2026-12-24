@@ -3,7 +3,7 @@
 > **目标 PR 分支建议**：`feat/ai-hud`  
 > **适用屏幕**：Turing Smart Screen 3.5 寸（`480×320` 横屏 / `320×480` 竖屏）  
 > **核心原则**：固定语义 Pillow 视图（不引入 HTML/浏览器引擎）、**0 Token 零算力本地采集**（直读 `agy-powertools` 的 `parseSessionData`）、与现有音乐播放页（`now_playing`）平滑共存、无依赖时静默降级。  
-> **扩展阅读**：DeepSeek Harness（DSH）独立采集、v2 靛蓝-青绿双色系与 D1–D4 视图设计见 [DSH_HUD_DESIGN.md](DSH_HUD_DESIGN.md)；配色与字号定稿见 [UI_COLOR_TYPE_SPEC.md](UI_COLOR_TYPE_SPEC.md)（v1.2）。
+> **扩展阅读**：DeepSeek Harness（DSH）独立采集、单品牌靛蓝三阶体系与 D1–D4 视图设计见 [DSH_HUD_DESIGN.md](DSH_HUD_DESIGN.md)；配色与字号定稿见 [UI_COLOR_TYPE_SPEC.md](UI_COLOR_TYPE_SPEC.md)（v1.3）。
 
 ---
 
@@ -58,7 +58,7 @@
    - 否则：
      - 渲染 **`desk_home`** 主屏。
 
-- **优先级金字塔（三源协同，2026-12 v1.2 同步）**：`AGY > Codex (non-bot) > DSH (non-bot) > Bot`。Codex 采集器（`collectors/codex_context.py`）采用方案 A：纯 Python 增量 JSONL 尾读输出 `AiContextState(source="codex")`，复用 A1 / A2 / Trends 视图模板（**中性银白反色徽标 `CDX`：`#E2E8F0` 底 + `#0D111C` 深字**，15.3:1；四桶共用 AGY 语义色板；A2 工具摘要剥离 JS 外壳并统一为去前缀中文人话摘要，与 DSH/AGY 一致：`研读` / `修改` / `检索` / `联网` 或直出命令、无 `sh · ` 前缀；自动识别非 0 退出码与 `Script failed` 标红为 `exit N · <cmd>`；累计合并工具与模型耗时渲染 4px 银灰分色条；A2 严格三品牌隔离——AGY 纯天蓝 `#38BDF8`/`#7DD3FC`/`#BAE6FD`、CDX 纯银白 `#E2E8F0`/`#CBD5E1`/`#64748B`、DSH 靛蓝 `#7C8CFF` + 青绿 `#2DD4BF`，慢思考维持品牌色不转琥珀；Trends 顶部 4 格替换为 `请求数` / `缓存命中 ✓` / `压缩次数` / `思考占比`，X 轴补齐 `T{n}`，压缩虚线复用 D4 `#7C93C9` + 顶端矢量 `↓`；多源并发等待合并为 `CDX·DSH 等待中` / `2 源等待`），不读取 Orca 200 MB DB。
+- **优先级金字塔（三源协同，2026-12 v1.2 同步）**：`AGY > Codex (non-bot) > DSH (non-bot) > Bot`。Codex 采集器（`collectors/codex_context.py`）采用方案 A：纯 Python 增量 JSONL 尾读输出 `AiContextState(source="codex")`，复用 A1 / A2 / Trends 视图模板（**中性银白反色徽标 `CDX`：`#E2E8F0` 底 + `#0D111C` 深字**，15.3:1；四桶共用 AGY 语义色板；A2 工具摘要剥离 JS 外壳并统一为去前缀中文人话摘要，与 DSH/AGY 一致：`研读` / `修改` / `检索` / `联网` 或直出命令、无 `sh · ` 前缀；自动识别非 0 退出码与 `Script failed` 标红为 `exit N · <cmd>`；累计合并工具与模型耗时渲染 4px 银灰分色条；A2 严格三品牌隔离——AGY 纯天蓝 `#38BDF8`/`#7DD3FC`/`#BAE6FD`、CDX 纯银白 `#E2E8F0`/`#CBD5E1`/`#64748B`、DSH 纯靛蓝 `#7C8CFF`/`#A5B4FC`，慢思考维持品牌色不转琥珀；Trends 顶部 4 格替换为 `请求数` / `缓存命中 ✓` / `压缩次数` / `思考占比`，X 轴补齐 `T{n}`，压缩虚线复用 D4 `#7C93C9` + 顶端矢量 `↓`；多源并发等待合并为 `CDX·DSH 等待中` / `2 源等待`），不读取 Orca 200 MB DB。
 - **采集降耗（2026-12 同步）**：
   - `AiContextCollector` 默认启用常驻 Node Worker（stdin/stdout NDJSON 管道，`persistent_worker: true`），传递 `includeToolDetails: false`，复用 `session-parser.mjs` 内部 DB/WAL 缓存与 JIT（热解析由 ~58–102 ms 降至 < 2 ms）；支持空闲超时自动回收（`worker_idle_timeout_sec: 120`）、熄屏/关闭回收与 `session-parser.mjs` `mtime` 热重启。
   - `_build_brain_stamp` 补齐 `telemetry.jsonl` / `powertools-telemetry.jsonl`；`running` 态文件 `stamp` 未变时在 Python 侧本地递增耗时与静默计时，每 `running_reparse_interval_sec`（默认 `30s`）强制走一次 worker 保底校验。
