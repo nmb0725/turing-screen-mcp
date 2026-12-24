@@ -3750,17 +3750,9 @@ class PageRenderer:
         status: str,
         *,
         running_hex: str | None = None,
-        is_thinking: bool = False,
     ) -> None:
         st = (status or "pending").lower()
         if st == "running":
-            if is_thinking:
-                col = parse_color(running_hex or self._DSH_BRAND_SOFT)
-                r, dx, dy = 6.5, 5.6, 3.25
-                draw.line([(cx, cy - r), (cx, cy + r)], fill=col, width=2)
-                draw.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill=col, width=2)
-                draw.line([(cx - dx, cy + dy), (cx + dx, cy - dy)], fill=col, width=2)
-                return
             col = parse_color(running_hex or self._DSH_BRAND)
             draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
             draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=col)
@@ -4397,7 +4389,6 @@ class PageRenderer:
             is_err = st_low in ("failed", "killed")
             is_run = st_low == "running"
             icon_hex: str | None = None
-            icon_thinking = False
 
             if is_run:
                 if meta_tone == "warn":
@@ -4409,7 +4400,6 @@ class PageRenderer:
                     r_hex = theme.text_primary
                     icon_hex = self._DSH_BRAND
                 elif is_think_row:
-                    icon_thinking = True
                     if meta_tone == "slow":
                         run_hex = self._DSH_BRAND
                         r_hex = self._DSH_BRAND
@@ -4445,7 +4435,6 @@ class PageRenderer:
                 cy,
                 st_low,
                 running_hex=(icon_hex if is_run else None),
-                is_thinking=icon_thinking,
             )
             mw = text_size(draw, meta, f_rmeta)[0]
             draw_text_exact(draw, width - 26, cy, meta, f_rmeta, rcol, anchor="rm")

@@ -2492,11 +2492,15 @@ def test_v1_3_dsh_shape_cue_and_cross_source_brand_isolation():
     )
     im_dsh_think = renderer.render(rt.state)
 
-    # Icon slot shape mask must differ between tool (◉) and thinking (✳)
-    tool_mask = [im_dsh_tool.getpixel((x, y)) != card_hi for y in range(224, 245) for x in range(28, 47)]
-    think_mask = [im_dsh_think.getpixel((x, y)) != card_hi for y in range(224, 245) for x in range(28, 47)]
+    # Tool & thinking rows share the same double-ring ◉ icon shape, differentiated by #7C8CFF vs #A5B4FC
+    tool_icon_px = [im_dsh_tool.getpixel((x, y)) for y in range(224, 245) for x in range(28, 47)]
+    think_icon_px = [im_dsh_think.getpixel((x, y)) for y in range(224, 245) for x in range(28, 47)]
+    tool_mask = [px != card_hi for px in tool_icon_px]
+    think_mask = [px != card_hi for px in think_icon_px]
     assert any(tool_mask) and any(think_mask)
-    assert tool_mask != think_mask
+    assert tool_mask == think_mask
+    assert dsh_indigo in tool_icon_px
+    assert parse_color("#A5B4FC") in think_icon_px
 
     rt.state.set_dsh_context(
         DshContextState(
