@@ -90,6 +90,10 @@
   - `collectors/ai_context.py` 跨来源扫描并按 mtime 取全局最新，`(conversation_id, app_data_dir, stamp)` 全程携带来源根目录，`parseSessionData` 的 `appDataDir` 按候选传入；`stamp` 首位加入来源目录防止同名会话误判。
   - `maxTokens = null` 优雅降级为 `max_tokens = 0` / `used_percent = None`，A1/A3 显示 `--` 而不伪造窗口大小。
   - 新增 `test_multi_source_extra_conversations_globs_picks_latest` 等用例；2026-12-20 全量 **142 passed**。
+- [x] **`/desk` 模块化重写与语音隔离边界落地（2026-12-29）**：
+  - 将 `/desk` 拆分为独立模块：`src/turing_screen/desk/ha_rooms.py`（TTL 优先防 304 死锁、RFC 6455 分片 WS、摄像机健康诊断与缓存保底、低电/耗材/故障 `maintenance_items` 维护卡片）、`orca_hub.py`（零后台线程按需 TTL + 自动同步 `selectSession`）、`router.py`（独立 FastAPI `APIRouter`）、`voice_bridge.py`（独立 `DeskVoiceBridge`）与 `web/{index.html,style.css,app.js,voice.js,mic_test.html}`（严格 ES5 / iOS 12 CSS，零 `<audio>` 与 `SILENT_WAV`）。
+  - **Stream Deck / 小屏语音无需按 iOS 12 试验调整**：Stream Deck（`/api/sd/voice/*` → `HaVoiceService`）走 Mac 本机 `ffmpeg` AVFoundation + `afplay` + 小屏叠加卡，不经过浏览器，因此不存在 `MediaRecorder`、`AVAudioSession` 或 `AudioContext` 问题；同时已自动复用共享底层修复：`ensure_ha_stt_safe_wav()`（防 HA STT 128 KB `LineTooLong` HTTP 500）与 `normalize_tts_audio()`（`-14 LUFS` / `44.1 kHz` MP3），且 `/desk` 切 Mac 话筒遇 Stream Deck 录音中会返回 `409` 让路。
+  - 全量测试增至 **189 passed**。
 
 ### 已落地开机自启选项
 - [x] **菜单栏一键「开机自动启动」**：在 `Turing Screen.app` 菜单栏直接勾选写入/移除 `~/Library/LaunchAgents/com.turing.screen.launcher.plist`（另保留 [deploy/com.turing.screen.plist.example](deploy/com.turing.screen.plist.example) 供纯无界面 `launchd` 部署参考）
@@ -361,5 +365,7 @@ Windows/`COM4` 阶段承担了绝大部分编码与真机验证；迁移 Mac min
 ## 7. 给下一位助手的快速提示
 
 - **当前主运行与验证环境是 Mac mini**：修改后先在 Mac 上执行 `pytest -v`，涉及硬件时再跑 `python scripts/selftest.py`。
+- **更新 Python / 前端代码勿重跑 `scripts/install_macos_app.sh`**：ad-hoc 重签会触发 macOS 撤销 `Turing Screen.app` 麦克风 TCC 权限，直接影响 Stream Deck HA 语音与 Mac 话筒；请用 `osascript -e 'tell application "Turing Screen" to quit'` 等待 `run_preview.py` 退出后再 `open -a "/Applications/Turing Screen.app"`。
+- **保持语音边界清晰**：Stream Deck / 小屏语音（`HaVoiceService`）与 `/desk` 语音（`DeskVoiceBridge`）互不共享会话状态；勿把浏览器音频兼容逻辑塞回 `HaVoiceService`。
 - **Windows 端按 `AGENTS.md` 只编辑源码/文档**并 `git add/commit/push`，不安装依赖、不创建 `.venv`、不运行测试或真机脚本；所有验证在 Mac 上完成。
 - 接手前先读本文件、`docs/protocol.md` 与三份 HUD/UI 规范；硬件坑与禁止回退项见第 4 节。
