@@ -159,6 +159,28 @@ class HaVoiceConfig:
 
 
 @dataclass(slots=True)
+class DeskConsoleConfig:
+    enabled: bool = True
+    monitor_ttl_sec: float = 10.0
+    room_priority: list[str] = field(default_factory=list)
+    ignore_light_tokens: list[str] = field(default_factory=list)
+    ignore_door_tokens: list[str] = field(default_factory=list)
+    ignore_temp_tokens: list[str] = field(default_factory=list)
+    traffic_entity_id: str = ""
+    quick_queries: list[dict[str, str]] = field(default_factory=list)
+    orca_enabled: bool = False
+    orca_url: str = "http://127.0.0.1:17492"
+    orca_suggest_enabled: bool = True
+    orca_suggest_plugin_key: str = "local.local-suggest"
+    orca_suggest_poll_sec: float = 3.0
+    orca_asr_url: str = ""
+    orca_asr_model: str = "asr"
+    orca_asr_language: str = "zh"
+    orca_asr_api_key: str = ""
+    orca_asr_timeout_sec: float = 30.0
+
+
+@dataclass(slots=True)
 class MediaConfig:
     enabled: bool = True
     auto_switch: bool = True
@@ -252,6 +274,7 @@ class AppConfig:
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
     ha_voice: HaVoiceConfig = field(default_factory=HaVoiceConfig)
+    desk_console: DeskConsoleConfig = field(default_factory=DeskConsoleConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
     ai_hud: AiHudConfig = field(default_factory=AiHudConfig)
     codex_hud: CodexHudConfig = field(default_factory=CodexHudConfig)
@@ -683,6 +706,84 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         ),
     )
 
+    desk_raw = raw_data.get("desk_console", {}) or {}
+
+    def _str_list(raw_val: Any) -> list[str]:
+        if isinstance(raw_val, str):
+            item = raw_val.strip()
+            return [item] if item else []
+        if isinstance(raw_val, list):
+            return [
+                str(item).strip()
+                for item in raw_val
+                if item is not None and str(item).strip()
+            ]
+        return []
+
+    raw_qq = desk_raw.get("quick_queries")
+    quick_queries: list[dict[str, str]] = []
+    if isinstance(raw_qq, list):
+        for entry in raw_qq:
+            if not isinstance(entry, dict):
+                continue
+            label = str(entry.get("label") or "").strip()
+            text = str(entry.get("text") or "").strip()
+            if label and text:
+                quick_queries.append({"label": label, "text": text})
+
+    desk_console = DeskConsoleConfig(
+        enabled=bool(desk_raw.get("enabled", True)),
+        monitor_ttl_sec=max(
+            2.0,
+            min(
+                300.0,
+                float(
+                    10.0
+                    if desk_raw.get("monitor_ttl_sec") is None
+                    else desk_raw.get("monitor_ttl_sec")
+                ),
+            ),
+        ),
+        room_priority=_str_list(desk_raw.get("room_priority")),
+        ignore_light_tokens=_str_list(desk_raw.get("ignore_light_tokens")),
+        ignore_door_tokens=_str_list(desk_raw.get("ignore_door_tokens")),
+        ignore_temp_tokens=_str_list(desk_raw.get("ignore_temp_tokens")),
+        traffic_entity_id=str(desk_raw.get("traffic_entity_id", "") or "").strip(),
+        quick_queries=quick_queries,
+        orca_enabled=bool(desk_raw.get("orca_enabled", False)),
+        orca_url=str(desk_raw.get("orca_url", "http://127.0.0.1:17492") or "http://127.0.0.1:17492").strip().rstrip("/"),
+        orca_suggest_enabled=bool(desk_raw.get("orca_suggest_enabled", True)),
+        orca_suggest_plugin_key=str(
+            desk_raw.get("orca_suggest_plugin_key", "local.local-suggest") or "local.local-suggest"
+        ).strip(),
+        orca_suggest_poll_sec=max(
+            1.0,
+            min(
+                60.0,
+                float(
+                    3.0
+                    if desk_raw.get("orca_suggest_poll_sec") is None
+                    else desk_raw.get("orca_suggest_poll_sec")
+                ),
+            ),
+        ),
+        orca_asr_url=str(desk_raw.get("orca_asr_url", "") or "").strip().rstrip("/"),
+        orca_asr_model=str(desk_raw.get("orca_asr_model", "asr") or "asr").strip(),
+        orca_asr_language=str(desk_raw.get("orca_asr_language", "zh") or "zh").strip(),
+        orca_asr_api_key=str(desk_raw.get("orca_asr_api_key", "") or "").strip(),
+        orca_asr_timeout_sec=max(
+            5.0,
+            min(
+                120.0,
+                float(
+                    30.0
+                    if desk_raw.get("orca_asr_timeout_sec") is None
+                    else desk_raw.get("orca_asr_timeout_sec")
+                ),
+            ),
+        ),
+    )
+
     return AppConfig(
         display=display,
         theme=theme,
@@ -691,6 +792,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         mqtt=mqtt,
         ha_api=ha_api,
         ha_voice=ha_voice,
+        desk_console=desk_console,
         media=media,
         ai_hud=ai_hud,
         codex_hud=codex_hud,

@@ -33,6 +33,7 @@ from .collectors.streamdeck_recovery import (
     streamdeck_log_needs_reset,
 )
 from .collectors.system import SystemCollector
+from .desk import DeskMonitorCache, DeskOrcaPlugin
 from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
 from .renderer.engine import PageRenderer
@@ -72,6 +73,7 @@ class DisplayRuntime:
         enable_codex_hud: bool = True,
         enable_dsh_hud: bool = True,
         enable_ha_voice: bool = True,
+        enable_desk_console: bool = True,
         enable_sleep_sync: bool | None = None,
         reconnect_interval_sec: float = 5.0,
     ) -> None:
@@ -86,6 +88,7 @@ class DisplayRuntime:
         self.enable_codex_hud = enable_codex_hud
         self.enable_dsh_hud = enable_dsh_hud
         self.enable_ha_voice = enable_ha_voice
+        self.enable_desk_console = enable_desk_console
         self.enable_sleep_sync = bool(enable_hardware) if enable_sleep_sync is None else bool(enable_sleep_sync)
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
 
@@ -192,6 +195,32 @@ class DisplayRuntime:
                 on_overlay_clear=self.clear_voice_notice,
             )
             if self.enable_ha_voice
+            else None
+        )
+        self._desk_monitor: DeskMonitorCache | None = (
+            DeskMonitorCache(
+                self.config.ha_api,
+                self.config.desk_console,
+                fetch_states_fn=(
+                    self._ha_collector.fetch_states_list if self._ha_collector is not None else None
+                ),
+                fetch_camera_fn=(
+                    self._ha_collector.fetch_camera_snapshot if self._ha_collector is not None else None
+                ),
+            )
+            if self.enable_desk_console
+            else None
+        )
+        self._desk_orca_plugin: DeskOrcaPlugin | None = (
+            DeskOrcaPlugin(
+                self.config.desk_console,
+                fallback_stt_fn=(
+                    self._ha_voice_service.transcribe_wav
+                    if self._ha_voice_service is not None
+                    else None
+                ),
+            )
+            if self.enable_desk_console
             else None
         )
         self._host_sleeping: bool = False
@@ -1966,6 +1995,8 @@ class DisplayRuntime:
                     self._dsh_thread.start()
         if self._sleep_watcher is not None:
             self._sleep_watcher.start()
+        if self._desk_orca_plugin is not None and self.config.desk_console.enabled:
+            self._desk_orca_plugin.start()
         self._schedule_streamdeck_recovery(
             min_offset=None,
             initial_delay_sec=3.0,
@@ -2021,6 +2052,16 @@ class DisplayRuntime:
         if self._ha_voice_service is not None:
             try:
                 self._ha_voice_service.shutdown()
+            except Exception:
+                pass
+        if self._desk_orca_plugin is not None:
+            try:
+                self._desk_orca_plugin.stop()
+            except Exception:
+                pass
+        if self._desk_monitor is not None:
+            try:
+                self._desk_monitor.close()
             except Exception:
                 pass
         self.stop_mqtt()
@@ -2868,6 +2909,31 @@ class DisplayRuntime:
         self.config.ha_voice.enabled = bool(enabled)
         if not enabled and self._ha_voice_service is not None:
             self._ha_voice_service.cancel()
+
+    def get_desk_monitor(self) -> DeskMonitorCache | None:
+        return self._desk_monitor
+
+    def get_desk_orca_plugin(self) -> DeskOrcaPlugin | None:
+        return self._desk_orca_plugin
+
+    def set_desk_console_enabled(self, enabled: bool) -> None:
+        """Enable or disable /desk live; stops Orca plugin polling when disabled."""
+        self.config.desk_console.enabled = bool(enabled)
+        if self._desk_orca_plugin is not None:
+            if enabled and self.config.desk_console.orca_enabled:
+                self._desk_orca_plugin.set_enabled(True)
+            elif not enabled:
+                self._desk_orca_plugin.suggest.stop_polling()
+
+    def set_desk_orca_enabled(self, enabled: bool) -> None:
+        """Hot-toggle the optional Orca remote plugin for /desk."""
+        desired = bool(enabled)
+        self.config.desk_console.orca_enabled = desired
+        if self._desk_orca_plugin is not None:
+            self._desk_orca_plugin.set_enabled(
+                desired,
+                active=bool(desired and self.config.desk_console.enabled),
+            )
 
     def apply_to_black_patch(self, enabled: bool) -> None:
         self.config.display.to_black_patch = bool(enabled)

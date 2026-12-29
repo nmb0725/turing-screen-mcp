@@ -122,3 +122,27 @@ ha_voice:
   vad_initial_timeout_ms: 8000
   allow_lan: false  # true allows private LAN / Tailscale devices (e.g. Android /ipad) without api_token
   # api_token: "replace-with-random-token"  # when set, always enforced for non-loopback LAN access
+
+# Optional LAN touch desk console served at /desk (no PIN auth; reuses ha_api + ha_voice).
+desk_console:
+  enabled: true
+  monitor_ttl_sec: 10.0
+  # room_priority: ["客厅", "卧室", "书房"]
+  # ignore_light_tokens: []
+  # ignore_door_tokens: []
+  # ignore_temp_tokens: []
+  # traffic_entity_id: ""
+  # quick_queries:
+  #   - label: "室内温度"
+  #     text: "家里现在各个房间温度分别是多少？只查询，不要操作任何设备。"
+  # Temporary Orca voice remote + Local Suggest plugin (disabled by default; toggle in /settings).
+  orca_enabled: false
+  # orca_url: "http://127.0.0.1:17492"
+  # orca_suggest_enabled: true
+  # orca_suggest_plugin_key: "local.local-suggest"
+  # orca_suggest_poll_sec: 3.0
+  # orca_asr_url: ""        # optional OpenAI ASR base URL; empty reuses HA STT (ha_voice.stt_engine_id)
+  # orca_asr_model: "asr"
+  # orca_asr_language: "zh"
+  # orca_asr_api_key: ""
+  # orca_asr_timeout_sec: 30.0

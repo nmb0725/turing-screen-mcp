@@ -10,6 +10,7 @@ import io
 import ipaddress
 import json
 from pathlib import Path
+import time
 from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -18,10 +19,12 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from .app import DisplayRuntime
+from .desk import DEFAULT_QUICK_QUERIES, DeskMonitorCache, DeskOrcaPlugin, render_desk_console_html
 from .mcp_server import LocalRuntimeBackend, create_mcp_server
 from .renderer.config import DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH, update_yaml_config_file
 from .state import CardItem
 from .voice import HaVoiceService
+from .voice.audio import find_ffmpeg_bin
 from .voice.ha_client import MAX_STT_AUDIO_BYTES
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
@@ -134,6 +137,8 @@ class SettingsRequest(BaseModel):
     ha_voice_auto_overlay: bool | None = None
     ha_voice_allow_lan: bool | None = None
     ha_voice_reply_duration_sec: int | None = Field(default=None, ge=3, le=120)
+    desk_console_enabled: bool | None = None
+    desk_console_orca_enabled: bool | None = None
     notice_duration_sec: int | None = Field(default=None, ge=1, le=300)
 
 
@@ -154,6 +159,29 @@ class VoiceTtsRequest(BaseModel):
 
 class VoiceStopRequest(BaseModel):
     submit: bool = False
+
+
+class DeskAssistRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    language: str = "zh-CN"
+    playback: Literal["browser", "mac", "off"] = "browser"
+
+
+class DeskPlaybackRequest(BaseModel):
+    mode: Literal["browser", "mac", "off"] = "browser"
+
+
+class DeskMicStartRequest(BaseModel):
+    target: Literal["ha", "orca"] = "ha"
+    playback: Literal["browser", "mac", "off"] = "browser"
+
+
+class DeskSuggestSelectRequest(BaseModel):
+    orcaSessionId: str = ""
+
+
+class DeskSuggestSendRequest(BaseModel):
+    text: str = ""
 
 
 def _require_voice_auth(
@@ -213,6 +241,84 @@ def _require_voice_service(
     return svc
 
 
+def _require_desk_enabled(runtime: DisplayRuntime) -> None:
+    if not runtime.config.desk_console.enabled:
+        raise HTTPException(status_code=404, detail="Desk console is disabled in settings")
+
+
+def _require_desk_monitor(runtime: DisplayRuntime) -> DeskMonitorCache:
+    _require_desk_enabled(runtime)
+    mon = runtime.get_desk_monitor()
+    if mon is None:
+        raise HTTPException(status_code=503, detail="Desk monitor unavailable")
+    return mon
+
+
+def _require_desk_orca_plugin(runtime: DisplayRuntime) -> DeskOrcaPlugin:
+    _require_desk_enabled(runtime)
+    if not runtime.config.desk_console.orca_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="Orca remote plugin is disabled (enable desk_console.orca_enabled in /settings)",
+        )
+    plugin = runtime.get_desk_orca_plugin()
+    if plugin is None:
+        raise HTTPException(status_code=503, detail="Orca remote plugin unavailable")
+    return plugin
+
+
+def _desk_quick_queries(runtime: DisplayRuntime) -> list[dict[str, str]]:
+    configured = runtime.config.desk_console.quick_queries
+    return list(configured) if configured else list(DEFAULT_QUICK_QUERIES)
+
+
+def _desk_mic_status(session: dict[str, object]) -> dict[str, object]:
+    raw_text = session.get("stt_text") or session.get("query") or ""
+    return {
+        "state": str(session.get("state") or "idle"),
+        "target": str(session.get("target") or "ha"),
+        "session_id": str(session.get("session_id") or ""),
+        "level": int(session.get("level") or 0),
+        "elapsed_ms": int(session.get("elapsed_ms") or 0),
+        "speech_detected": bool(session.get("speech_detected")),
+        "text": str(raw_text),
+        "reply": str(session.get("reply") or ""),
+        "error": str(session.get("error") or ""),
+        "updated_at": float(session.get("updated_at") or 0.0),
+    }
+
+
+def _desk_ha_state_payload(runtime: DisplayRuntime, voice_svc: HaVoiceService) -> dict[str, object]:
+    status = voice_svc.get_status()
+    session = status.get("session") or {}
+    st = str(session.get("state") or "idle")
+    query = str(session.get("query") or "")
+    reply = str(session.get("reply") or "")
+    err = str(session.get("error") or "")
+    clip_id = str(session.get("clip_id") or "")
+    updated_raw = float(session.get("updated_at") or 0.0)
+    updated_str = (
+        time.strftime("%H:%M:%S", time.localtime(updated_raw)) if updated_raw > 0.0 else ""
+    )
+    connected = bool(runtime.config.ha_api.enabled and runtime.config.ha_api.token)
+    return {
+        "seq": int(status.get("seq") or 1),
+        "connected": connected,
+        "source_type": "ha" if connected else "",
+        "assist": {
+            "status": st,
+            "query": query,
+            "reply": reply,
+            "full_reply": reply or (err if st == "error" else ""),
+            "tts_clip_id": clip_id,
+            "tts_url": f"/api/desk/tts/{clip_id}" if clip_id else "",
+            "tts_error": err if (reply and err) else "",
+            "updated_at": updated_str,
+        },
+        "quick_queries": _desk_quick_queries(runtime),
+    }
+
+
 def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
     cfg = runtime.config
     return {
@@ -242,6 +348,8 @@ def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
         "ha_voice_auto_overlay": bool(cfg.ha_voice.auto_overlay),
         "ha_voice_allow_lan": bool(cfg.ha_voice.allow_lan),
         "ha_voice_reply_duration_sec": int(round(float(cfg.ha_voice.reply_duration_sec))),
+        "desk_console_enabled": bool(cfg.desk_console.enabled),
+        "desk_console_orca_enabled": bool(cfg.desk_console.orca_enabled),
         "notice_duration_sec": int(round(float(cfg.notice.duration_sec))),
     }
 
@@ -386,6 +494,14 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         val = max(3, min(120, int(values["ha_voice_reply_duration_sec"])))
         cfg.ha_voice.reply_duration_sec = float(val)
         updates[("ha_voice", "reply_duration_sec")] = float(val)
+    if "desk_console_enabled" in values:
+        val = bool(values["desk_console_enabled"])
+        cfg.desk_console.enabled = val
+        updates[("desk_console", "enabled")] = val
+    if "desk_console_orca_enabled" in values:
+        val = bool(values["desk_console_orca_enabled"])
+        cfg.desk_console.orca_enabled = val
+        updates[("desk_console", "orca_enabled")] = val
     if "notice_duration_sec" in values:
         val = max(1, min(300, int(values["notice_duration_sec"])))
         cfg.notice.duration_sec = float(val)
@@ -412,6 +528,10 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         runtime.set_dsh_bot_mode(str(values["dsh_hud_bot_mode"]))
     if "ha_voice_enabled" in values:
         runtime.set_ha_voice_enabled(bool(values["ha_voice_enabled"]))
+    if "desk_console_enabled" in values:
+        runtime.set_desk_console_enabled(bool(values["desk_console_enabled"]))
+    if "desk_console_orca_enabled" in values:
+        runtime.set_desk_orca_enabled(bool(values["desk_console_orca_enabled"]))
     if "to_black_patch" in values:
         runtime.apply_to_black_patch(bool(values["to_black_patch"]))
     if "brightness" in values:
@@ -662,6 +782,7 @@ _INDEX_HTML = """<!doctype html>
         <span class="pill" id="conn-pill">连接中</span>
       </div>
       <div class="nav-links">
+        <a class="nav-pill" href="/desk">桌面中控</a>
         <a class="nav-pill" href="/ipad">iPad 副屏</a>
         <a class="nav-pill" href="/settings">功能设置</a>
       </div>
@@ -1141,6 +1262,7 @@ _SETTINGS_HTML = """<!doctype html>
       </div>
       <div class="nav-links">
         <a class="nav-pill" href="/">← 预览</a>
+        <a class="nav-pill" href="/desk">桌面中控</a>
         <a class="nav-pill" id="ipad-link" href="/ipad">iPad 副屏</a>
       </div>
     </div>
@@ -1403,6 +1525,36 @@ _SETTINGS_HTML = """<!doctype html>
           <label class="num-field" id="field-ha_voice_reply_duration_sec">
             <input type="number" id="opt-ha_voice_reply_duration_sec" min="3" max="120" step="1" data-enable-by="ha_voice_enabled" />
             <span>秒</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card accent-cyan">
+      <div class="card-title">桌面中控台 (/desk)</div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#ED926A"></span>启用桌面中控页 (/desk)</div>
+          <div class="desc">小米 5 / 手机陶土橙触控中控页（免 PIN 直连，复用 ha_api 与 ha_voice）</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-desk_console_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name">启用 Orca 遥控插件</div>
+          <div class="desc">临时体验用的 Orca 会话与 Local Suggest Tab，Mosaico 到货后可随时关闭</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-desk_console_orca_enabled" data-enable-by="desk_console_enabled" />
+            <span class="track"><span class="thumb"></span></span>
           </label>
         </div>
       </div>
@@ -2856,6 +3008,219 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         _require_voice_auth(request, runtime)
         svc = _require_voice_service(runtime, require_enabled=True)
         return svc.cancel()
+
+    # --- LAN Touch Desk Console (/desk, intentionally open without PIN/cookie auth) ---
+
+    @app.get("/desk", response_class=HTMLResponse)
+    def desk_page() -> HTMLResponse:
+        _require_desk_enabled(runtime)
+        html = render_desk_console_html(
+            orca_enabled=bool(runtime.config.desk_console.orca_enabled),
+            quick_queries=_desk_quick_queries(runtime),
+        )
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/desk/health")
+    def api_desk_health() -> dict[str, object]:
+        voice_svc = runtime.get_ha_voice_service()
+        ha_configured = bool(runtime.config.ha_api.enabled and runtime.config.ha_api.token)
+        mic_state = (
+            _desk_mic_status(voice_svc.get_status().get("session") or {})
+            if voice_svc is not None
+            else _desk_mic_status({})
+        )
+        return {
+            "ok": True,
+            "ha_configured": ha_configured,
+            "desk_enabled": bool(runtime.config.desk_console.enabled),
+            "orca_enabled": bool(runtime.config.desk_console.orca_enabled),
+            "voice_available": voice_svc is not None,
+            "ffmpeg_available": bool(find_ffmpeg_bin()),
+            "mic": mic_state,
+        }
+
+    @app.get("/api/desk/monitor")
+    def api_desk_monitor(since: str | None = None, refresh: int = 0) -> Response:
+        mon = _require_desk_monitor(runtime)
+        force = refresh == 1
+        if not force and since is not None:
+            try:
+                cur_seq = mon.current_seq()
+                if cur_seq > 0 and int(since) >= cur_seq:
+                    return Response(status_code=304, headers={"ETag": f'"{cur_seq}"'})
+            except ValueError:
+                pass
+        snap = mon.get_snapshot(force=force)
+        return JSONResponse(snap, headers={"ETag": f'"{snap["seq"]}"', "Cache-Control": "no-store"})
+
+    @app.get("/api/desk/camera/{entity_id}")
+    def api_desk_camera(entity_id: str) -> Response:
+        mon = _require_desk_monitor(runtime)
+        code, ctype, data = mon.fetch_camera_snapshot(entity_id)
+        return Response(
+            content=data,
+            status_code=code,
+            media_type=ctype,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/desk/ha/state")
+    def api_desk_ha_state(
+        since: str | None = None,
+        refresh: int = 0,
+        audio: int | None = None,
+    ) -> Response:
+        _require_desk_enabled(runtime)
+        voice_svc = _require_voice_service(runtime, require_enabled=False)
+        if audio in (0, 1):
+            voice_svc.note_remote_audio_heartbeat(audio == 1)
+        cur_seq = voice_svc.get_seq()
+        if refresh != 1 and since is not None:
+            try:
+                if int(since) >= cur_seq:
+                    return Response(status_code=304, headers={"ETag": f'"{cur_seq}"'})
+            except ValueError:
+                pass
+        payload = _desk_ha_state_payload(runtime, voice_svc)
+        return JSONResponse(
+            payload,
+            headers={"ETag": f'"{payload["seq"]}"', "Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/desk/ha/playback")
+    def api_desk_ha_playback(req: DeskPlaybackRequest) -> dict[str, object]:
+        _require_desk_enabled(runtime)
+        voice_svc = _require_voice_service(runtime, require_enabled=False)
+        voice_svc.note_remote_audio_heartbeat(req.mode == "browser")
+        return {"ok": True, "mode": req.mode}
+
+    @app.post("/api/desk/ha/assist")
+    async def api_desk_ha_assist(req: DeskAssistRequest) -> dict[str, object]:
+        _require_desk_enabled(runtime)
+        voice_svc = _require_voice_service(runtime, require_enabled=False)
+        if req.playback == "browser":
+            voice_svc.note_remote_audio_heartbeat(True)
+            play_audio = False
+        elif req.playback == "mac":
+            voice_svc.note_remote_audio_heartbeat(False)
+            play_audio = True
+        else:
+            voice_svc.note_remote_audio_heartbeat(False)
+            play_audio = False
+        result = await asyncio.to_thread(
+            voice_svc.ask_text,
+            req.text,
+            language=req.language,
+            play_audio=play_audio,
+        )
+        result = dict(result)
+        result["state"] = _desk_ha_state_payload(runtime, voice_svc)
+        return result
+
+    @app.get("/api/desk/tts/{clip_id}")
+    def api_desk_tts_clip(clip_id: str) -> Response:
+        _require_desk_enabled(runtime)
+        voice_svc = _require_voice_service(runtime, require_enabled=False)
+        found = voice_svc.get_clip(clip_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Audio clip not found")
+        audio_bytes, content_type, _ext = found
+        return Response(
+            content=audio_bytes,
+            media_type=content_type,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/desk/mic/status")
+    def api_desk_mic_status() -> dict[str, object]:
+        _require_desk_enabled(runtime)
+        voice_svc = _require_voice_service(runtime, require_enabled=False)
+        return _desk_mic_status(voice_svc.get_status().get("session") or {})
+
+    @app.post("/api/desk/mic/start")
+    def api_desk_mic_start(req: DeskMicStartRequest) -> JSONResponse:
+        _require_desk_enabled(runtime)
+        voice_svc = _require_voice_service(runtime, require_enabled=False)
+        if req.target == "orca":
+            plugin = _require_desk_orca_plugin(runtime)
+            res = voice_svc.start_mic_custom(target="orca", on_audio=plugin.transcribe_for_draft)
+        else:
+            voice_svc.note_remote_audio_heartbeat(req.playback == "browser")
+            res = voice_svc.start_mic()
+        ok = bool(res.get("ok"))
+        status_code = 200 if ok else (503 if res.get("action") == "not_configured" else 409)
+        return JSONResponse(
+            {
+                "ok": ok,
+                "session_id": str(res.get("session_id") or ""),
+                "error": str(res.get("error") or ""),
+                "status": _desk_mic_status(res.get("session") or {}),
+            },
+            status_code=status_code,
+        )
+
+    @app.post("/api/desk/mic/stop")
+    def api_desk_mic_stop() -> dict[str, object]:
+        _require_desk_enabled(runtime)
+        voice_svc = _require_voice_service(runtime, require_enabled=False)
+        res = voice_svc.stop_mic()
+        return {
+            "ok": bool(res.get("ok")),
+            "action": str(res.get("action") or ""),
+            "status": _desk_mic_status(res.get("session") or {}),
+        }
+
+    # --- Optional Orca Remote + Local Suggest plugin endpoints (/api/desk/orca/*, /api/desk/suggest/*) ---
+
+    @app.get("/api/desk/orca/state")
+    def api_desk_orca_state(since: str | None = None) -> Response:
+        plugin = _require_desk_orca_plugin(runtime)
+        code, data = plugin.get_orca_state(since=since)
+        if code == 304:
+            return Response(status_code=304)
+        return JSONResponse(data or {}, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/desk/orca/{action:path}")
+    async def api_desk_orca_action(action: str, request: Request) -> JSONResponse:
+        plugin = _require_desk_orca_plugin(runtime)
+        body: dict[str, object] = {}
+        raw = await request.body()
+        if raw.strip():
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    return JSONResponse({"ok": False, "error": "JSON object required"}, status_code=400)
+                body = parsed
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return JSONResponse({"ok": False, "error": "Invalid JSON payload"}, status_code=400)
+        code, data = await asyncio.to_thread(plugin.post_orca, action, body)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/desk/suggest/state")
+    def api_desk_suggest_state(since: str | None = None, refresh: int = 0) -> Response:
+        plugin = _require_desk_orca_plugin(runtime)
+        code, data = plugin.get_suggest_state(since=since, refresh=(refresh == 1))
+        if code == 304:
+            return Response(status_code=304)
+        return JSONResponse(data or {}, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/desk/suggest/refresh")
+    async def api_desk_suggest_refresh() -> JSONResponse:
+        plugin = _require_desk_orca_plugin(runtime)
+        code, data = await asyncio.to_thread(plugin.refresh_suggest)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/desk/suggest/select")
+    async def api_desk_suggest_select(req: DeskSuggestSelectRequest) -> JSONResponse:
+        plugin = _require_desk_orca_plugin(runtime)
+        code, data = await asyncio.to_thread(plugin.select_suggest_session, req.orcaSessionId)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/desk/suggest/send")
+    async def api_desk_suggest_send(req: DeskSuggestSendRequest) -> JSONResponse:
+        plugin = _require_desk_orca_plugin(runtime)
+        code, data = await asyncio.to_thread(plugin.send_suggest, req.text)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
     # Mount Streamable HTTP MCP server at /mcp (aligned with Stream Deck MCP http://127.0.0.1:29001/mcp)
     app.mount("/", mcp_subapp)

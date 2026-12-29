@@ -119,6 +119,8 @@ def test_settings_api_persists_and_applies_live(tmp_path):
         "ha_voice_auto_overlay": True,
         "ha_voice_allow_lan": False,
         "ha_voice_reply_duration_sec": 15,
+        "desk_console_enabled": True,
+        "desk_console_orca_enabled": False,
         "notice_duration_sec": 10,
     }
 
@@ -137,6 +139,8 @@ def test_settings_api_persists_and_applies_live(tmp_path):
             "ai_hud_idle_return_sec": 120,
             "ai_hud_auto_show_trends": False,
             "ai_hud_auto_trends_duration_sec": 15,
+            "desk_console_enabled": False,
+            "desk_console_orca_enabled": True,
             "notice_duration_sec": 18,
         },
     )
@@ -148,6 +152,8 @@ def test_settings_api_persists_and_applies_live(tmp_path):
     assert saved["camera_overlay_duration_sec"] == 35
     assert saved["ai_hud_auto_show_trends"] is False
     assert saved["ai_hud_auto_trends_duration_sec"] == 15
+    assert saved["desk_console_enabled"] is False
+    assert saved["desk_console_orca_enabled"] is True
     assert saved["notice_duration_sec"] == 18
 
     # Live runtime config + current brightness applied

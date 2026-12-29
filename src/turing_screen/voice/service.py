@@ -52,8 +52,11 @@ class HaVoiceService:
 
         self._lock = threading.Lock()
         self._remote_audio_last_seen = 0.0
+        self._seq = 1
         self._counter = 0
         self._state = "idle"
+        self._target = "ha"
+        self._stt_text = ""
         self._session_id = ""
         self._level = 0
         self._elapsed_ms = 0
@@ -79,6 +82,8 @@ class HaVoiceService:
     def _snapshot_session_locked(self) -> dict[str, Any]:
         return {
             "state": self._state,
+            "target": self._target,
+            "stt_text": self._stt_text,
             "session_id": self._session_id,
             "level": self._level,
             "elapsed_ms": self._elapsed_ms,
@@ -92,6 +97,10 @@ class HaVoiceService:
             "error": self._error,
             "updated_at": round(self._updated_at, 3),
         }
+
+    def get_seq(self) -> int:
+        with self._lock:
+            return self._seq
 
     def _snapshot_session(self) -> dict[str, Any]:
         with self._lock:
@@ -157,7 +166,11 @@ class HaVoiceService:
         return seen > 0.0 and (now - seen) < self._remote_audio_ttl_sec
 
     def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            seq = self._seq
+            session = self._snapshot_session_locked()
         return {
+            "seq": seq,
             "enabled": bool(self.voice_cfg.enabled),
             "ha_configured": self._client.is_configured(),
             "assist_agent_id": self.voice_cfg.assist_agent_id,
@@ -169,7 +182,27 @@ class HaVoiceService:
             "afplay_available": bool(find_afplay_bin()),
             "recording": self._recorder.is_recording(),
             "playing": self._player.is_playing(),
-            "session": self._snapshot_session(),
+            "session": session,
+        }
+
+    def transcribe_wav(
+        self,
+        wav_bytes: bytes,
+        *,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """Transcribe WAV bytes via the configured HA STT engine."""
+        if not wav_bytes:
+            return {"ok": False, "text": "", "error": "音频内容为空"}
+        if not self._client.is_configured():
+            return {"ok": False, "text": "", "error": "Home Assistant API 未配置"}
+        stt_res = self._client.transcribe_stt(wav_bytes, language=language)
+        return {
+            "ok": bool(stt_res.ok and stt_res.text),
+            "text": stt_res.text,
+            "engine_id": stt_res.engine_id,
+            "language": stt_res.language,
+            "error": stt_res.error or ("" if stt_res.text else "未识别到有效文字"),
         }
 
     def get_clip(self, clip_id: str) -> tuple[bytes, str, str] | None:
@@ -201,10 +234,12 @@ class HaVoiceService:
                 return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session_locked()}
             self._session_id = sid
             self._state = "thinking"
+            self._target = "ha"
             self._level = 0
             if session_id is None:
                 self._elapsed_ms = 0
                 self._speech_detected = False
+                self._stt_text = ""
             self._query = clean_text
             self._reply = ""
             self._response_type = ""
@@ -213,6 +248,7 @@ class HaVoiceService:
             self._audio_played = False
             self._error = ""
             self._updated_at = time.time()
+            self._seq += 1
 
         self._emit_overlay(
             clean_text,
@@ -235,6 +271,7 @@ class HaVoiceService:
                     self._state = "error"
                     self._error = err
                     self._updated_at = time.time()
+                    self._seq += 1
             self._emit_overlay(
                 "语音问答失败",
                 err,
@@ -269,6 +306,7 @@ class HaVoiceService:
             self._response_type = assist_res.response_type
             self._error = ""
             self._updated_at = time.time()
+            self._seq += 1
 
         # Emit the final-layout green card once immediately so font size & progress bar never jump after TTS.
         self._emit_overlay(
@@ -319,6 +357,7 @@ class HaVoiceService:
                             if self._session_id == target_sid and self._state == "playing":
                                 self._state = "done"
                                 self._updated_at = time.time()
+                                self._seq += 1
 
                     audio_played = self._player.play(
                         tts_res.audio_bytes,
@@ -334,6 +373,7 @@ class HaVoiceService:
             self._audio_played = audio_played
             self._state = "playing" if audio_played else "done"
             self._updated_at = time.time()
+            self._seq += 1
 
         if has_tts and not tts_payload["ok"] and tts_payload["error"]:
             self._emit_overlay(
@@ -387,12 +427,15 @@ class HaVoiceService:
                 return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session_locked()}
             self._session_id = sid
             self._state = "transcribing"
+            self._target = "ha"
             self._level = 0
             if session_id is None:
                 self._elapsed_ms = 0
                 self._speech_detected = False
+            self._stt_text = ""
             self._error = ""
             self._updated_at = time.time()
+            self._seq += 1
 
         self._emit_overlay(
             "正在识别语音…",
@@ -422,6 +465,7 @@ class HaVoiceService:
                     self._state = "error"
                     self._error = err
                     self._updated_at = time.time()
+                    self._seq += 1
             self._emit_overlay(
                 "未识别到语音",
                 err,
@@ -438,6 +482,12 @@ class HaVoiceService:
                 "stt": stt_payload,
                 "session": self._snapshot_session(),
             }
+
+        with self._lock:
+            if self._session_id == sid:
+                self._stt_text = stt_res.text
+                self._updated_at = time.time()
+                self._seq += 1
 
         result = self.ask_text(
             stt_res.text,
@@ -472,6 +522,8 @@ class HaVoiceService:
         with self._lock:
             self._session_id = sid
             self._state = "synthesizing"
+            self._target = "ha"
+            self._stt_text = ""
             self._query = ""
             self._reply = clean_text
             self._clip_id = ""
@@ -479,6 +531,7 @@ class HaVoiceService:
             self._audio_played = False
             self._error = ""
             self._updated_at = time.time()
+            self._seq += 1
 
         tts_res = self._client.synthesize_tts(clean_text, language=language)
         if not self._is_active_session(sid):
@@ -504,6 +557,7 @@ class HaVoiceService:
                         if self._session_id == target_sid and self._state == "playing":
                             self._state = "done"
                             self._updated_at = time.time()
+                            self._seq += 1
 
                 audio_played = self._player.play(
                     tts_res.audio_bytes,
@@ -520,6 +574,7 @@ class HaVoiceService:
             self._error = "" if tts_res.ok else (err or "TTS 合成失败")
             self._state = ("playing" if audio_played else "done") if tts_res.ok else "error"
             self._updated_at = time.time()
+            self._seq += 1
 
         if tts_res.ok:
             self._emit_overlay(
@@ -580,6 +635,8 @@ class HaVoiceService:
             sid = f"voice_{self._counter}_{secrets.token_hex(3)}"
             self._session_id = sid
             self._state = "recording"
+            self._target = "ha"
+            self._stt_text = ""
             self._level = 0
             self._elapsed_ms = 0
             self._speech_detected = False
@@ -591,6 +648,7 @@ class HaVoiceService:
             self._audio_played = False
             self._error = ""
             self._updated_at = time.time()
+            self._seq += 1
 
         # Stop any active playback before opening the mic so it won't capture speaker tail.
         self._player.stop()
@@ -632,6 +690,7 @@ class HaVoiceService:
                         self._level = 0
                         self._error = message
                         self._updated_at = time.time()
+                        self._seq += 1
                 self._emit_overlay(
                     "录音失败",
                     message,
@@ -658,7 +717,134 @@ class HaVoiceService:
                 if self._session_id == sid:
                     self._state = "idle"
                     self._updated_at = time.time()
+                    self._seq += 1
             self._clear_overlay()
+            return {
+                "ok": False,
+                "action": "busy",
+                "error": "麦克风已在录音中",
+                "session": self._snapshot_session(),
+            }
+        return {
+            "ok": True,
+            "action": "recording_started",
+            "session_id": sid,
+            "session": self._snapshot_session(),
+        }
+
+    def start_mic_custom(
+        self,
+        *,
+        target: str,
+        on_audio: Callable[[bytes], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Record from the shared Mac mic and dispatch WAV bytes to a custom callback."""
+        clean_target = (target or "custom").strip().lower()
+        with self._lock:
+            if self._state in _BUSY_STATES or self._recorder.is_recording():
+                return {
+                    "ok": False,
+                    "action": "busy",
+                    "error": "正在处理语音，请稍候",
+                    "session": self._snapshot_session_locked(),
+                }
+            self._counter += 1
+            sid = f"voice_{self._counter}_{secrets.token_hex(3)}"
+            self._session_id = sid
+            self._state = "recording"
+            self._target = clean_target
+            self._stt_text = ""
+            self._level = 0
+            self._elapsed_ms = 0
+            self._speech_detected = False
+            self._query = ""
+            self._reply = ""
+            self._response_type = ""
+            self._clip_id = ""
+            self._clip_url = ""
+            self._audio_played = False
+            self._error = ""
+            self._updated_at = time.time()
+            self._seq += 1
+
+        self._player.stop()
+
+        def _on_progress(target_sid: str, level: int, elapsed_ms: int, speech_detected: bool) -> None:
+            with self._lock:
+                if self._session_id != target_sid or self._state != "recording":
+                    return
+                self._level = level
+                self._elapsed_ms = elapsed_ms
+                self._speech_detected = speech_detected
+                self._updated_at = time.time()
+
+        def _on_complete(
+            target_sid: str,
+            wav_bytes: bytes | None,
+            err: str | None,
+            cancelled: bool,
+        ) -> None:
+            if cancelled or not self._is_active_session(target_sid):
+                return
+            if err or not wav_bytes:
+                message = err or "未录到有效音频"
+                with self._lock:
+                    if self._session_id == target_sid:
+                        self._state = "error"
+                        self._level = 0
+                        self._error = message
+                        self._updated_at = time.time()
+                        self._seq += 1
+                return
+            with self._lock:
+                if self._session_id != target_sid:
+                    return
+                self._state = "transcribing"
+                self._level = 0
+                self._updated_at = time.time()
+                self._seq += 1
+            try:
+                res = on_audio(wav_bytes)
+            except Exception as exc:
+                self._logger.warning("Custom mic handler failed (%s): %s", clean_target, exc)
+                with self._lock:
+                    if self._session_id == target_sid:
+                        self._state = "error"
+                        self._error = f"语音处理失败: {exc}"
+                        self._updated_at = time.time()
+                        self._seq += 1
+                return
+            text = str((res or {}).get("text") or "").strip()
+            ok = bool((res or {}).get("ok") and text)
+            with self._lock:
+                if self._session_id != target_sid:
+                    return
+                if ok:
+                    self._state = "done"
+                    self._stt_text = text
+                    self._error = ""
+                else:
+                    self._state = "error"
+                    self._error = str((res or {}).get("error") or "未识别到语音文字")
+                self._updated_at = time.time()
+                self._seq += 1
+
+        started = self._recorder.start(
+            sid,
+            max_record_sec=float(self.voice_cfg.max_record_sec),
+            vad_enabled=bool(self.voice_cfg.vad_enabled),
+            vad_silence_ms=int(self.voice_cfg.vad_silence_ms),
+            vad_initial_timeout_ms=int(self.voice_cfg.vad_initial_timeout_ms),
+            mic_device=self.voice_cfg.mic_device,
+            on_progress=_on_progress,
+            on_complete=_on_complete,
+        )
+        if not started:
+            with self._lock:
+                if self._session_id == sid:
+                    self._state = "idle"
+                    self._updated_at = time.time()
+                    self._seq += 1
             return {
                 "ok": False,
                 "action": "busy",
@@ -688,6 +874,7 @@ class HaVoiceService:
                 if self._state == "playing":
                     self._state = "done"
                     self._updated_at = time.time()
+                    self._seq += 1
             return {
                 "ok": True,
                 "action": "playback_stopped",
@@ -718,11 +905,14 @@ class HaVoiceService:
         with self._lock:
             self._session_id = ""
             self._state = "idle"
+            self._target = "ha"
+            self._stt_text = ""
             self._level = 0
             self._elapsed_ms = 0
             self._speech_detected = False
             self._error = ""
             self._updated_at = time.time()
+            self._seq += 1
         self._recorder.cancel()
         self._player.stop()
         self._clear_overlay()

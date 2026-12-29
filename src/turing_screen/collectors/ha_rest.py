@@ -242,6 +242,22 @@ class HaRestCollector:
             results[binding.key] = extract_ha_value(by_id.get(binding.entity_id), binding)
         return results, by_id
 
+    def fetch_states_list(self) -> list[dict[str, Any]]:
+        """Fetch raw entity state dicts list from Home Assistant `/api/states`."""
+        if not self.cfg.enabled or not self.cfg.token:
+            return []
+        headers = {
+            "Authorization": f"Bearer {self.cfg.token}",
+            "Content-Type": "application/json",
+        }
+        client = self._get_client()
+        resp = client.get("/api/states", headers=headers)
+        resp.raise_for_status()
+        states_list = resp.json()
+        if not isinstance(states_list, list):
+            return []
+        return [item for item in states_list if isinstance(item, dict)]
+
     def fetch_all(self) -> dict[str, str]:
         """Fetch all configured entity bindings in a single `/api/states` request."""
         if not self.cfg.enabled or not self.cfg.token or not self.cfg.entities:
