@@ -211,6 +211,18 @@ flowchart TD
 - **系统监控页每秒刷新**：`17,468 ~ 21,040 bytes / 292 ~ 329 ms`
 - **整页切换（30+ 脏矩形）**：约 `227 KB / ~1.5–2.1s`（第 4 步可增加优化：当脏矩形总面积 > 60% 或矩形数 > 12 时自动合并成单次全刷，减少多次 20ms 帧头间隔，切页可再提速约 30%）
 
+### 4.3 `/desk` 与 iOS 12.5.8 Safari 语音禁止回退红线
+
+> 完整排障实录与代码范式保存在维护者本地笔记（不随仓库分发）；此处仅保留改代码时必须守住的回归红线。
+
+1. **HTTPS 安全上下文与 `MediaRecorder` 实验开关**：`getUserMedia` 仅在 HTTPS（如 Tailscale Serve `tailnet only`，严禁 Funnel）或 `localhost` 可用，HTTP 下自动回退 Mac 话筒；iOS 12.5.8 Safari 默认关闭实验性 `MediaRecorder`，不开会导致 `ScriptProcessor` 采样全零（`maxPeak=0`）。
+2. **零 `<audio>` 与零全局 `SILENT_WAV` 预解锁**：iOS 12 中 `<audio>`（Media Playback）与 `getUserMedia`（PlayAndRecord）会抢死 `AVAudioSession`，导致“修好播报就弄坏话筒”。`/desk` 与 `/desk/mic-test` 全部走纯 Web Audio API，且 `onended` / 停止 / 下次开麦前必须立即 `playCtx.close()`。
+3. **`AudioContext` 时机、解锁顺序与 Safari 12 API**：录音在点击内同步 `new` → `getUserMedia().then()` 返回**后**才调 `unlockDummy` → `ScriptProcessor -> Gain(0) -> destination` 且清零 `outputBuffer`；播报在点击手势内同步预建并解锁 `playCtx` 后复用（`reused=1`），`decodeAudioData` 必用 3 参数回调 `(buf, ok, err)`，并配 350 ms `suspended` 看门狗；**严禁**在异步回调或 `setInterval` 中重建 `AudioContext`。
+4. **HA STT `128 KB LineTooLong` 双重防护**：前端本地拦截空帧/`<0.25s`/`maxPeak<0.002`；后端 `ensure_ha_stt_safe_wav()` 对连续 `>64 KB` 无 `0x0a` 的静音采样仅微调 1 字节低位（`-70.3 dBFS` 无感），正常语音零拷贝。
+5. **TTS 统一响度与采样率**：`normalize_tts_audio()` 经 `ffmpeg` 转为 `-14 LUFS` / `44.1 kHz` 单声道 MP3，避免 iPad 音量偏轻及 24 kHz→44.1 kHz 切换抖动。
+6. **隔离与显式状态机**：`/desk` 语音独立于 `DeskVoiceBridge`（不碰 `HaVoiceService`，无 2s 状态轮询或全局心跳）；每次 HA 请求显式传 `playback: "ipad" | "mac" | "off"`（`off` 跳过 TTS），Orca 走无状态 `/api/desk/voice/transcribe`；前端严格五态互斥（`idle → starting_mic → recording → processing → playing`）+ `opGen` 代次锁。
+7. **严格 ES5 / iOS 12 CSS 与诊断页**：JS 严禁 `const`/`let`/`=>`/反引号/`async`/`await`/`fetch(`（含注释），CSS 严禁 `gap:`/`row-gap:`/`column-gap:`/`inset:`/`display: contents`，由 `tests/test_desk_console.py` + `node --check` 锁定回归；`/desk/mic-test` 日志纯前端显示，`POST /api/desk/voice/mic-report` 仅存内存最新 1 份，不刷服务端日志。
+
 ---
 
 ## 5. 迁移到 Mac mini 继续开发指南
