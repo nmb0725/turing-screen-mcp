@@ -829,6 +829,9 @@ class AiContextCollector:
         self._worker_req_id: int = 0
         self._worker_parser_key: tuple[str, int] | None = None
         self._worker_last_used_mono: float = 0.0
+        # Wall-clock budget for one node parser worker round-trip. Kept as an
+        # instance attribute so tests on slow/loaded CI runners can widen it.
+        self._worker_timeout_sec: float = 5.0
         self._translate_cache = PowertoolsTranslateCache(
             self.app_data_dir / "plugin_data" / "agy-powertools"
         )
@@ -1187,7 +1190,7 @@ class AiContextCollector:
                 self._close_worker_locked()
                 return None
 
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + float(self._worker_timeout_sec)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1261,7 +1264,7 @@ class AiContextCollector:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=5.0,
+                timeout=float(self._worker_timeout_sec),
                 check=False,
             )
         except FileNotFoundError:

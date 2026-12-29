@@ -761,12 +761,22 @@ def test_orca_hub_on_demand_suggest_sync_and_compact(tmp_path):
     assert client.get("/api/desk/orca/conversations").status_code == 503
     assert client.get("/api/desk/suggest/state").status_code == 503
 
-    # Hot-enable via /api/settings spawns ZERO background threads
-    threads_before = {t.name for t in threading.enumerate()}
+    # Hot-enable via /api/settings spawns ZERO background threads.
+    # Note: Starlette's TestClient lazily spawns "AnyIO worker thread" on the
+    # first sync-endpoint call, which is test-harness plumbing, not an Orca
+    # hub thread; exclude anyio/asyncio infrastructure threads from the diff.
+    def _app_threads():
+        return {
+            t.name
+            for t in threading.enumerate()
+            if t.is_alive() and "anyio" not in t.name.lower()
+        }
+
+    threads_before = _app_threads()
     res_on = client.post("/api/settings", json={"desk_console_orca_enabled": True})
     assert res_on.status_code == 200
     hub.start()
-    threads_after = {t.name for t in threading.enumerate()}
+    threads_after = _app_threads()
     assert threads_after == threads_before
 
     # On-demand suggest TTL caching + since=304

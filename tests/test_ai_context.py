@@ -1847,6 +1847,9 @@ export function parseSessionData(convId, opts) {
     cfg.persistent_worker = True
     cfg.worker_idle_timeout_sec = 20.0
     collector = AiContextCollector(cfg)
+    # Node cold start can exceed the default 5s wall-clock budget on loaded
+    # CI runners; widen the per-request timeout for this test.
+    collector._worker_timeout_sec = 30.0
     try:
         r1 = collector.poll(force=True, now_mono=10.0)
         assert r1 is not None and r1.used_tokens == 1000
