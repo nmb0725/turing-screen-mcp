@@ -15,6 +15,7 @@ from .audio import (
     TTSAudioCache,
     find_afplay_bin,
     find_ffmpeg_bin,
+    normalize_tts_audio,
 )
 from .ha_client import HaVoiceClient
 
@@ -217,6 +218,7 @@ class HaVoiceService:
         play_audio: bool | None = None,
         show_overlay: bool | None = None,
         session_id: str | None = None,
+        skip_tts: bool = False,
     ) -> dict[str, Any]:
         clean_text = str(text or "").strip()
         if not clean_text:
@@ -297,7 +299,7 @@ class HaVoiceService:
                 "session": self._snapshot_session(),
             }
 
-        has_tts = bool((self.voice_cfg.tts_engine_id or "").strip())
+        has_tts = (not skip_tts) and bool((self.voice_cfg.tts_engine_id or "").strip())
         with self._lock:
             if self._session_id != sid:
                 return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session_locked()}
@@ -340,8 +342,14 @@ class HaVoiceService:
             tts_payload["content_type"] = tts_res.content_type
             tts_payload["error"] = tts_res.error
             if tts_res.ok and tts_res.audio_bytes:
+                norm_bytes, norm_ct, norm_ext = normalize_tts_audio(
+                    tts_res.audio_bytes,
+                    tts_res.content_type,
+                    tts_res.ext,
+                )
+                tts_payload["content_type"] = norm_ct
                 try:
-                    clip_id = self._cache.put(tts_res.audio_bytes, tts_res.content_type, tts_res.ext)
+                    clip_id = self._cache.put(norm_bytes, norm_ct, norm_ext)
                     clip_url = f"/api/voice/clips/{clip_id}"
                     tts_payload["clip_id"] = clip_id
                     tts_payload["clip_url"] = clip_url
@@ -360,8 +368,8 @@ class HaVoiceService:
                                 self._seq += 1
 
                     audio_played = self._player.play(
-                        tts_res.audio_bytes,
-                        tts_res.ext,
+                        norm_bytes,
+                        norm_ext,
                         on_finished=_on_play_done,
                     )
 
@@ -541,9 +549,16 @@ class HaVoiceService:
         clip_url = ""
         audio_played = False
         err = tts_res.error
+        tts_ct = tts_res.content_type
         if tts_res.ok and tts_res.audio_bytes:
+            norm_bytes, norm_ct, norm_ext = normalize_tts_audio(
+                tts_res.audio_bytes,
+                tts_res.content_type,
+                tts_res.ext,
+            )
+            tts_ct = norm_ct
             try:
-                clip_id = self._cache.put(tts_res.audio_bytes, tts_res.content_type, tts_res.ext)
+                clip_id = self._cache.put(norm_bytes, norm_ct, norm_ext)
                 clip_url = f"/api/voice/clips/{clip_id}"
             except ValueError as exc:
                 err = str(exc)
@@ -560,8 +575,8 @@ class HaVoiceService:
                             self._seq += 1
 
                 audio_played = self._player.play(
-                    tts_res.audio_bytes,
-                    tts_res.ext,
+                    norm_bytes,
+                    norm_ext,
                     on_finished=_on_play_done,
                 )
 
@@ -604,7 +619,7 @@ class HaVoiceService:
             "tts": {
                 "ok": tts_res.ok,
                 "engine_id": tts_res.engine_id,
-                "content_type": tts_res.content_type,
+                "content_type": tts_ct,
                 "clip_id": clip_id,
                 "clip_url": clip_url,
                 "error": err,
@@ -732,132 +747,6 @@ class HaVoiceService:
             "session": self._snapshot_session(),
         }
 
-    def start_mic_custom(
-        self,
-        *,
-        target: str,
-        on_audio: Callable[[bytes], dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Record from the shared Mac mic and dispatch WAV bytes to a custom callback."""
-        clean_target = (target or "custom").strip().lower()
-        with self._lock:
-            if self._state in _BUSY_STATES or self._recorder.is_recording():
-                return {
-                    "ok": False,
-                    "action": "busy",
-                    "error": "正在处理语音，请稍候",
-                    "session": self._snapshot_session_locked(),
-                }
-            self._counter += 1
-            sid = f"voice_{self._counter}_{secrets.token_hex(3)}"
-            self._session_id = sid
-            self._state = "recording"
-            self._target = clean_target
-            self._stt_text = ""
-            self._level = 0
-            self._elapsed_ms = 0
-            self._speech_detected = False
-            self._query = ""
-            self._reply = ""
-            self._response_type = ""
-            self._clip_id = ""
-            self._clip_url = ""
-            self._audio_played = False
-            self._error = ""
-            self._updated_at = time.time()
-            self._seq += 1
-
-        self._player.stop()
-
-        def _on_progress(target_sid: str, level: int, elapsed_ms: int, speech_detected: bool) -> None:
-            with self._lock:
-                if self._session_id != target_sid or self._state != "recording":
-                    return
-                self._level = level
-                self._elapsed_ms = elapsed_ms
-                self._speech_detected = speech_detected
-                self._updated_at = time.time()
-
-        def _on_complete(
-            target_sid: str,
-            wav_bytes: bytes | None,
-            err: str | None,
-            cancelled: bool,
-        ) -> None:
-            if cancelled or not self._is_active_session(target_sid):
-                return
-            if err or not wav_bytes:
-                message = err or "未录到有效音频"
-                with self._lock:
-                    if self._session_id == target_sid:
-                        self._state = "error"
-                        self._level = 0
-                        self._error = message
-                        self._updated_at = time.time()
-                        self._seq += 1
-                return
-            with self._lock:
-                if self._session_id != target_sid:
-                    return
-                self._state = "transcribing"
-                self._level = 0
-                self._updated_at = time.time()
-                self._seq += 1
-            try:
-                res = on_audio(wav_bytes)
-            except Exception as exc:
-                self._logger.warning("Custom mic handler failed (%s): %s", clean_target, exc)
-                with self._lock:
-                    if self._session_id == target_sid:
-                        self._state = "error"
-                        self._error = f"语音处理失败: {exc}"
-                        self._updated_at = time.time()
-                        self._seq += 1
-                return
-            text = str((res or {}).get("text") or "").strip()
-            ok = bool((res or {}).get("ok") and text)
-            with self._lock:
-                if self._session_id != target_sid:
-                    return
-                if ok:
-                    self._state = "done"
-                    self._stt_text = text
-                    self._error = ""
-                else:
-                    self._state = "error"
-                    self._error = str((res or {}).get("error") or "未识别到语音文字")
-                self._updated_at = time.time()
-                self._seq += 1
-
-        started = self._recorder.start(
-            sid,
-            max_record_sec=float(self.voice_cfg.max_record_sec),
-            vad_enabled=bool(self.voice_cfg.vad_enabled),
-            vad_silence_ms=int(self.voice_cfg.vad_silence_ms),
-            vad_initial_timeout_ms=int(self.voice_cfg.vad_initial_timeout_ms),
-            mic_device=self.voice_cfg.mic_device,
-            on_progress=_on_progress,
-            on_complete=_on_complete,
-        )
-        if not started:
-            with self._lock:
-                if self._session_id == sid:
-                    self._state = "idle"
-                    self._updated_at = time.time()
-                    self._seq += 1
-            return {
-                "ok": False,
-                "action": "busy",
-                "error": "麦克风已在录音中",
-                "session": self._snapshot_session(),
-            }
-        return {
-            "ok": True,
-            "action": "recording_started",
-            "session_id": sid,
-            "session": self._snapshot_session(),
-        }
-
     def stop_mic(self) -> dict[str, Any]:
         with self._lock:
             cur_state = self._state
@@ -883,6 +772,21 @@ class HaVoiceService:
         return {
             "ok": True,
             "action": "idle",
+            "session": self._snapshot_session(),
+        }
+
+    def stop_playback(self) -> dict[str, Any]:
+        """Stop active Mac TTS playback immediately while preserving reply text and replay clip."""
+        self._player.stop()
+        with self._lock:
+            was_playing = self._state == "playing"
+            if was_playing:
+                self._state = "done"
+                self._updated_at = time.time()
+                self._seq += 1
+        return {
+            "ok": True,
+            "stopped": was_playing,
             "session": self._snapshot_session(),
         }
 

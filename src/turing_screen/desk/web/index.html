@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="HA 中控">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#f1efe8">
+<link rel="manifest" href="/desk/manifest.webmanifest">
+<link rel="apple-touch-icon" sizes="152x152" href="/desk/apple-touch-icon-152.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/desk/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="/desk/apple-touch-icon.png">
+<title>__PAGE_TITLE__</title>
+<script>
+(function () {
+  var key = "desk-console-theme";
+  var root = document.documentElement;
+  var meta = document.querySelector('meta[name="theme-color"]');
+  var dark = false;
+  try { dark = window.localStorage.getItem(key) === "dark"; } catch (e) {}
+
+  function applyTheme() {
+    root.setAttribute("data-theme", dark ? "dark" : "light");
+    if (meta) meta.content = dark ? "#181715" : "#f1efe8";
+  }
+  applyTheme();
+
+  document.addEventListener("DOMContentLoaded", function () {
+    var button = document.getElementById("themeBtn");
+    if (!button) return;
+    function updateLabel() {
+      button.title = dark ? "切换到浅色" : "切换到暗色";
+      button.setAttribute("aria-label", button.title);
+    }
+    updateLabel();
+    button.onclick = function () {
+      dark = !dark;
+      applyTheme();
+      updateLabel();
+      try { window.localStorage.setItem(key, dark ? "dark" : "light"); } catch (e) {}
+    };
+  });
+})();
+</script>
+<style>
+__STYLE_CSS__
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="top-left">
+      <span class="clock" id="topClock">--:--</span>
+      <span class="top-weather" id="topWeather">同步中</span>
+      <span class="status-chip" id="haStatusChip"><span class="dot" id="haDot"></span><span id="haTopSummary">HA 连接中</span></span>
+      <span class="status-chip" id="orcaStatusChip" style="__ORCA_DISPLAY__"><span class="dot warn" id="orcaTopDot"></span><span id="orcaTopSummary">Orca</span></span>
+    </div>
+
+    <div class="__SEG_CLASS__">
+      <button type="button" class="seg-btn active" id="modeHaBtn">HA 房间</button>
+      <button type="button" class="seg-btn" id="modeOrcaBtn" style="__ORCA_DISPLAY__">Orca</button>
+    </div>
+
+    <div class="top-right">
+      <button type="button" class="tbtn voice-mode-btn" id="voicePlaybackBtn" title="切换播报出口（iPad / Mac / 静音）">播报: iPad</button>
+      <button type="button" class="tbtn voice-mode-btn" id="voiceMicBtn" title="切换话筒来源（iPad / Mac）">话筒: iPad</button>
+      <button type="button" class="tbtn icon-only" id="themeBtn" aria-label="切换主题" title="切换主题">
+        <svg class="icon contrast" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor"/></svg>
+        <svg class="icon sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+      </button>
+      <button type="button" class="tbtn icon-only" id="fullscreenBtn" aria-label="全屏 / 添加到桌面" title="全屏 / 添加到桌面">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+      </button>
+      <button type="button" class="tbtn icon-only" id="dimBtn" aria-label="暗屏时钟" title="暗屏时钟">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>
+      </button>
+      <button type="button" class="tbtn icon-only" id="refreshBtn" aria-label="刷新" title="刷新">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v5h-5M20 10a8.3 8.3 0 1 0 0 5"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div class="body-wrap">
+    <!-- MODE 1: HA 房间中控 -->
+    <div id="viewHa" class="view-pane active">
+      <div class="panel ha-rail">
+        <div class="panel-hdr">
+          <span class="panel-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/></svg>房间导航</span>
+          <span class="panel-sub" id="roomCountSub">-- 区</span>
+        </div>
+        <div class="scroll-y" id="haRoomList"></div>
+        <div class="rail-foot">同步 HA 房间与语音暴露设备</div>
+      </div>
+
+      <div class="panel ha-center">
+        <div class="panel-hdr">
+          <span class="panel-title" id="centerTitle">全屋重要提示</span>
+          <span class="panel-sub" id="centerSub">同步中</span>
+        </div>
+        <div class="scroll-y" id="haCenterContent"></div>
+      </div>
+
+      <div class="panel ha-right">
+        <div class="cam-quick-card" id="rightCamCard" style="display:none;">
+          <button type="button" class="cam-quick-thumb" id="rightCamSnapBtn" title="点击直接在小框内刷新快照">
+            <svg id="rightCamPlaceholder" viewBox="0 0 320 136" width="100%" height="100%" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+              <rect width="320" height="136" fill="#1e2228"/>
+              <rect x="116" y="14" width="88" height="104" fill="#2c2622" stroke="#47413c" stroke-width="2"/>
+              <rect x="123" y="20" width="74" height="92" fill="#3e342c"/>
+              <circle cx="184" cy="66" r="3" fill="#d9b282"/>
+              <rect x="0" y="114" width="320" height="22" fill="#17191d"/>
+              <ellipse cx="160" cy="10" rx="34" ry="7" fill="#ffe7c7" opacity="0.5"/>
+            </svg>
+            <img id="rightCamImg" class="cam-thumb-img" alt="摄像机上次抓拍">
+            <span class="cam-inline-tag" id="rightCamTag">点击小图抓拍</span>
+          </button>
+          <div class="cam-quick-foot">
+            <span id="rightCamName">摄像机 N1</span>
+            <button type="button" class="cam-modal-btn" id="openCamRightBtn">点击拍照 ›</button>
+          </div>
+        </div>
+
+        <div class="voice-dock">
+          <div class="panel-hdr">
+            <span class="panel-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3ZM5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6"/></svg>HA 语音助手</span>
+            <span class="voice-badge" id="haVoiceBadge">待命</span>
+          </div>
+          <div class="ha-qa-box">
+            <div class="ha-qa-q" id="haQaQ">想控制哪个房间或设备？</div>
+            <div class="ha-qa-a" id="haQaA">点击「说话」或选择快捷指令，也可输入文字</div>
+            <div class="ha-qa-meta">
+              <span id="haQaMeta">待命</span>
+              <span class="ha-qa-actions">
+                <button type="button" class="mini-btn" id="haReplayBtn" style="display:none;">重播</button>
+                <button type="button" class="mini-btn stop-btn" id="haStopBtn" style="display:none;">停止</button>
+              </span>
+            </div>
+          </div>
+          <div class="chips-row" id="haRoomChips"></div>
+          <div class="ctrl-row">
+            <button type="button" class="btn-mic" id="haMicBtn" aria-label="HA 说话"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3ZM5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>说话</span></button>
+            <input type="text" class="txt-input" id="haInput" placeholder="输入 HA 指令…">
+            <button type="button" class="btn-icon" id="haSend" aria-label="发送"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4l18 8-18 8 2-8ZM5 12h9"/></svg></button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODE 2: 专注 Orca -->
+    <div id="viewOrca" class="view-pane" style="__ORCA_DISPLAY__">
+      <div class="panel orca-focus-rail">
+        <div class="panel-hdr">
+          <span class="panel-title"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14q3 0 3 3v10q0 3-3 3H5q-3 0-3-3V7q0-3 3-3ZM6 9l3 3-3 3m6 0h5"/></svg>最近会话</span>
+          <span class="panel-sub" id="orcaConvCount">0 个</span>
+        </div>
+        <div class="orca-filters">
+          <div class="chip-cell"><button type="button" class="orca-filter-btn active" data-filter="all">全部</button></div>
+          <div class="chip-cell"><button type="button" class="orca-filter-btn" data-filter="waiting">待回复</button></div>
+          <div class="chip-cell"><button type="button" class="orca-filter-btn" data-filter="working">运行中</button></div>
+        </div>
+        <div class="scroll-y" id="orcaConvVertical"></div>
+      </div>
+
+      <div class="panel orca-focus-main">
+        <div class="orca-thread-hdr" id="orcaThreadHdr">
+          <div class="orca-thread-info">
+            <span class="dot" id="threadDot"></span>
+            <span class="orca-thread-name" id="threadName">选择左侧会话</span>
+            <span class="pill" id="threadStatePill">待命</span>
+          </div>
+          <div class="orca-thread-badges" id="threadBadges">
+            <span class="pill" id="threadAgentPill" style="display:none;"></span>
+            <span class="pill accent" id="threadModelPill" style="display:none;"></span>
+            <span class="pill info" id="threadEffortPill" style="display:none;"></span>
+            <span class="pill" id="threadCtxPill" style="display:none;"></span>
+          </div>
+        </div>
+        <div class="orca-transcript" id="orcaTranscript">
+          <div class="empty-note">正在读取 Orca 会话列表…</div>
+        </div>
+        <div class="sugg-box" id="suggBox">
+          <div class="sugg-hdr">
+            <span id="suggTitle">下句预测（点击填入，或点直发）</span>
+            <div class="sugg-actions">
+              <span class="font-ctrl">
+                <button type="button" class="font-btn" id="orcaFontDecBtn" aria-label="缩小文字" title="缩小文字">A-</button>
+                <button type="button" class="font-btn" id="orcaFontIncBtn" aria-label="放大文字" title="放大文字">A+</button>
+              </span>
+              <button type="button" class="mini-btn compact-btn" id="orcaCompactBtn" title="两步确认压缩当前会话上下文">压缩</button>
+              <button type="button" class="mini-btn" id="suggRefreshBtn">重测</button>
+              <button type="button" class="mini-btn" id="suggToggleBtn">收起</button>
+            </div>
+          </div>
+          <div id="suggList"><div class="empty-note" style="padding:6px;">等待 Local Suggest 预测…</div></div>
+        </div>
+        <div class="orca-qrow">
+          <div class="orca-qchips" id="orcaQuickRow">
+            <button type="button" class="chip" data-orca-q="继续">继续</button>
+            <button type="button" class="chip" data-orca-q="先给方案别改代码">先给方案</button>
+            <button type="button" class="chip" data-orca-q="总结本次改动">总结改动</button>
+          </div>
+          <div class="orca-qright">
+            <span class="orca-status-txt" id="orcaStatusTxt">待命</span>
+          </div>
+        </div>
+        <div class="ctrl-row">
+          <button type="button" class="btn-mic" id="orcaMicBtn" aria-label="Orca 语音输入"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3ZM5 11a7 7 0 0 0 14 0M12 18v3"/></svg><span>说话</span></button>
+          <input type="text" class="txt-input" id="orcaReplyInput" placeholder="回复当前 Orca 对话…">
+          <button type="button" class="btn-primary" id="orcaSendBtn"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4l18 8-18 8 2-8ZM5 12h9"/></svg>发送</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Camera Snapshot Modal -->
+  <div id="camModal" class="overlay cam-modal" role="dialog" aria-modal="true">
+    <div class="cam-stage" id="camStage">
+      <img id="camFullImg" class="cam-full" alt="摄像头快照" style="display:none;">
+      <div id="camEmptyHint" class="cam-empty-hint" style="display:none;">暂无缓存快照</div>
+    </div>
+    <div class="cam-toolbar">
+      <span id="camTime" class="cam-time">点击重新抓拍</span>
+      <div>
+        <button type="button" class="snap-btn" id="camRefreshBtn">重新抓拍</button>
+        <button type="button" id="camCloseBtn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dim Standby Clock Overlay -->
+  <div id="dimOverlay" class="overlay dim-modal">
+    <div class="dim-clock" id="dimClock">--:--</div>
+    <div class="dim-summary" id="dimSummary">同步中</div>
+    <div class="dim-wake">轻触屏幕任意位置唤醒</div>
+  </div>
+
+  <!-- Add to Home Screen / Fullscreen Guide Overlay -->
+  <div id="a2hsModal" class="overlay a2hs-modal" role="dialog" aria-modal="true">
+    <div class="a2hs-card">
+      <div class="a2hs-title">iPad 全屏使用（添加到桌面）</div>
+      <ol class="a2hs-steps">
+        <li>在 Safari 中点击顶部地址栏旁的「<strong>分享</strong>」按钮（方框向上箭头）。</li>
+        <li>选择「<strong>添加到主屏幕</strong>」，确认名称「<strong>HA 中控</strong>」并点右上角「添加」。</li>
+        <li>从桌面图标启动即可无地址栏全屏运行。</li>
+      </ol>
+      <div class="a2hs-url" id="a2hsUrl">当前 HTTPS 页面地址</div>
+      <div class="a2hs-note">提示：添加到主屏幕后可在桌面以无地址栏全屏模式启动；局域网访问推荐优先使用上方 HTTPS 地址。</div>
+      <button type="button" class="a2hs-close" id="a2hsCloseBtn">知道了</button>
+    </div>
+  </div>
+
+<script>
+window.__DESK_CONFIG__ = {
+  orcaEnabled: __ORCA_ENABLED__,
+  quickQueries: __INITIAL_QUICK_QUERIES__
+};
+</script>
+<script>
+__VOICE_JS__
+</script>
+<script>
+__APP_JS__
+</script>
+</body>
+</html>

@@ -164,12 +164,9 @@ class DeskConsoleConfig:
     monitor_ttl_sec: float = 10.0
     room_priority: list[str] = field(default_factory=list)
     ignore_light_tokens: list[str] = field(default_factory=list)
-    ignore_door_tokens: list[str] = field(default_factory=list)
     ignore_temp_tokens: list[str] = field(default_factory=list)
-    traffic_entity_id: str = ""
     quick_queries: list[dict[str, str]] = field(default_factory=list)
     orca_enabled: bool = False
-    orca_url: str = "http://127.0.0.1:17492"
     orca_suggest_enabled: bool = True
     orca_suggest_plugin_key: str = "local.local-suggest"
     orca_suggest_poll_sec: float = 3.0
@@ -746,12 +743,9 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         ),
         room_priority=_str_list(desk_raw.get("room_priority")),
         ignore_light_tokens=_str_list(desk_raw.get("ignore_light_tokens")),
-        ignore_door_tokens=_str_list(desk_raw.get("ignore_door_tokens")),
         ignore_temp_tokens=_str_list(desk_raw.get("ignore_temp_tokens")),
-        traffic_entity_id=str(desk_raw.get("traffic_entity_id", "") or "").strip(),
         quick_queries=quick_queries,
         orca_enabled=bool(desk_raw.get("orca_enabled", False)),
-        orca_url=str(desk_raw.get("orca_url", "http://127.0.0.1:17492") or "http://127.0.0.1:17492").strip().rstrip("/"),
         orca_suggest_enabled=bool(desk_raw.get("orca_suggest_enabled", True)),
         orca_suggest_plugin_key=str(
             desk_raw.get("orca_suggest_plugin_key", "local.local-suggest") or "local.local-suggest"

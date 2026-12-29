@@ -1,0 +1,1532 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#f1efe8">
+<title>话筒录音测试台</title>
+<script>
+(function () {
+  var key = "desk-console-theme";
+  var dark = false;
+  try { dark = window.localStorage.getItem(key) === "dark"; } catch (e) {}
+  document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = dark ? "#181715" : "#f1efe8";
+})();
+</script>
+<style>
+:root {
+  --canvas: #f1efe8;
+  --paper: #fffefa;
+  --ink: #2f2b26;
+  --muted: #70675d;
+  --subtle: #8c8276;
+  --line: #e7e1d7;
+  --soft: #f5f2ec;
+  --tile: #f8f5ef;
+  --accent: #bd5735;
+  --accent-text: #9d4528;
+  --tint: #f9e6da;
+  --tint-line: #e7c8b4;
+  --on-accent: #ffffff;
+  --ok: #4d6b41;
+  --ok-bg: #ebf2e5;
+  --warn: #945200;
+  --warn-bg: #fff2d6;
+  --warn-line: #efd29c;
+  --red: #b53037;
+  --red-bg: #fdebec;
+  --red-line: #f3bfc2;
+  --info: #2e5d7a;
+  --info-bg: #e7f1f7;
+  --shadow: 0 2px 10px rgba(74, 52, 32, 0.055);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #181715;
+  --paper: #23211e;
+  --ink: #f4eee6;
+  --muted: #bfb4a7;
+  --subtle: #9a8f82;
+  --line: #3e3934;
+  --soft: #2e2b27;
+  --tile: #2c2925;
+  --accent: #eb8f66;
+  --accent-text: #ffad88;
+  --tint: #4a3126;
+  --tint-line: #734c3a;
+  --on-accent: #2c170e;
+  --ok: #b7d79f;
+  --ok-bg: #2c3926;
+  --warn: #ffd28b;
+  --warn-bg: #45341f;
+  --warn-line: #6d512e;
+  --red: #ff9492;
+  --red-bg: #4a2626;
+  --red-line: #7a3c3d;
+  --info: #9ecae6;
+  --info-bg: #233440;
+  --shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: rgba(0, 0, 0, 0); }
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-height: 100%;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 13px/1.45 -apple-system, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%;
+}
+a { color: var(--accent-text); text-decoration: none; }
+button {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  outline: none;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-appearance: none;
+}
+button:disabled { opacity: 0.5; cursor: default; }
+button:active:not(:disabled) { opacity: 0.85; }
+
+.topbar {
+  height: 52px;
+  padding: 0 12px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-justify-content: space-between;
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+.top-left, .top-right {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  min-width: 0;
+}
+.top-title {
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+  margin-right: 10px;
+}
+.tbtn {
+  display: -webkit-inline-flex;
+  display: inline-flex;
+  -webkit-align-items: center;
+  align-items: center;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 9px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  margin-left: 6px;
+}
+.tbtn:first-child { margin-left: 0; }
+.tbtn.accent {
+  background: var(--tint);
+  border-color: var(--tint-line);
+  color: var(--accent-text);
+}
+.tbtn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.page {
+  padding: 12px;
+  max-width: 1120px;
+  margin: 0 auto;
+}
+.grid {
+  margin: -5px;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-wrap: wrap;
+  flex-wrap: wrap;
+}
+.col {
+  width: 50%;
+  padding: 5px;
+  min-width: 0;
+}
+.col-full {
+  width: 100%;
+  padding: 5px;
+  min-width: 0;
+}
+.card {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 12px;
+  box-shadow: var(--shadow);
+  height: 100%;
+}
+.card-hdr {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-justify-content: space-between;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.card-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+.badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.rec { background: var(--red-bg); color: var(--red); }
+.badge.info { background: var(--info-bg); color: var(--info); }
+
+.env-grid {
+  margin: -3px;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-wrap: wrap;
+  flex-wrap: wrap;
+}
+.env-item {
+  width: 50%;
+  padding: 3px;
+  min-width: 0;
+}
+.env-box {
+  background: var(--tile);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+}
+.env-k { color: var(--muted); font-size: 10.5px; }
+.env-v { font-weight: 700; word-break: break-all; margin-top: 1px; }
+.env-v.ok { color: var(--ok); }
+.env-v.bad { color: var(--red); }
+.env-ua {
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: var(--soft);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.meter-wrap {
+  width: 100%;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  margin: 6px 0 8px;
+}
+.meter-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  border-radius: 999px;
+}
+.metrics {
+  margin: -3px;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-wrap: wrap;
+  flex-wrap: wrap;
+}
+.metric-cell {
+  width: 25%;
+  padding: 3px;
+  min-width: 0;
+}
+.metric-box {
+  background: var(--tile);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 7px;
+}
+.metric-k { font-size: 10px; color: var(--muted); }
+.metric-v { font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.mode-list { margin: -3px; display: -webkit-flex; display: flex; -webkit-flex-wrap: wrap; flex-wrap: wrap; }
+.mode-cell { width: 50%; padding: 3px; min-width: 0; }
+.mode-btn {
+  width: 100%;
+  border-radius: 10px;
+  padding: 9px 10px;
+  text-align: left;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  color: var(--ink);
+  display: block;
+}
+.mode-btn.rec {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
+.mode-btn-title { font-size: 12.5px; font-weight: 700; }
+.mode-btn-sub { font-size: 10.5px; opacity: 0.85; margin-top: 2px; }
+.mode-btn.rec .mode-btn-sub { color: #ffeaea; opacity: 1; }
+
+.btn-row {
+  margin: -3px;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-wrap: wrap;
+  flex-wrap: wrap;
+}
+.btn-cell { width: 50%; padding: 3px; min-width: 0; }
+.btn-cell-3 { width: 33.3333%; padding: 3px; min-width: 0; }
+.act-btn {
+  width: 100%;
+  height: 36px;
+  border-radius: 9px;
+  padding: 0 8px;
+  background: var(--tint);
+  border: 1px solid var(--tint-line);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.act-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.act-btn.danger {
+  background: var(--red-bg);
+  border-color: var(--red-line);
+  color: var(--red);
+}
+.act-btn.neutral {
+  background: var(--soft);
+  border-color: var(--line);
+  color: var(--ink);
+}
+.result-box {
+  margin-top: 8px;
+  background: var(--tile);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12px;
+  min-height: 62px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.log-box {
+  background: var(--tile);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  height: 210px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.hint {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+.copy-tmp {
+  position: fixed;
+  top: -9999px;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+}
+
+@media (max-width: 780px) {
+  .col { width: 100%; }
+  .metric-cell { width: 50%; }
+  .mode-cell { width: 100%; }
+  .btn-cell-3 { width: 50%; }
+}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="top-left">
+      <span class="top-title">话筒录音测试台</span>
+      <a class="tbtn" href="/desk">← 返回中控台</a>
+    </div>
+    <div class="top-right">
+      <button type="button" class="tbtn" id="clearLogBtn">清空日志</button>
+      <button type="button" class="tbtn accent" id="copyReportBtn">复制报告</button>
+      <button type="button" class="tbtn primary" id="sendMacBtn">发送到 Mac</button>
+    </div>
+  </div>
+
+  <div class="page">
+    <div class="grid">
+      <div class="col">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">环境检测</span>
+            <span class="badge" id="envBadge">检测中</span>
+          </div>
+          <div class="env-grid" id="envGrid"></div>
+          <div class="env-ua" id="envUa"></div>
+          <div class="hint">建议保持 Safari 设置 → 高级 → 实验性功能 → MediaRecorder 开启，并使用 HTTPS 地址打开。</div>
+        </div>
+      </div>
+
+      <div class="col">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">4 种独立录音模式</span>
+            <span class="badge" id="stateBadge">空闲</span>
+          </div>
+          <div class="mode-list">
+            <div class="mode-cell">
+              <button type="button" class="mode-btn" id="modeABtn">
+                <div class="mode-btn-title">模式 A · Web Audio + 解锁</div>
+                <div class="mode-btn-sub">与 /desk 同源，ScriptProcessor 16k WAV</div>
+              </button>
+            </div>
+            <div class="mode-cell">
+              <button type="button" class="mode-btn" id="modeBBtn">
+                <div class="mode-btn-title">模式 B · MediaRecorder 原生</div>
+                <div class="mode-btn-sub">绕过 Web Audio，mp4/webm 交服务端转码</div>
+              </button>
+            </div>
+            <div class="mode-cell">
+              <button type="button" class="mode-btn" id="modeCBtn">
+                <div class="mode-btn-title">模式 C · Web Audio 纯净</div>
+                <div class="mode-btn-sub">无 dummy 解锁 / 无 Gain 对照组</div>
+              </button>
+            </div>
+            <div class="mode-cell">
+              <button type="button" class="mode-btn" id="modeDBtn">
+                <div class="mode-btn-title">模式 D · Mac 服务器话筒</div>
+                <div class="mode-btn-sub">调用 Mac 麦克风做基线对照</div>
+              </button>
+            </div>
+          </div>
+          <div class="meter-wrap"><div class="meter-bar" id="meterBar"></div></div>
+          <div class="metrics">
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">状态</div><div class="metric-v" id="mState">空闲</div></div></div>
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">时长</div><div class="metric-v" id="mDur">0.0s</div></div></div>
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">采样率</div><div class="metric-v" id="mRate">--</div></div></div>
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">总帧/非零</div><div class="metric-v" id="mChunks">0/0</div></div></div>
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">实时 RMS</div><div class="metric-v" id="mRms">0.0000</div></div></div>
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">maxPeak</div><div class="metric-v" id="mPeak">0.0000</div></div></div>
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">ctx.state</div><div class="metric-v" id="mCtx">--</div></div></div>
+            <div class="metric-cell"><div class="metric-box"><div class="metric-k">轨道状态</div><div class="metric-v" id="mTrack">--</div></div></div>
+          </div>
+          <div class="hint">再点一次当前激活按钮即可停止录音；模式 A/B/C 录完保留在浏览器内存中供下方回放与识别。</div>
+        </div>
+      </div>
+
+      <div class="col-full">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">录音回放、STT 识别与播报干扰复现</span>
+            <span class="badge" id="clipBadge">暂无录音</span>
+          </div>
+          <div class="btn-row">
+            <div class="btn-cell-3"><button type="button" class="act-btn" id="replayBtn" disabled>本机回放刚才录音（Web Audio）</button></div>
+            <div class="btn-cell-3"><button type="button" class="act-btn primary" id="sttBtn" disabled>发给 STT 识别</button></div>
+            <div class="btn-cell-3"><button type="button" class="act-btn primary" id="haAudioBtn" disabled>发给 HA 问答 + iPad 播报</button></div>
+            <div class="btn-cell-3"><button type="button" class="act-btn neutral" id="toneBtn">播 440Hz 测试音（Web Audio）</button></div>
+            <div class="btn-cell-3"><button type="button" class="act-btn neutral" id="haTtsBtn">拉取并播报 HA TTS（Web Audio）</button></div>
+            <div class="btn-cell-3"><button type="button" class="act-btn danger" id="stopPlayBtn">立即停止播报</button></div>
+          </div>
+          <div class="result-box" id="resultBox">等待录音或测试操作…</div>
+          <div class="hint">复现步骤：先点「播 440Hz 测试音」或「拉取并播报 HA TTS」，播完或点「立即停止播报」后再点模式 A/B/C 录音，观察 maxPeak 是否仍正常跳动。</div>
+        </div>
+      </div>
+
+      <div class="col-full">
+        <div class="card">
+          <div class="card-hdr">
+            <span class="card-title">实时事件日志（纯前端，不写服务端日志）</span>
+            <span class="badge" id="logCountBadge">0 条</span>
+          </div>
+          <div class="log-box" id="logBox"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(function () {
+  var TARGET_SR = 16000;
+  var MAX_LOGS = 200;
+  var MAX_REC_MS = 20000;
+
+  var activeMode = ""; // "" | "A" | "B" | "C" | "D"
+  var busyStarting = false;
+  var opGen = 0;
+
+  var recCtx = null;
+  var recStream = null;
+  var recSource = null;
+  var recProc = null;
+  var recGain = null;
+  var mediaRec = null;
+  var mrChunks = [];
+  var mrMime = "";
+  var recChunks = [];
+  var recTotalSamples = 0;
+  var recSampleRate = 44100;
+  var recChunkCount = 0;
+  var recNonZeroChunks = 0;
+  var recLastRms = 0;
+  var recMaxPeak = 0;
+  var recStartedAt = 0;
+  var uiTimer = null;
+
+  var macJobId = "";
+  var macPollTimer = null;
+
+  var playCtx = null;
+  var playSrc = null;
+  var playXhr = null;
+  var playWatchdog = null;
+
+  var lastBlob = null;
+  var lastMime = "";
+  var lastLabel = "";
+  var modeStats = {};
+  var logs = [];
+  var envSummaryLines = [];
+
+  function byId(id) { return document.getElementById(id); }
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function pad3(n) { return (n < 10 ? "00" : (n < 100 ? "0" : "")) + n; }
+  function tsNow() {
+    var d = new Date();
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds()) + "." + pad3(d.getMilliseconds());
+  }
+
+  function addLog(msg) {
+    var line = "[" + tsNow() + "] " + msg;
+    logs.push(line);
+    if (logs.length > MAX_LOGS) logs.shift();
+    var box = byId("logBox");
+    if (box) {
+      box.textContent = logs.join("\n");
+      box.scrollTop = box.scrollHeight;
+    }
+    var cb = byId("logCountBadge");
+    if (cb) cb.textContent = logs.length + " 条";
+  }
+
+  function getAudioCtxCtor() {
+    return window.AudioContext || window.webkitAudioContext || null;
+  }
+
+  function closeAudioCtx(ctx) {
+    if (!ctx) return;
+    try {
+      if (typeof ctx.close === "function" && ctx.state !== "closed") ctx.close();
+    } catch (e) {}
+  }
+
+  function unlockDummy(ctx) {
+    if (!ctx) return;
+    try {
+      if (ctx.state === "suspended" && typeof ctx.resume === "function") ctx.resume();
+      var buf = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+      var src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      if (typeof src.start === "function") src.start(0);
+      else if (typeof src.noteOn === "function") src.noteOn(0);
+      addLog("unlockDummy executed (state=" + ctx.state + ")");
+    } catch (e) {
+      addLog("unlockDummy error: " + e.message);
+    }
+  }
+
+  function xhrReq(method, url, body, contentType, timeoutMs, cb, respType) {
+    var xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.timeout = timeoutMs || 25000;
+    if (respType) xhr.responseType = respType;
+    if (contentType) xhr.setRequestHeader("Content-Type", contentType);
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      cb(xhr.status || 0, xhr);
+    };
+    xhr.ontimeout = function () { cb(-1, xhr); };
+    xhr.onerror = function () { cb(-2, xhr); };
+    xhr.send(body || null);
+    return xhr;
+  }
+
+  function setMetrics(st, durSec, sr, chunks, nzChunks, rms, peak, ctxSt, trkSt) {
+    byId("mState").textContent = st;
+    byId("mDur").textContent = durSec.toFixed(1) + "s";
+    byId("mRate").textContent = sr ? String(sr) : "--";
+    byId("mChunks").textContent = chunks + "/" + nzChunks;
+    byId("mRms").textContent = rms.toFixed(4);
+    byId("mPeak").textContent = peak.toFixed(4);
+    byId("mCtx").textContent = ctxSt || "--";
+    byId("mTrack").textContent = trkSt || "--";
+    var bar = byId("meterBar");
+    if (bar) {
+      var pct = Math.min(100, Math.round(rms * 650));
+      bar.style.width = pct + "%";
+    }
+  }
+
+  function trackSummary(stream) {
+    if (!stream || !stream.getAudioTracks) return "--";
+    var arr = stream.getAudioTracks();
+    if (!arr || !arr.length) return "no-track";
+    var t = arr[0];
+    return (t.readyState || "?") + "/e" + (t.enabled ? "1" : "0") + "/m" + (t.muted ? "1" : "0");
+  }
+
+  function updateButtons() {
+    var ids = { A: "modeABtn", B: "modeBBtn", C: "modeCBtn", D: "modeDBtn" };
+    var k;
+    for (k in ids) {
+      if (!ids.hasOwnProperty(k)) continue;
+      var el = byId(ids[k]);
+      if (!el) continue;
+      if (activeMode === k) {
+        el.className = "mode-btn rec";
+        el.disabled = false;
+      } else {
+        el.className = "mode-btn";
+        el.disabled = (busyStarting || activeMode !== "");
+      }
+    }
+    var sb = byId("stateBadge");
+    if (busyStarting) {
+      sb.textContent = "启动中";
+      sb.className = "badge warn";
+    } else if (activeMode) {
+      sb.textContent = "模式 " + activeMode + " 录音中";
+      sb.className = "badge rec";
+    } else {
+      sb.textContent = "空闲";
+      sb.className = "badge";
+    }
+    var hasClip = !!lastBlob;
+    byId("replayBtn").disabled = !hasClip || activeMode !== "";
+    byId("sttBtn").disabled = !hasClip || activeMode !== "";
+    byId("haAudioBtn").disabled = !hasClip || activeMode !== "";
+    var cb = byId("clipBadge");
+    cb.textContent = hasClip ? (lastLabel + " (" + lastBlob.size + "B)") : "暂无录音";
+    cb.className = hasClip ? "badge ok" : "badge";
+  }
+
+  function clearUiTimer() {
+    if (uiTimer) {
+      clearInterval(uiTimer);
+      uiTimer = null;
+    }
+  }
+
+  function clearMacPoll() {
+    if (macPollTimer) {
+      clearTimeout(macPollTimer);
+      macPollTimer = null;
+    }
+  }
+
+  function releaseMediaResources() {
+    clearUiTimer();
+    if (recProc) {
+      recProc.onaudioprocess = null;
+      try { recProc.disconnect(); } catch (e1) {}
+      recProc = null;
+    }
+    if (recSource) {
+      try { recSource.disconnect(); } catch (e2) {}
+      recSource = null;
+    }
+    if (recGain) {
+      try { recGain.disconnect(); } catch (e3) {}
+      recGain = null;
+    }
+    if (recStream) {
+      var tracks = recStream.getTracks ? recStream.getTracks() : [];
+      var i;
+      for (i = 0; i < tracks.length; i++) {
+        try { tracks[i].stop(); } catch (e4) {}
+      }
+      recStream = null;
+    }
+    if (recCtx) {
+      var c = recCtx;
+      recCtx = null;
+      closeAudioCtx(c);
+    }
+    mediaRec = null;
+  }
+
+  function stopPlayback(notifyServer) {
+    if (playWatchdog) {
+      clearTimeout(playWatchdog);
+      playWatchdog = null;
+    }
+    if (playXhr) {
+      try { playXhr.abort(); } catch (e1) {}
+      playXhr = null;
+    }
+    if (playSrc) {
+      playSrc.onended = null;
+      try { playSrc.stop(0); } catch (e2) {}
+      try { playSrc.disconnect(); } catch (e3) {}
+      playSrc = null;
+    }
+    if (playCtx) {
+      var c = playCtx;
+      playCtx = null;
+      closeAudioCtx(c);
+      addLog("playCtx closed");
+    }
+    if (notifyServer) {
+      xhrReq("POST", "/api/desk/voice/stop", "{}", "application/json", 8000, function (st) {
+        addLog("POST /api/desk/voice/stop -> HTTP " + st);
+      });
+    }
+  }
+
+  function writeAscii(view, off, s) {
+    var i;
+    for (i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  }
+
+  function encodeWav16kMono(chunks, totalSamples, inRate) {
+    var merged = new Float32Array(totalSamples);
+    var pos = 0;
+    var i;
+    for (i = 0; i < chunks.length; i++) {
+      merged.set(chunks[i], pos);
+      pos += chunks[i].length;
+    }
+    var srcRate = inRate || 44100;
+    var out;
+    if (Math.abs(srcRate - TARGET_SR) < 1) {
+      out = merged;
+    } else {
+      var ratio = srcRate / TARGET_SR;
+      var outLen = Math.max(1, Math.round(totalSamples / ratio));
+      out = new Float32Array(outLen);
+      var j;
+      for (j = 0; j < outLen; j++) {
+        var idx = j * ratio;
+        var i0 = Math.floor(idx);
+        var i1 = i0 + 1;
+        if (i1 >= totalSamples) i1 = totalSamples - 1;
+        out[j] = merged[i0] + (merged[i1] - merged[i0]) * (idx - i0);
+      }
+    }
+    var dataLen = out.length * 2;
+    var buf = new ArrayBuffer(44 + dataLen);
+    var view = new DataView(buf);
+    writeAscii(view, 0, "RIFF");
+    view.setUint32(4, 36 + dataLen, true);
+    writeAscii(view, 8, "WAVE");
+    writeAscii(view, 12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, TARGET_SR, true);
+    view.setUint32(28, TARGET_SR * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeAscii(view, 36, "data");
+    view.setUint32(40, dataLen, true);
+    var off = 44;
+    var k;
+    for (k = 0; k < out.length; k++) {
+      var v = out[k];
+      if (v > 1) v = 1;
+      else if (v < -1) v = -1;
+      view.setInt16(off, v < 0 ? Math.round(v * 32768) : Math.round(v * 32767), true);
+      off += 2;
+    }
+    return new Blob([new Uint8Array(buf)], { type: "audio/wav" });
+  }
+
+  function finishWebAudio(mode) {
+    var chunks = recChunks;
+    var total = recTotalSamples;
+    var sr = recSampleRate;
+    var nChunk = recChunkCount;
+    var nzChunk = recNonZeroChunks;
+    var maxPk = recMaxPeak;
+    var durSec = sr > 0 ? (total / sr) : 0;
+    var ctxState = recCtx ? recCtx.state : "--";
+    var trk = trackSummary(recStream);
+    releaseMediaResources();
+    activeMode = "";
+    busyStarting = false;
+    setMetrics("已停止", durSec, sr, nChunk, nzChunk, 0, maxPk, ctxState, trk);
+    if (total > 0) {
+      lastBlob = encodeWav16kMono(chunks, total, sr);
+      lastMime = "audio/wav";
+      lastLabel = "模式 " + mode + " WAV";
+      modeStats[mode] = "dur=" + durSec.toFixed(2) + "s sr=" + sr + " chunks=" + nChunk + "/" + nzChunk + " maxPeak=" + maxPk.toFixed(4) + " bytes=" + lastBlob.size;
+      addLog("模式 " + mode + " 完成: " + modeStats[mode]);
+    } else {
+      modeStats[mode] = "无采样帧 (chunks=0, ctx=" + ctxState + ", trk=" + trk + ")";
+      addLog("模式 " + mode + " 完成但无采样帧: ctx=" + ctxState + " trk=" + trk);
+    }
+    updateButtons();
+  }
+
+  function startWebAudioMode(mode) {
+    var Ctor = getAudioCtxCtor();
+    if (!Ctor || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
+      addLog("模式 " + mode + " 不可用：缺少 AudioContext 或 getUserMedia");
+      return;
+    }
+    stopPlayback(false);
+    opGen += 1;
+    var myGen = opGen;
+    busyStarting = true;
+    activeMode = mode;
+    recChunks = [];
+    recTotalSamples = 0;
+    recChunkCount = 0;
+    recNonZeroChunks = 0;
+    recLastRms = 0;
+    recMaxPeak = 0;
+    recCtx = new Ctor();
+    updateButtons();
+    addLog("模式 " + mode + " 开始: new AudioCtx state=" + recCtx.state + " sr=" + recCtx.sampleRate);
+
+    var p;
+    try {
+      p = navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      addLog("模式 " + mode + " getUserMedia 同步异常: " + e.message);
+      releaseMediaResources();
+      activeMode = "";
+      busyStarting = false;
+      updateButtons();
+      return;
+    }
+    p.then(function (stream) {
+      if (myGen !== opGen) {
+        var trs = stream && stream.getTracks ? stream.getTracks() : [];
+        var ti;
+        for (ti = 0; ti < trs.length; ti++) {
+          try { trs[ti].stop(); } catch (e0) {}
+        }
+        return;
+      }
+      recStream = stream;
+      if (mode === "A") {
+        unlockDummy(recCtx);
+      }
+      recSampleRate = recCtx.sampleRate || 44100;
+      recSource = recCtx.createMediaStreamSource(stream);
+      recProc = recCtx.createScriptProcessor(4096, 1, 1);
+      recProc.onaudioprocess = function (ev) {
+        if (myGen !== opGen || activeMode !== mode) return;
+        if (ev && ev.outputBuffer) {
+          var ch;
+          for (ch = 0; ch < ev.outputBuffer.numberOfChannels; ch++) {
+            var ob = ev.outputBuffer.getChannelData(ch);
+            var oi;
+            for (oi = 0; oi < ob.length; oi++) ob[oi] = 0;
+          }
+        }
+        var inp = ev.inputBuffer.getChannelData(0);
+        var copy = new Float32Array(inp.length);
+        var sq = 0;
+        var pk = 0;
+        var i;
+        for (i = 0; i < inp.length; i++) {
+          var v = inp[i];
+          copy[i] = v;
+          sq += v * v;
+          var av = v < 0 ? -v : v;
+          if (av > pk) pk = av;
+        }
+        var rms = Math.sqrt(sq / Math.max(1, inp.length));
+        recChunks.push(copy);
+        recTotalSamples += copy.length;
+        recChunkCount += 1;
+        if (pk > 0) recNonZeroChunks += 1;
+        if (pk > recMaxPeak) recMaxPeak = pk;
+        recLastRms = rms;
+      };
+      recSource.connect(recProc);
+      if (mode === "A") {
+        recGain = recCtx.createGain();
+        recGain.gain.value = 0;
+        recProc.connect(recGain);
+        recGain.connect(recCtx.destination);
+      } else {
+        recProc.connect(recCtx.destination);
+      }
+      busyStarting = false;
+      recStartedAt = Date.now();
+      updateButtons();
+      addLog("模式 " + mode + " 已挂载: sr=" + recSampleRate + " ctx=" + recCtx.state + " trk=" + trackSummary(stream));
+
+      uiTimer = setInterval(function () {
+        if (myGen !== opGen || activeMode !== mode) return;
+        var elapsed = (Date.now() - recStartedAt) / 1000;
+        setMetrics(
+          "录音中",
+          elapsed,
+          recSampleRate,
+          recChunkCount,
+          recNonZeroChunks,
+          recLastRms,
+          recMaxPeak,
+          recCtx ? recCtx.state : "--",
+          trackSummary(recStream)
+        );
+        if (elapsed * 1000 >= MAX_REC_MS) {
+          addLog("模式 " + mode + " 达到 20s 上限自动停止");
+          finishWebAudio(mode);
+        }
+      }, 150);
+    }, function (err) {
+      if (myGen !== opGen) return;
+      addLog("模式 " + mode + " getUserMedia 失败: " + (err && (err.name || err.message) ? (err.name + " " + (err.message || "")) : String(err)));
+      releaseMediaResources();
+      activeMode = "";
+      busyStarting = false;
+      updateButtons();
+    });
+  }
+
+  function startMediaRecorderMode() {
+    if (typeof window.MediaRecorder === "undefined" || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
+      addLog("模式 B 不可用：当前浏览器不支持 MediaRecorder");
+      return;
+    }
+    stopPlayback(false);
+    opGen += 1;
+    var myGen = opGen;
+    busyStarting = true;
+    activeMode = "B";
+    mrChunks = [];
+    mrMime = "";
+    updateButtons();
+    addLog("模式 B 开始: 请求 getUserMedia");
+
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      if (myGen !== opGen) {
+        var trs = stream && stream.getTracks ? stream.getTracks() : [];
+        var ti;
+        for (ti = 0; ti < trs.length; ti++) {
+          try { trs[ti].stop(); } catch (e0) {}
+        }
+        return;
+      }
+      recStream = stream;
+      var candidates = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg"];
+      var chosen = "";
+      var ci;
+      if (typeof window.MediaRecorder.isTypeSupported === "function") {
+        for (ci = 0; ci < candidates.length; ci++) {
+          if (window.MediaRecorder.isTypeSupported(candidates[ci])) {
+            chosen = candidates[ci];
+            break;
+          }
+        }
+      }
+      try {
+        mediaRec = chosen ? new window.MediaRecorder(stream, { mimeType: chosen }) : new window.MediaRecorder(stream);
+      } catch (e1) {
+        mediaRec = new window.MediaRecorder(stream);
+      }
+      mrMime = mediaRec.mimeType || chosen || "audio/mp4";
+      var mrChunkN = 0;
+      var mrBytes = 0;
+      mediaRec.ondataavailable = function (ev) {
+        if (ev && ev.data && ev.data.size > 0) {
+          mrChunks.push(ev.data);
+          mrChunkN += 1;
+          mrBytes += ev.data.size;
+        }
+      };
+      mediaRec.onerror = function (ev) {
+        addLog("模式 B MediaRecorder 错误: " + (ev && ev.error ? ev.error.name : "unknown"));
+      };
+      mediaRec.onstop = function () {
+        var trk = trackSummary(recStream);
+        var dur = (Date.now() - recStartedAt) / 1000;
+        var outType = mrMime || (mrChunks[0] ? mrChunks[0].type : "") || "audio/mp4";
+        var blob = new Blob(mrChunks, { type: outType });
+        releaseMediaResources();
+        activeMode = "";
+        busyStarting = false;
+        setMetrics("已停止", dur, 0, mrChunkN, mrChunkN, 0, 0, "n/a", trk);
+        if (blob.size > 0) {
+          lastBlob = blob;
+          lastMime = outType;
+          lastLabel = "模式 B " + outType;
+          modeStats.B = "dur=" + dur.toFixed(2) + "s mime=" + outType + " chunks=" + mrChunkN + " bytes=" + blob.size;
+          addLog("模式 B 完成: " + modeStats.B);
+        } else {
+          modeStats.B = "无数据 (bytes=0, mime=" + outType + ")";
+          addLog("模式 B 完成但无数据: mime=" + outType);
+        }
+        updateButtons();
+      };
+      mediaRec.start();
+      busyStarting = false;
+      recStartedAt = Date.now();
+      updateButtons();
+      addLog("模式 B 已启动: mime=" + mrMime + " trk=" + trackSummary(stream));
+      uiTimer = setInterval(function () {
+        if (myGen !== opGen || activeMode !== "B") return;
+        var el = (Date.now() - recStartedAt) / 1000;
+        setMetrics("录音中", el, 0, mrChunkN, mrChunkN, 0, 0, "n/a", trackSummary(recStream));
+        if (el * 1000 >= MAX_REC_MS && mediaRec && mediaRec.state !== "inactive") {
+          addLog("模式 B 达到 20s 上限自动停止");
+          try { mediaRec.stop(); } catch (e2) {}
+        }
+      }, 150);
+    }, function (err) {
+      if (myGen !== opGen) return;
+      addLog("模式 B getUserMedia 失败: " + (err && (err.name || err.message) ? (err.name + " " + (err.message || "")) : String(err)));
+      releaseMediaResources();
+      activeMode = "";
+      busyStarting = false;
+      updateButtons();
+    });
+  }
+
+  function pollMacJob(jobId, myGen) {
+    clearMacPoll();
+    macPollTimer = setTimeout(function () {
+      macPollTimer = null;
+      if (myGen !== opGen || macJobId !== jobId) return;
+      xhrReq("GET", "/api/desk/voice/mac-mic/jobs/" + encodeURIComponent(jobId), null, "", 8000, function (st, xhr) {
+        if (myGen !== opGen || macJobId !== jobId) return;
+        var data = null;
+        try { data = JSON.parse(xhr.responseText || ""); } catch (e) {}
+        if (st < 200 || st >= 300 || !data || !data.job) {
+          addLog("模式 D 轮询失败 HTTP " + st);
+          macJobId = "";
+          activeMode = "";
+          busyStarting = false;
+          updateButtons();
+          return;
+        }
+        var job = data.job;
+        if (job.state === "recording" || job.state === "processing") {
+          setMetrics(
+            job.state === "recording" ? "Mac 录音" : "Mac 转写",
+            (job.elapsed_ms || 0) / 1000,
+            16000,
+            job.speech_detected ? 1 : 0,
+            job.speech_detected ? 1 : 0,
+            (job.level || 0) / 100,
+            (job.level || 0) / 100,
+            "server",
+            "mac-mic"
+          );
+          pollMacJob(jobId, myGen);
+          return;
+        }
+        macJobId = "";
+        activeMode = "";
+        busyStarting = false;
+        setMetrics("空闲", 0, 16000, 0, 0, 0, 0, "server", "mac-mic");
+        var resText = JSON.stringify(job, null, 2);
+        byId("resultBox").textContent = "模式 D 结果：\n" + resText;
+        modeStats.D = "state=" + job.state + " text=" + (job.text || "") + " err=" + (job.error || "");
+        addLog("模式 D 完成: " + modeStats.D);
+        updateButtons();
+      });
+    }, 250);
+  }
+
+  function startMacMode() {
+    stopPlayback(false);
+    opGen += 1;
+    var myGen = opGen;
+    busyStarting = true;
+    activeMode = "D";
+    updateButtons();
+    addLog("模式 D 启动 Mac 话筒 (target=orca)");
+    xhrReq(
+      "POST",
+      "/api/desk/voice/mac-mic/start",
+      JSON.stringify({ target: "orca", playback: "off", language: "zh" }),
+      "application/json; charset=utf-8",
+      10000,
+      function (st, xhr) {
+        if (myGen !== opGen) return;
+        var data = null;
+        try { data = JSON.parse(xhr.responseText || ""); } catch (e) {}
+        if (st < 200 || st >= 300 || !data || !data.ok || !data.job_id) {
+          addLog("模式 D 启动失败 HTTP " + st + " " + (data && data.error ? data.error : ""));
+          activeMode = "";
+          busyStarting = false;
+          updateButtons();
+          return;
+        }
+        macJobId = data.job_id;
+        busyStarting = false;
+        updateButtons();
+        addLog("模式 D job_id=" + macJobId);
+        pollMacJob(macJobId, myGen);
+      }
+    );
+  }
+
+  function toggleMode(mode) {
+    if (busyStarting) return;
+    if (activeMode === mode) {
+      if (mode === "A" || mode === "C") finishWebAudio(mode);
+      else if (mode === "B") {
+        if (mediaRec && mediaRec.state !== "inactive") {
+          try { mediaRec.stop(); } catch (e) { finishWebAudio(mode); }
+        }
+      } else if (mode === "D") {
+        if (macJobId) {
+          xhrReq("POST", "/api/desk/voice/mac-mic/stop", JSON.stringify({ job_id: macJobId, cancel: false }), "application/json", 8000, function (st) {
+            addLog("模式 D 停止请求 -> HTTP " + st);
+          });
+        }
+      }
+      return;
+    }
+    if (activeMode !== "") return;
+    if (mode === "A" || mode === "C") startWebAudioMode(mode);
+    else if (mode === "B") startMediaRecorderMode();
+    else if (mode === "D") startMacMode();
+  }
+
+  function playArrayBufferWithWebAudio(arrBuf, label) {
+    stopPlayback(false);
+    var Ctor = getAudioCtxCtor();
+    if (!Ctor) {
+      addLog("无法播放：不支持 AudioContext");
+      return;
+    }
+    playCtx = new Ctor();
+    unlockDummy(playCtx);
+    var curCtx = playCtx;
+    curCtx.decodeAudioData(
+      arrBuf,
+      function (audioBuf) {
+        if (playCtx !== curCtx) return;
+        try {
+          if (curCtx.state === "suspended" && typeof curCtx.resume === "function") curCtx.resume();
+          var src = curCtx.createBufferSource();
+          src.buffer = audioBuf;
+          src.connect(curCtx.destination);
+          playSrc = src;
+          src.onended = function () {
+            if (playSrc === src) stopPlayback(false);
+            addLog(label + " 播放结束");
+          };
+          if (typeof src.start === "function") src.start(0);
+          else if (typeof src.noteOn === "function") src.noteOn(0);
+          addLog(label + " 开始播放 (dur=" + audioBuf.duration.toFixed(2) + "s, sr=" + audioBuf.sampleRate + ", ctx=" + curCtx.state + ")");
+        } catch (e) {
+          stopPlayback(false);
+          addLog(label + " 播放异常: " + e.message);
+        }
+      },
+      function () {
+        if (playCtx === curCtx) stopPlayback(false);
+        addLog(label + " decodeAudioData 失败");
+      }
+    );
+  }
+
+  function replayLastClip() {
+    if (!lastBlob) return;
+    addLog("读取本机录音回放: " + lastLabel + " (" + lastBlob.size + "B)");
+    var reader = new FileReader();
+    reader.onload = function () {
+      playArrayBufferWithWebAudio(reader.result, "本机回放");
+    };
+    reader.onerror = function () {
+      addLog("FileReader 读取失败");
+    };
+    reader.readAsArrayBuffer(lastBlob);
+  }
+
+  function sendClipTo(url, label, playResponse) {
+    if (!lastBlob) return;
+    var preCtx = null;
+    if (playResponse) {
+      stopPlayback(false);
+      var Ctor = getAudioCtxCtor();
+      if (Ctor) {
+        playCtx = new Ctor();
+        unlockDummy(playCtx);
+        preCtx = playCtx;
+      } else {
+        addLog("警告：当前浏览器不支持 AudioContext，跳过 iPad 自动播报");
+      }
+    }
+    byId("resultBox").textContent = "正在发送至 " + label + "…";
+    addLog("上传 " + lastLabel + " (" + lastBlob.size + "B, " + lastMime + ") -> " + url);
+    var t0 = Date.now();
+    xhrReq("POST", url, lastBlob, lastMime || "audio/wav", 60000, function (st, xhr) {
+      var ms = Date.now() - t0;
+      var raw = xhr.responseText || "";
+      var data = null;
+      try { data = JSON.parse(raw); } catch (e) {}
+      var show = data ? JSON.stringify(data, null, 2) : raw;
+      byId("resultBox").textContent = label + " (HTTP " + st + ", " + ms + "ms):\n" + show;
+      addLog(label + " -> HTTP " + st + " (" + ms + "ms)");
+      if (playResponse && data && data.clip_url) {
+        fetchAndPlayClip(data.clip_url, "HA 语音回复", preCtx);
+      } else if (preCtx && playCtx === preCtx) {
+        stopPlayback(false);
+      }
+    });
+  }
+
+  function fetchAndPlayClip(clipUrl, label, existingCtx) {
+    var curCtx = existingCtx || null;
+    if (curCtx) {
+      if (playWatchdog) {
+        clearTimeout(playWatchdog);
+        playWatchdog = null;
+      }
+      if (playXhr) {
+        try { playXhr.abort(); } catch (e1) {}
+        playXhr = null;
+      }
+      if (playSrc) {
+        playSrc.onended = null;
+        try { playSrc.stop(0); } catch (e2) {}
+        try { playSrc.disconnect(); } catch (e3) {}
+        playSrc = null;
+      }
+      playCtx = curCtx;
+    } else {
+      stopPlayback(false);
+      var Ctor = getAudioCtxCtor();
+      if (!Ctor) return;
+      playCtx = new Ctor();
+      unlockDummy(playCtx);
+      curCtx = playCtx;
+    }
+    addLog(label + " 准备拉取音频 (ctx=" + curCtx.state + ", reused=" + (existingCtx ? "1" : "0") + ")");
+    playXhr = xhrReq("GET", clipUrl, null, "", 20000, function (st, xhr) {
+      if (playXhr === xhr) playXhr = null;
+      if (st < 200 || st >= 300 || !xhr.response) {
+        addLog(label + " 音频拉取失败 HTTP " + st);
+        if (playCtx === curCtx) stopPlayback(false);
+        return;
+      }
+      if (playCtx !== curCtx) return;
+      curCtx.decodeAudioData(
+        xhr.response,
+        function (audioBuf) {
+          if (playCtx !== curCtx) return;
+          var beforeState = curCtx.state;
+          if (curCtx.state === "suspended" && typeof curCtx.resume === "function") curCtx.resume();
+          var src = curCtx.createBufferSource();
+          src.buffer = audioBuf;
+          src.connect(curCtx.destination);
+          playSrc = src;
+          src.onended = function () {
+            if (playSrc === src) stopPlayback(false);
+            addLog(label + " 播报完成");
+          };
+          if (typeof src.start === "function") src.start(0);
+          else if (typeof src.noteOn === "function") src.noteOn(0);
+          addLog(label + " 已调用 start (dur=" + audioBuf.duration.toFixed(2) + "s, ctx=" + beforeState + "->" + curCtx.state + ")");
+          playWatchdog = setTimeout(function () {
+            playWatchdog = null;
+            if (playCtx === curCtx && curCtx.state === "suspended") {
+              addLog(label + " 警告：350ms 后 AudioContext 仍为 suspended");
+            }
+          }, 350);
+        },
+        function () {
+          if (playCtx === curCtx) stopPlayback(false);
+          addLog(label + " decodeAudioData 失败");
+        }
+      );
+    }, "arraybuffer");
+  }
+
+  function playTestTone() {
+    stopPlayback(false);
+    var Ctor = getAudioCtxCtor();
+    if (!Ctor) {
+      addLog("440Hz 测试音失败：不支持 AudioContext");
+      return;
+    }
+    playCtx = new Ctor();
+    unlockDummy(playCtx);
+    var curCtx = playCtx;
+    try {
+      var osc = curCtx.createOscillator();
+      var g = curCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 440;
+      g.gain.value = 0.15;
+      osc.connect(g);
+      g.connect(curCtx.destination);
+      playSrc = osc;
+      osc.onended = function () {
+        if (playSrc === osc) stopPlayback(false);
+        addLog("440Hz 测试音结束");
+      };
+      osc.start(0);
+      osc.stop(curCtx.currentTime + 0.6);
+      addLog("播放 440Hz 测试音 0.6s (sr=" + curCtx.sampleRate + ", ctx=" + curCtx.state + ")");
+    } catch (e) {
+      stopPlayback(false);
+      addLog("440Hz 测试音异常: " + e.message);
+    }
+  }
+
+  function testHaTts() {
+    stopPlayback(false);
+    var Ctor = getAudioCtxCtor();
+    if (!Ctor) {
+      addLog("HA TTS 测试失败：不支持 AudioContext");
+      return;
+    }
+    playCtx = new Ctor();
+    unlockDummy(playCtx);
+    var curCtx = playCtx;
+    byId("resultBox").textContent = "正在请求 HA TTS 测试播报…";
+    addLog("POST /api/desk/voice/ha-ask (playback=ipad)");
+    xhrReq(
+      "POST",
+      "/api/desk/voice/ha-ask",
+      JSON.stringify({ text: "测试播报正常", language: "zh-CN", playback: "ipad" }),
+      "application/json; charset=utf-8",
+      45000,
+      function (st, xhr) {
+        var data = null;
+        try { data = JSON.parse(xhr.responseText || ""); } catch (e) {}
+        byId("resultBox").textContent = "HA TTS (HTTP " + st + "):\n" + (data ? JSON.stringify(data, null, 2) : (xhr.responseText || ""));
+        if (st < 200 || st >= 300 || !data || !data.clip_url) {
+          addLog("HA TTS 无音频返回 HTTP " + st);
+          if (playCtx === curCtx) stopPlayback(false);
+          return;
+        }
+        playXhr = xhrReq("GET", data.clip_url, null, "", 20000, function (cst, cxhr) {
+          if (playXhr === cxhr) playXhr = null;
+          if (cst < 200 || cst >= 300 || !cxhr.response || playCtx !== curCtx) {
+            addLog("HA TTS 下载失败 HTTP " + cst);
+            if (playCtx === curCtx) stopPlayback(false);
+            return;
+          }
+          curCtx.decodeAudioData(
+            cxhr.response,
+            function (audioBuf) {
+              if (playCtx !== curCtx) return;
+              if (curCtx.state === "suspended" && typeof curCtx.resume === "function") curCtx.resume();
+              var src = curCtx.createBufferSource();
+              src.buffer = audioBuf;
+              src.connect(curCtx.destination);
+              playSrc = src;
+              src.onended = function () {
+                if (playSrc === src) stopPlayback(false);
+                addLog("HA TTS 播报完成");
+              };
+              if (typeof src.start === "function") src.start(0);
+              else if (typeof src.noteOn === "function") src.noteOn(0);
+              addLog("HA TTS 正在播放 (dur=" + audioBuf.duration.toFixed(2) + "s)");
+            },
+            function () {
+              if (playCtx === curCtx) stopPlayback(false);
+              addLog("HA TTS decodeAudioData 失败");
+            }
+          );
+        }, "arraybuffer");
+      }
+    );
+  }
+
+  function addEnvBox(grid, k, v, cls) {
+    var item = document.createElement("div");
+    item.className = "env-item";
+    item.innerHTML = '<div class="env-box"><div class="env-k">' + k + '</div><div class="env-v ' + (cls || "") + '">' + v + '</div></div>';
+    grid.appendChild(item);
+    envSummaryLines.push(k + ": " + v);
+  }
+
+  function runEnvCheck() {
+    var grid = byId("envGrid");
+    grid.innerHTML = "";
+    envSummaryLines = [];
+    var proto = window.location ? window.location.protocol : "?";
+    var sec = (window.isSecureContext !== false) && (proto === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1");
+    var hasAC = !!getAudioCtxCtor();
+    var hasGUM = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+    var hasMR = (typeof window.MediaRecorder !== "undefined");
+    var mrTypes = [];
+    if (hasMR && typeof window.MediaRecorder.isTypeSupported === "function") {
+      var list = ["audio/mp4", "audio/webm", "audio/wav"];
+      var i;
+      for (i = 0; i < list.length; i++) {
+        if (window.MediaRecorder.isTypeSupported(list[i])) mrTypes.push(list[i]);
+      }
+    }
+    var standalone = (window.navigator && window.navigator.standalone === true) ? "是 (主屏幕)" : "否 (浏览器)";
+    addEnvBox(grid, "协议 / 安全上下文", proto + (sec ? " (安全)" : " (不安全)"), sec ? "ok" : "bad");
+    addEnvBox(grid, "AudioContext", hasAC ? "支持" : "不支持", hasAC ? "ok" : "bad");
+    addEnvBox(grid, "getUserMedia", hasGUM ? "支持" : "不支持", hasGUM ? "ok" : "bad");
+    addEnvBox(grid, "MediaRecorder", hasMR ? ("支持 (" + (mrTypes.join(",") || "默认") + ")") : "未开启/不支持", hasMR ? "ok" : "bad");
+    addEnvBox(grid, "主屏幕全屏", standalone, "");
+    byId("envUa").textContent = "UA: " + (navigator.userAgent || "unknown");
+
+    xhrReq("GET", "/api/desk/health", null, "", 8000, function (st, xhr) {
+      var data = null;
+      try { data = JSON.parse(xhr.responseText || ""); } catch (e) {}
+      if (st >= 200 && st < 300 && data) {
+        var v = data.voice || {};
+        addEnvBox(grid, "服务端 ffmpeg / Mac 话筒", (data.ffmpeg_available ? "ffmpeg OK" : "无 ffmpeg") + " / " + (v.mac_mic_available ? "Mac话筒 OK" : "不可用"), data.ffmpeg_available ? "ok" : "bad");
+        addEnvBox(grid, "HA / TTS", (data.ha_configured ? "HA OK" : "未配") + " / " + (v.tts_configured ? "TTS OK" : "未配"), data.ha_configured ? "ok" : "bad");
+        byId("envBadge").textContent = sec && hasGUM ? "就绪" : "受限";
+        byId("envBadge").className = sec && hasGUM ? "badge ok" : "badge warn";
+        addLog("环境检测完成 (HTTP " + st + ")");
+      } else {
+        addEnvBox(grid, "服务端健康检查", "失败 HTTP " + st, "bad");
+        byId("envBadge").textContent = "异常";
+        byId("envBadge").className = "badge rec";
+      }
+    });
+  }
+
+  function buildReportText() {
+    var lines = ["=== 话筒测试报告 (" + tsNow() + ") ==="];
+    lines.push("URL: " + (window.location ? window.location.href : ""));
+    lines.push("UA: " + (navigator.userAgent || ""));
+    lines = lines.concat(envSummaryLines);
+    lines.push("--- 各模式结果 ---");
+    var m;
+    for (m in modeStats) {
+      if (modeStats.hasOwnProperty(m)) lines.push("模式 " + m + ": " + modeStats[m]);
+    }
+    lines.push("--- 最近事件日志 ---");
+    var start = Math.max(0, logs.length - 40);
+    var i;
+    for (i = start; i < logs.length; i++) lines.push(logs[i]);
+    return lines.join("\n");
+  }
+
+  function copyReport() {
+    var text = buildReportText();
+    var ta = document.createElement("textarea");
+    ta.className = "copy-tmp";
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+      var ok = document.execCommand("copy");
+      addLog(ok ? "报告已复制到剪贴板" : "复制失败，请手动查看下方日志");
+    } catch (e) {
+      addLog("复制异常: " + e.message);
+    }
+    document.body.removeChild(ta);
+  }
+
+  function sendReportToMac() {
+    var btn = byId("sendMacBtn");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "发送中…";
+    var payload = {
+      report: buildReportText(),
+      meta: {
+        url: window.location ? window.location.href : "",
+        ua: navigator.userAgent || "",
+        modeStats: modeStats
+      }
+    };
+    xhrReq(
+      "POST",
+      "/api/desk/voice/mic-report",
+      JSON.stringify(payload),
+      "application/json; charset=utf-8",
+      10000,
+      function (st, xhr) {
+        var data = null;
+        try { data = JSON.parse(xhr.responseText || ""); } catch (e) {}
+        if (st >= 200 && st < 300 && data && data.ok) {
+          addLog("报告已发送到 Mac (#" + data.seq + ")");
+          btn.textContent = "已发送 ✓";
+          setTimeout(function () {
+            btn.textContent = "发送到 Mac";
+            btn.disabled = false;
+          }, 1500);
+        } else {
+          addLog("发送到 Mac 失败 HTTP " + st);
+          btn.textContent = "发送到 Mac";
+          btn.disabled = false;
+        }
+      }
+    );
+  }
+
+  byId("modeABtn").onclick = function () { toggleMode("A"); };
+  byId("modeBBtn").onclick = function () { toggleMode("B"); };
+  byId("modeCBtn").onclick = function () { toggleMode("C"); };
+  byId("modeDBtn").onclick = function () { toggleMode("D"); };
+  byId("replayBtn").onclick = replayLastClip;
+  byId("sttBtn").onclick = function () { sendClipTo("/api/desk/voice/transcribe?language=zh", "STT 识别", false); };
+  byId("haAudioBtn").onclick = function () { sendClipTo("/api/desk/voice/ha-audio?playback=ipad&language=zh-CN", "HA 问答 + iPad 播报", true); };
+  byId("toneBtn").onclick = playTestTone;
+  byId("haTtsBtn").onclick = testHaTts;
+  byId("stopPlayBtn").onclick = function () { stopPlayback(true); };
+  byId("clearLogBtn").onclick = function () {
+    logs = [];
+    byId("logBox").textContent = "";
+    byId("logCountBadge").textContent = "0 条";
+  };
+  byId("copyReportBtn").onclick = copyReport;
+  byId("sendMacBtn").onclick = sendReportToMac;
+
+  runEnvCheck();
+  updateButtons();
+  addLog("话筒测试台已加载");
+})();
+</script>
+</body>
+</html>

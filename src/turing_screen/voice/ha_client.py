@@ -403,9 +403,13 @@ class HaVoiceClient:
             "Accept": "application/json",
         }
         try:
+            # Lazy import avoids circular dependency (audio.py imports MAX_TTS_AUDIO_BYTES from ha_client.py).
+            from .audio import ensure_ha_stt_safe_wav
+
+            safe_wav = ensure_ha_stt_safe_wav(wav_bytes)
             resp = self._get_client().post(
                 f"/api/stt/{eid}",
-                content=wav_bytes,
+                content=safe_wav,
                 headers=headers,
                 timeout=float(self.voice_cfg.stt_timeout_sec),
                 follow_redirects=False,

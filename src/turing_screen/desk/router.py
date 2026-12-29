@@ -1,0 +1,435 @@
+"""Standalone FastAPI APIRouter for the /desk LAN touch console."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import TYPE_CHECKING, Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from ..voice.audio import find_ffmpeg_bin
+from ..voice.ha_client import MAX_STT_AUDIO_BYTES
+from .ha_rooms import DEFAULT_QUICK_QUERIES, DeskRoomsStore
+from .html import render_desk_console_html, render_desk_mic_test_html, render_desk_touch_icon_png
+from .orca_hub import DeskOrcaHub
+from .voice_bridge import DeskVoiceBridge
+
+if TYPE_CHECKING:
+    from ..app import DisplayRuntime
+
+
+class DeskAssistRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    language: str = "zh-CN"
+    playback: Literal["off", "ipad", "mac"] = "off"
+
+
+class DeskVoiceAskRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    language: str = "zh-CN"
+    playback: Literal["off", "ipad", "mac"] = "ipad"
+
+
+class DeskMacMicStartRequest(BaseModel):
+    target: Literal["ha", "orca"] = "ha"
+    playback: Literal["off", "ipad", "mac"] = "ipad"
+    language: str = "zh-CN"
+
+
+class DeskMacMicStopRequest(BaseModel):
+    job_id: str = ""
+    cancel: bool = False
+
+
+class DeskMicReportRequest(BaseModel):
+    report: str = Field(..., min_length=1, max_length=20000)
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeskSuggestSelectRequest(BaseModel):
+    orcaSessionId: str = ""
+
+
+class DeskSuggestSendRequest(BaseModel):
+    text: str = ""
+
+
+class DeskHaToggleRequest(BaseModel):
+    entity_id: str = Field(..., min_length=3)
+    action: Literal["toggle", "turn_on", "turn_off"] = "toggle"
+
+
+def _require_desk_enabled(runtime: DisplayRuntime) -> None:
+    if not runtime.config.desk_console.enabled:
+        raise HTTPException(status_code=404, detail="Desk console is disabled in settings")
+
+
+def _require_desk_rooms(runtime: DisplayRuntime) -> DeskRoomsStore:
+    _require_desk_enabled(runtime)
+    rooms = runtime.get_desk_rooms()
+    if rooms is None:
+        raise HTTPException(status_code=503, detail="Desk rooms store unavailable")
+    return rooms
+
+
+def _require_desk_orca_hub(runtime: DisplayRuntime) -> DeskOrcaHub:
+    _require_desk_enabled(runtime)
+    if not runtime.config.desk_console.orca_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="Orca remote plugin is disabled (enable desk_console.orca_enabled in /settings)",
+        )
+    hub = runtime.get_desk_orca_hub()
+    if hub is None:
+        raise HTTPException(status_code=503, detail="Orca hub unavailable")
+    return hub
+
+
+def _require_desk_voice(runtime: DisplayRuntime) -> DeskVoiceBridge:
+    _require_desk_enabled(runtime)
+    voice = runtime.get_desk_voice()
+    if voice is None:
+        raise HTTPException(status_code=503, detail="Desk voice bridge unavailable")
+    return voice
+
+
+def _desk_quick_queries(runtime: DisplayRuntime) -> list[dict[str, str]]:
+    configured = runtime.config.desk_console.quick_queries
+    return list(configured) if configured else list(DEFAULT_QUICK_QUERIES)
+
+
+def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
+    """Create the open LAN touch desk console router (/desk, /api/desk/*)."""
+    router = APIRouter()
+
+    @router.get("/desk", response_class=HTMLResponse)
+    def desk_page() -> HTMLResponse:
+        _require_desk_enabled(runtime)
+        html = render_desk_console_html(
+            orca_enabled=bool(runtime.config.desk_console.orca_enabled),
+            quick_queries=_desk_quick_queries(runtime),
+        )
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @router.get("/desk/mic-test", response_class=HTMLResponse)
+    def desk_mic_test_page() -> HTMLResponse:
+        _require_desk_enabled(runtime)
+        return HTMLResponse(
+            render_desk_mic_test_html(),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/desk/manifest.webmanifest")
+    def desk_manifest() -> Response:
+        _require_desk_enabled(runtime)
+        manifest = {
+            "name": "HA 中控台",
+            "short_name": "HA 中控",
+            "start_url": "/desk",
+            "scope": "/desk",
+            "display": "standalone",
+            "orientation": "landscape",
+            "background_color": "#f1efe8",
+            "theme_color": "#f1efe8",
+            "icons": [
+                {
+                    "src": "/desk/apple-touch-icon-152.png",
+                    "sizes": "152x152",
+                    "type": "image/png",
+                },
+                {
+                    "src": "/desk/apple-touch-icon.png",
+                    "sizes": "180x180",
+                    "type": "image/png",
+                },
+            ],
+        }
+        return Response(
+            content=json.dumps(manifest, ensure_ascii=False),
+            media_type="application/manifest+json",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/desk/apple-touch-icon.png")
+    def desk_apple_touch_icon() -> Response:
+        _require_desk_enabled(runtime)
+        return Response(
+            content=render_desk_touch_icon_png(180),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @router.get("/desk/apple-touch-icon-152.png")
+    def desk_apple_touch_icon_152() -> Response:
+        _require_desk_enabled(runtime)
+        return Response(
+            content=render_desk_touch_icon_png(152),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @router.get("/api/desk/health")
+    def api_desk_health() -> dict[str, object]:
+        ha_configured = bool(runtime.config.ha_api.enabled and runtime.config.ha_api.token)
+        voice = runtime.get_desk_voice()
+        return {
+            "ok": True,
+            "ha_configured": ha_configured,
+            "desk_enabled": bool(runtime.config.desk_console.enabled),
+            "orca_enabled": bool(runtime.config.desk_console.orca_enabled),
+            "voice_available": voice is not None,
+            "ffmpeg_available": bool(find_ffmpeg_bin()),
+            "voice": voice.capabilities() if voice is not None else None,
+        }
+
+    @router.get("/api/desk/rooms")
+    async def api_desk_rooms(since: str | None = None, refresh: int = 0) -> Response:
+        rooms = _require_desk_rooms(runtime)
+        force = refresh == 1
+        snap = await asyncio.to_thread(
+            rooms.get_rooms_snapshot,
+            force=force,
+            refresh_registry=force,
+        )
+        cur_seq = int(snap.get("seq") or 0)
+        if not force and since is not None:
+            try:
+                if cur_seq > 0 and int(since) >= cur_seq:
+                    return Response(status_code=304, headers={"ETag": f'"{cur_seq}"'})
+            except ValueError:
+                pass
+        return JSONResponse(snap, headers={"ETag": f'"{cur_seq}"', "Cache-Control": "no-store"})
+
+    @router.post("/api/desk/ha/toggle")
+    async def api_desk_ha_toggle(req: DeskHaToggleRequest) -> JSONResponse:
+        rooms = _require_desk_rooms(runtime)
+        code, data = await asyncio.to_thread(rooms.toggle_entity, req.entity_id, req.action)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/camera/{entity_id}")
+    async def api_desk_camera(entity_id: str, cached: int = 0) -> Response:
+        rooms = _require_desk_rooms(runtime)
+        code, ctype, data, extra_headers = await asyncio.to_thread(
+            rooms.fetch_camera_snapshot,
+            entity_id,
+            cached_only=(cached == 1),
+        )
+        headers = {"Cache-Control": "no-store"}
+        headers.update(extra_headers)
+        return Response(
+            content=data,
+            status_code=code,
+            media_type=ctype,
+            headers=headers,
+        )
+
+    @router.post("/api/desk/ha/assist")
+    async def api_desk_ha_assist(req: DeskAssistRequest) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        result = await asyncio.to_thread(
+            voice.ask_ha_text,
+            req.text,
+            language=req.language,
+            playback=req.playback,
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    # --- Isolated /desk voice, stateless STT, and playback endpoints ---
+
+    @router.post("/api/desk/voice/ha-ask")
+    async def api_desk_voice_ha_ask(req: DeskVoiceAskRequest) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        result = await asyncio.to_thread(
+            voice.ask_ha_text,
+            req.text,
+            language=req.language,
+            playback=req.playback,
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/voice/ha-audio")
+    async def api_desk_voice_ha_audio(
+        request: Request,
+        playback: str = "ipad",
+        language: str = "zh-CN",
+    ) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        raw = await request.body()
+        if not raw:
+            return JSONResponse(
+                {"ok": False, "error": "音频内容为空"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        if len(raw) > MAX_STT_AUDIO_BYTES:
+            return JSONResponse(
+                {"ok": False, "error": f"音频超过 {MAX_STT_AUDIO_BYTES} 字节上限"},
+                status_code=413,
+                headers={"Cache-Control": "no-store"},
+            )
+        result = await asyncio.to_thread(
+            voice.ask_ha_audio,
+            raw,
+            content_type=request.headers.get("content-type", ""),
+            language=language,
+            playback=playback,
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/voice/transcribe")
+    async def api_desk_voice_transcribe(
+        request: Request,
+        language: str = "zh",
+    ) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        raw = await request.body()
+        if not raw:
+            return JSONResponse(
+                {"ok": False, "text": "", "error": "音频内容为空"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        if len(raw) > MAX_STT_AUDIO_BYTES:
+            return JSONResponse(
+                {"ok": False, "text": "", "error": f"音频超过 {MAX_STT_AUDIO_BYTES} 字节上限"},
+                status_code=413,
+                headers={"Cache-Control": "no-store"},
+            )
+        result = await asyncio.to_thread(
+            voice.transcribe_audio,
+            raw,
+            content_type=request.headers.get("content-type", ""),
+            language=language,
+            prefer_orca_asr=True,
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/voice/clips/{clip_id}")
+    def api_desk_voice_clip(clip_id: str) -> Response:
+        voice = _require_desk_voice(runtime)
+        item = voice.get_clip(clip_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Clip not found")
+        audio_bytes, content_type, _ext = item
+        return Response(
+            content=audio_bytes,
+            media_type=content_type or "audio/mpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.post("/api/desk/voice/stop")
+    async def api_desk_voice_stop() -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        data = await asyncio.to_thread(voice.stop_playback)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/voice/mac-mic/start")
+    async def api_desk_voice_mac_mic_start(req: DeskMacMicStartRequest) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        if req.target == "orca":
+            _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            voice.start_mac_mic,
+            target=req.target,
+            playback=req.playback,
+            language=req.language,
+        )
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/voice/mac-mic/stop")
+    async def api_desk_voice_mac_mic_stop(req: DeskMacMicStopRequest) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        data = await asyncio.to_thread(
+            voice.stop_mac_mic,
+            job_id=req.job_id,
+            cancel=req.cancel,
+        )
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/voice/mac-mic/jobs/{job_id}")
+    def api_desk_voice_mac_mic_job(job_id: str) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        code, data = voice.get_mac_job(job_id)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/voice/mic-report")
+    def api_desk_voice_mic_report_post(req: DeskMicReportRequest) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        data = voice.save_mic_test_report(req.report, req.meta)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/voice/mic-report")
+    def api_desk_voice_mic_report_get() -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        data = voice.get_mic_test_report()
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    # --- Optional Local Suggest + Orca Conversations endpoints ---
+
+    @router.get("/api/desk/orca/conversations")
+    async def api_desk_orca_conversations(limit: int = 8, refresh: int = 0) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            hub.list_conversations,
+            limit=limit,
+            force=(refresh == 1),
+        )
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/orca/conversations/{session_id}")
+    async def api_desk_orca_conversation_detail(session_id: str, limit: int = 16) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            hub.read_conversation,
+            session_id,
+            limit=limit,
+        )
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/orca/conversations/{session_id}/send")
+    async def api_desk_orca_conversation_send(
+        session_id: str,
+        req: DeskSuggestSendRequest,
+    ) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            hub.send_conversation_reply,
+            session_id,
+            req.text,
+        )
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/orca/conversations/{session_id}/compact")
+    async def api_desk_orca_conversation_compact(session_id: str) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.compact_conversation, session_id)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/suggest/state")
+    async def api_desk_suggest_state(since: str | None = None, refresh: int = 0) -> Response:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            hub.get_suggest_state,
+            since=since,
+            refresh=(refresh == 1),
+        )
+        if code == 304:
+            return Response(status_code=304)
+        return JSONResponse(data or {}, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/suggest/refresh")
+    async def api_desk_suggest_refresh() -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.refresh_suggest)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/suggest/select")
+    async def api_desk_suggest_select(req: DeskSuggestSelectRequest) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.select_suggest_session, req.orcaSessionId)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    return router

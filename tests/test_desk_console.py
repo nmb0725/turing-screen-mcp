@@ -1,101 +1,60 @@
-"""Tests for the /desk LAN touch console, monitor snapshot, and optional Orca plugin."""
+"""Tests for the rewritten /desk modules (ha_rooms, orca_hub, router, web assets)."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
+import math
+from pathlib import Path
 import re
+import shutil
+import socket
+import struct
+import subprocess
 import threading
 import time
 from typing import Any
 
 from fastapi.testclient import TestClient
+import httpx
+from PIL import Image
 
 from turing_screen.app import DisplayRuntime
 from turing_screen.desk import (
-    DeskMonitorCache,
-    DeskOrcaPlugin,
-    OrcaProxyClient,
-    SuggestBridge,
-    build_ha_monitor_snapshot,
+    DeskOrcaHub,
+    DeskRoomsStore,
+    DeskVoiceBridge,
+    LocalSuggestClient,
+    build_ha_rooms_snapshot,
+    fetch_ha_ws_registry,
 )
 from turing_screen.preview import create_app
 from turing_screen.renderer.config import DeskConsoleConfig, HaApiConfig, load_config
-from turing_screen.voice.audio import MacAudioPlayer, MacMicRecorder, TTSAudioCache
+from turing_screen.voice.audio import (
+    MacAudioPlayer,
+    MacMicRecorder,
+    TTSAudioCache,
+    build_wav_16k_mono,
+    find_ffmpeg_bin,
+    normalize_tts_audio,
+)
 from turing_screen.voice.ha_client import AssistResult, HaVoiceClient, STTResult, TTSAudio
 from turing_screen.voice.service import HaVoiceService
 
+_WEB_DIR = Path(__file__).resolve().parents[1] / "src" / "turing_screen" / "desk" / "web"
 
-_SAMPLE_STATES = [
-    {"entity_id": "weather.home", "state": "partlycloudy", "attributes": {"temperature": 23.4}},
-    {"entity_id": "light.living_main", "state": "on", "attributes": {"friendly_name": "客厅主灯"}},
-    {"entity_id": "light.panel_indicator_light", "state": "on", "attributes": {"friendly_name": "面板指示灯"}},
-    {"entity_id": "light.study_lamp", "state": "off", "attributes": {"friendly_name": "书房灯"}},
-    {
-        "entity_id": "binary_sensor.entry_door",
-        "state": "on",
-        "attributes": {"friendly_name": "入户门窗传感器", "device_class": "door"},
-    },
-    {
-        "entity_id": "binary_sensor.dishwasher_door",
-        "state": "on",
-        "attributes": {"friendly_name": "洗碗机门", "device_class": "door"},
-    },
-    {
-        "entity_id": "binary_sensor.living_presence",
-        "state": "on",
-        "attributes": {"friendly_name": "客厅有人传感器", "device_class": "occupancy"},
-    },
-    {
-        "entity_id": "cover.living_curtain",
-        "state": "open",
-        "attributes": {"friendly_name": "客厅窗帘"},
-    },
-    {
-        "entity_id": "cover.balcony_airer",
-        "state": "open",
-        "attributes": {"friendly_name": "阳台晾衣架"},
-    },
-    {
-        "entity_id": "climate.living_ac",
-        "state": "cool",
-        "attributes": {"friendly_name": "客厅空调", "current_temperature": 25.2},
-    },
-    {
-        "entity_id": "camera.front_door",
-        "state": "idle",
-        "attributes": {"friendly_name": "门口摄像机"},
-    },
-    {
-        "entity_id": "media_player.desk_speaker",
-        "state": "playing",
-        "attributes": {"friendly_name": "桌面音箱", "media_title": "Test Track"},
-    },
-    {
-        "entity_id": "sensor.router_cpu_temp",
-        "state": "58",
-        "attributes": {"friendly_name": "Router CPU", "device_class": "temperature"},
-    },
-    {
-        "entity_id": "sensor.living_room_temperature",
-        "state": "24.2",
-        "attributes": {"friendly_name": "客厅温度", "device_class": "temperature"},
-    },
-    {
-        "entity_id": "sensor.living_room_humidity",
-        "state": "51.6",
-        "attributes": {"friendly_name": "客厅湿度", "device_class": "humidity"},
-    },
-    {
-        "entity_id": "sensor.study_temperature",
-        "state": "22.0",
-        "attributes": {"friendly_name": "书房温度", "device_class": "temperature"},
-    },
-    {
-        "entity_id": "sensor.custom_traffic",
-        "state": "120",
-        "attributes": {"unit_of_measurement": "GB"},
-    },
-]
+
+class _FakeClock:
+    def __init__(self, start: float = 1_700_000_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, sec: float) -> None:
+        self.now += sec
 
 
 class _FakeVoiceClient(HaVoiceClient):
@@ -112,13 +71,7 @@ class _FakeVoiceClient(HaVoiceClient):
 
     def synthesize_tts(self, text: str, *, language: str | None = None) -> TTSAudio:
         self.calls.append(("tts", text))
-        return TTSAudio(
-            ok=True,
-            audio_bytes=b"ID3fake-mp3-data",
-            content_type="audio/mpeg",
-            ext=".mp3",
-            engine_id="tts.openai",
-        )
+        return TTSAudio(ok=True, audio_bytes=b"ID3fake", content_type="audio/mpeg", ext=".mp3", engine_id="tts.openai")
 
     def transcribe_stt(self, wav_bytes: bytes, *, language: str | None = None) -> STTResult:
         self.calls.append(("stt", str(len(wav_bytes))))
@@ -132,72 +85,181 @@ class _FakePlayer(MacAudioPlayer):
     def __init__(self) -> None:
         super().__init__()
         self.played: list[tuple[bytes, str]] = []
+        self.stopped_count = 0
+        self._active = False
 
     def play(self, audio_bytes: bytes, ext: str = ".mp3", *, on_finished: Any = None) -> bool:
         self.played.append((audio_bytes, ext))
+        self._active = True
+        return True
+
+    def stop(self) -> None:
+        self.stopped_count += 1
+        self._active = False
+
+    def is_playing(self) -> bool:
+        return self._active
+
+
+class _FakeRecorder(MacMicRecorder):
+    def is_recording(self) -> bool:
+        return False
+
+    def start(self, session_id: str, **kwargs: Any) -> bool:
         return True
 
     def stop(self) -> None:
         pass
 
-    def is_playing(self) -> bool:
-        return False
+    def cancel(self) -> None:
+        pass
+
+    def shutdown(self, timeout: float = 2.0) -> None:
+        pass
 
 
-class _FakeRecorder(MacMicRecorder):
+class _ControllableRecorder(MacMicRecorder):
     def __init__(self) -> None:
         super().__init__()
         self._active = False
-        self._on_complete: Any = None
-        self._sid = ""
+        self.last_sid = ""
+        self.on_progress: Any = None
+        self.on_complete: Any = None
+        self.cancelled = False
 
     def is_recording(self) -> bool:
         return self._active
 
-    def start(self, session_id: str, **kwargs: Any) -> bool:
+    def start(
+        self,
+        session_id: str,
+        *,
+        on_progress: Any = None,
+        on_complete: Any = None,
+        **kwargs: Any,
+    ) -> bool:
         if self._active:
             return False
         self._active = True
-        self._sid = session_id
-        self._on_complete = kwargs.get("on_complete")
+        self.cancelled = False
+        self.last_sid = session_id
+        self.on_progress = on_progress
+        self.on_complete = on_complete
         return True
 
-    def finish(self, wav_bytes: bytes = b"RIFFfakewav") -> None:
-        cb = self._on_complete
-        sid = self._sid
-        self._active = False
-        if cb is not None:
-            cb(sid, wav_bytes, None, False)
+    def stop(self) -> bool:
+        if not self._active:
+            return False
+        return True
 
-    def stop(self) -> None:
-        self.finish()
-
-    def cancel(self) -> None:
+    def cancel(self) -> bool:
+        if not self._active:
+            return False
+        self.cancelled = True
         self._active = False
+        if self.on_complete is not None:
+            self.on_complete(self.last_sid, None, None, True)
+        return True
+
+    def finish(self, wav_bytes: bytes | None, err: str | None = None) -> None:
+        self._active = False
+        if self.on_complete is not None:
+            self.on_complete(self.last_sid, wav_bytes, err, False)
 
     def shutdown(self, timeout: float = 2.0) -> None:
         self._active = False
 
 
-class _FakeOrcaProxy(OrcaProxyClient):
-    def __init__(self, *, offline: bool = False) -> None:
-        super().__init__(base_url="http://127.0.0.1:17492")
-        self.offline = offline
-        self.posts: list[tuple[str, dict[str, Any]]] = []
-
-    def get_state(self, since: str | None = None) -> tuple[int, dict[str, Any] | None]:
-        if self.offline:
-            return 200, self.offline_state()
-        return 200, {"offline": False, "seq": 5, "status": "idle", "draft": "hi", "followFocus": True}
-
-    def post_json(self, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
-        self.posts.append((path, dict(payload or {})))
-        if self.offline:
-            return 503, {"ok": False, "offline": True, "error": "Orca 插件未启用"}
-        return 200, {"ok": True, "offline": False, "message": "已投递", "state": {"offline": False, "seq": 6}}
+def _make_tone_wav(duration_sec: float = 0.5, amp: int = 6000) -> bytes:
+    n = int(16000 * duration_sec)
+    pcm = bytearray()
+    for i in range(n):
+        sample = int(amp * math.sin(2.0 * math.pi * 440.0 * i / 16000.0))
+        pcm.extend(struct.pack("<h", sample))
+    return build_wav_16k_mono(bytes(pcm), sample_rate=16000)
 
 
-def _make_runtime(tmp_path, *, orca_enabled: bool = False, desk_enabled: bool = True):
+def _make_silent_wav(duration_sec: float = 0.5) -> bytes:
+    n = int(16000 * duration_sec)
+    return build_wav_16k_mono(b"\x00\x00" * n, sample_rate=16000)
+
+
+def _sample_registry() -> dict[str, Any]:
+    return {
+        "areas": [
+            {"area_id": "shu_fang", "name": "书房"},
+            {"area_id": "ke_ting", "name": "客厅"},
+            {"area_id": "can_ting", "name": "餐厅"},
+            {"area_id": "men_qian", "name": "门前"},
+        ],
+        "entity_to_area": {
+            "camera.front_door_n1": ("men_qian", "门前"),
+            "binary_sensor.study_presence": ("shu_fang", "书房"),
+            "light.study_screen": ("shu_fang", "书房"),
+            "light.unexposed_secret": ("shu_fang", "书房"),
+            "sensor.study_temp": ("shu_fang", "书房"),
+            "sensor.study_hum": ("shu_fang", "书房"),
+            "sensor.wine_main_t": ("can_ting", "餐厅"),
+            "sensor.wine_top_t": ("can_ting", "餐厅"),
+            "sensor.wine_bot_t": ("can_ting", "餐厅"),
+            "sensor.weak_t": ("men_qian", "门前"),
+            "switch.weak_fan": ("men_qian", "门前"),
+            "cover.living_curtain": ("ke_ting", "客厅"),
+            "climate.living_ac": ("ke_ting", "客厅"),
+        },
+        "exposed_ids": {
+            "light.study_screen",
+            "sensor.study_temp",
+            "sensor.study_hum",
+            "sensor.wine_main_t",
+            "sensor.wine_top_t",
+            "sensor.wine_bot_t",
+            "sensor.weak_t",
+            "switch.weak_fan",
+            "cover.living_curtain",
+            "climate.living_ac",
+        },
+        "hidden_or_disabled_ids": set(),
+    }
+
+
+def _sample_states() -> list[dict[str, Any]]:
+    return [
+        {"entity_id": "weather.home", "state": "cloudy", "attributes": {"temperature": 6.2}},
+        {
+            "entity_id": "camera.front_door_n1",
+            "state": "idle",
+            "attributes": {
+                "friendly_name": "摄像机 N1",
+                "connection_status": "error",
+                "last_error": "Xiaomi cloud HTTP error 426",
+                "last_snapshot_error": "FFmpeg did not produce a complete snapshot",
+                "access_token": "never-leak-me",
+                "entity_picture": "/api/camera_proxy/camera.front_door_n1?token=never-leak-me",
+            },
+        },
+        {"entity_id": "binary_sensor.study_presence", "state": "on", "attributes": {"friendly_name": "书房有人", "device_class": "occupancy"}},
+        {"entity_id": "light.study_screen", "state": "on", "attributes": {"friendly_name": "屏幕灯 灯"}},
+        {"entity_id": "light.unexposed_secret", "state": "on", "attributes": {"friendly_name": "未暴露灯"}},
+        {"entity_id": "sensor.study_temp", "state": "21.6", "attributes": {"friendly_name": "温湿度计 温度", "device_class": "temperature"}},
+        {"entity_id": "sensor.study_hum", "state": "55.2", "attributes": {"friendly_name": "温湿度计 湿度", "device_class": "humidity"}},
+        {"entity_id": "sensor.wine_main_t", "state": "12.5", "attributes": {"friendly_name": "酒柜 温度", "device_class": "temperature"}},
+        {"entity_id": "sensor.wine_top_t", "state": "10.3", "attributes": {"friendly_name": "酒柜上层 温度", "device_class": "temperature"}},
+        {"entity_id": "sensor.wine_bot_t", "state": "7.6", "attributes": {"friendly_name": "酒柜底层 温度", "device_class": "temperature"}},
+        {"entity_id": "sensor.weak_t", "state": "22.0", "attributes": {"friendly_name": "弱电箱 温度", "device_class": "temperature"}},
+        {"entity_id": "switch.weak_fan", "state": "off", "attributes": {"friendly_name": "弱电箱风扇 开关"}},
+        {"entity_id": "cover.living_curtain", "state": "open", "attributes": {"friendly_name": "客厅窗帘"}},
+        {"entity_id": "climate.living_ac", "state": "off", "attributes": {"friendly_name": "客厅空调"}},
+    ]
+
+
+def _make_runtime(
+    tmp_path: Path,
+    *,
+    orca_enabled: bool = False,
+    desk_enabled: bool = True,
+    clock: _FakeClock | None = None,
+):
     tmp_path.mkdir(parents=True, exist_ok=True)
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
@@ -218,8 +280,10 @@ ha_voice:
 
 desk_console:
   enabled: {"true" if desk_enabled else "false"}
+  monitor_ttl_sec: 10.0
   orca_enabled: {"true" if orca_enabled else "false"}
   orca_suggest_enabled: true
+  orca_suggest_poll_sec: 3.0
 
 pages:
   - id: desk_home
@@ -242,30 +306,34 @@ pages:
         enable_desk_console=False,
         enable_sleep_sync=False,
     )
+    clk = clock or _FakeClock()
     fake_client = _FakeVoiceClient()
     fake_player = _FakePlayer()
-    fake_recorder = _FakeRecorder()
     voice_svc = HaVoiceService(
         cfg.ha_api,
         cfg.ha_voice,
         client=fake_client,
         player=fake_player,
-        recorder=fake_recorder,
+        recorder=_FakeRecorder(),
         cache=TTSAudioCache(),
     )
     runtime._ha_voice_service = voice_svc
-    runtime._desk_monitor = DeskMonitorCache(
+    states = _sample_states()
+    registry = _sample_registry()
+    runtime._desk_rooms = DeskRoomsStore(
         cfg.ha_api,
         cfg.desk_console,
-        fetch_states_fn=lambda: list(_SAMPLE_STATES),
+        fetch_states_fn=lambda: states,
+        fetch_registry_fn=lambda: registry,
         fetch_camera_fn=lambda _eid: b"\xff\xd8\xff\xe0fake-jpeg",
+        clock_fn=clk,
     )
-    fake_proxy = _FakeOrcaProxy(offline=True)
-
-    def _fake_orca_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
-        method = cmd[5]
-        if method == "suggest.get":
-            return 0, json.dumps(
+    suggest = LocalSuggestClient(
+        ttl_sec=cfg.desk_console.orca_suggest_poll_sec,
+        clock_fn=clk,
+        runner=lambda _cmd, _to: (
+            0,
+            json.dumps(
                 {
                     "ok": True,
                     "result": {
@@ -275,228 +343,982 @@ pages:
                             "suggestions": ["继续检查", "补测试"],
                             "quickPrompts": ["继续"],
                             "workspaceKey": "ws-1",
-                            "activeSessionId": "s1",
+                            "activeSessionId": "session-a-111",
                             "workspace": {"workspaceName": "demo"},
                             "sessions": [
-                                {"orcaSessionId": "s1", "label": "Chat 1", "active": True},
-                                {"orcaSessionId": "s2", "label": "Chat 2", "active": False},
+                                {"orcaSessionId": "session-a-111", "label": "Chat A", "active": True},
+                                {"orcaSessionId": "session-b-222", "label": "Chat B", "active": False},
                             ],
                         }
                     },
                 }
-            ), ""
-        if method in ("suggest.selectSession", "suggest.refresh"):
+            ),
+            "",
+        ),
+    )
+    hub = DeskOrcaHub(cfg.desk_console, suggest=suggest, clock_fn=clk)
+    runtime._desk_orca_hub = hub
+    desk_client = _FakeVoiceClient()
+    desk_player = _FakePlayer()
+    desk_recorder = _ControllableRecorder()
+    runtime._desk_voice = DeskVoiceBridge(
+        cfg.ha_api,
+        cfg.ha_voice,
+        cfg.desk_console,
+        ha_client=desk_client,
+        mac_player=desk_player,
+        mac_recorder=desk_recorder,
+        cache=TTSAudioCache(max_clips=6),
+        external_mic_busy_fn=lambda: bool(voice_svc.get_status().get("recording")),
+        on_stop_external_playback=lambda: bool(voice_svc.stop_playback().get("stopped")),
+    )
+    return runtime, fake_client, fake_player, hub, clk
+
+
+def test_rooms_ttl_before_etag_and_toggle_avoids_ws_reload(tmp_path):
+    clk = _FakeClock()
+    rt, *_ = _make_runtime(tmp_path, clock=clk)
+    states = _sample_states()
+    registry = _sample_registry()
+    state_fetches = 0
+    reg_fetches = 0
+    called_services: list[tuple[str, str, dict[str, Any]]] = []
+
+    def _fetch_states():
+        nonlocal state_fetches
+        state_fetches += 1
+        return list(states)
+
+    def _fetch_reg():
+        nonlocal reg_fetches
+        reg_fetches += 1
+        return dict(registry)
+
+    def _call_svc(domain: str, service: str, data: dict[str, Any]) -> None:
+        called_services.append((domain, service, data))
+        eid = data["entity_id"]
+        for st in states:
+            if st["entity_id"] == eid:
+                if domain == "cover":
+                    st["state"] = "closed" if service == "close_cover" else "open"
+                elif domain == "climate":
+                    st["state"] = "cool" if service == "turn_on" else "off"
+                else:
+                    st["state"] = "off" if st["state"] == "on" else "on"
+
+    rt._desk_rooms = DeskRoomsStore(
+        rt.config.ha_api,
+        rt.config.desk_console,
+        fetch_states_fn=_fetch_states,
+        fetch_registry_fn=_fetch_reg,
+        call_service_fn=_call_svc,
+        registry_ttl_sec=60.0,
+        clock_fn=clk,
+    )
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # First fetch populates cache (seq=1)
+    r1 = client.get("/api/desk/rooms")
+    assert r1.status_code == 200
+    assert state_fetches == 1 and reg_fetches == 1
+    d1 = r1.json()
+    seq1 = d1["seq"]
+    assert "alerts" not in d1 and "safety" not in d1 and "has_alert" not in d1
+    room_map = {r["id"]: r for r in d1["rooms"]}
+    assert room_map["shu_fang"]["temp"] == "21.6°C"
+    assert "有人" in room_map["shu_fang"]["meta"]
+    assert any(m["name"] == "酒柜" and "上10.3°" in m["sub"] and "底7.6°" in m["sub"] for m in d1["micro_envs"])
+    assert any(m["name"] == "弱电箱" and "风扇关" in m["sub"] for m in d1["micro_envs"])
+
+    # Within TTL -> 304 without calling HA again
+    clk.advance(5.0)
+    assert client.get(f"/api/desk/rooms?since={seq1}").status_code == 304
+    assert state_fetches == 1 and reg_fetches == 1
+
+    # Past TTL with unchanged HA data -> re-fetches /api/states, keeps seq, returns 304
+    clk.advance(6.0)
+    assert client.get(f"/api/desk/rooms?since={seq1}").status_code == 304
+    assert state_fetches == 2 and reg_fetches == 1
+
+    # Past TTL with changed HA data -> MUST return 200 with updated temp (fixes old 304 deadlock!)
+    for st in states:
+        if st["entity_id"] == "sensor.study_temp":
+            st["state"] = "23.1"
+    clk.advance(11.0)
+    r_fresh = client.get(f"/api/desk/rooms?since={seq1}")
+    assert r_fresh.status_code == 200
+    assert state_fetches == 3 and reg_fetches == 1
+    d_fresh = r_fresh.json()
+    assert d_fresh["seq"] > seq1
+    assert {r["id"]: r for r in d_fresh["rooms"]}["shu_fang"]["temp"] == "23.1°C"
+
+    # Simulate external state change past TTL before toggle -> cover direction uses fresh state!
+    for st in states:
+        if st["entity_id"] == "cover.living_curtain":
+            st["state"] = "closed"
+    clk.advance(12.0)
+    t_cover = client.post("/api/desk/ha/toggle", json={"entity_id": "cover.living_curtain", "action": "toggle"})
+    assert t_cover.status_code == 200
+    assert t_cover.json()["service"] == "cover.open_cover"
+    # Registry MUST NOT be re-fetched by toggle_entity
+    assert reg_fetches == 1
+
+    assert client.post("/api/desk/ha/toggle", json={"entity_id": "invalid"}).status_code == 400
+    assert client.post("/api/desk/ha/toggle", json={"entity_id": "light.unexposed_secret"}).status_code == 404
+    t_ac = client.post("/api/desk/ha/toggle", json={"entity_id": "climate.living_ac", "action": "toggle"})
+    assert t_ac.status_code == 200 and t_ac.json()["service"] == "climate.turn_on"
+    assert reg_fetches == 1
+    assert len(called_services) == 2
+
+
+def test_fetch_ha_ws_registry_fragmented_frames_and_ping_pong():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    pong_received = bytearray()
+    server_errors: list[str] = []
+
+    def _send_raw_frame(conn: socket.socket, fin: bool, opcode: int, payload: bytes) -> None:
+        hdr = bytearray([(0x80 if fin else 0x00) | opcode])
+        n = len(payload)
+        if n < 126:
+            hdr.append(n)
+        elif n < 65536:
+            hdr.append(126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(127)
+            hdr.extend(struct.pack("!Q", n))
+        conn.sendall(bytes(hdr) + payload)
+
+    def _recv_client_frame(conn: socket.socket) -> tuple[int, bytes]:
+        b1, b2 = conn.recv(2)
+        op = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", conn.recv(2))[0]
+        mask = conn.recv(4) if masked else b""
+        data = bytearray()
+        while len(data) < length:
+            chunk = conn.recv(length - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if masked:
+            data = bytearray(b ^ mask[i % 4] for i, b in enumerate(data))
+        return op, bytes(data)
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    buf += conn.recv(4096)
+                m = re.search(r"Sec-WebSocket-Key:\s*([^\r\n]+)", buf.decode("latin1"), re.I)
+                assert m is not None
+                accept = base64.b64encode(
+                    hashlib.sha1((m.group(1).strip() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode("ascii")
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                _send_raw_frame(conn, True, 0x1, json.dumps({"type": "auth_required"}).encode())
+                _op, auth_raw = _recv_client_frame(conn)
+                assert json.loads(auth_raw.decode())["access_token"] == "tok-test"
+                _send_raw_frame(conn, True, 0x1, json.dumps({"type": "auth_ok"}).encode())
+
+                responses = {
+                    1: [{"area_id": "shu_fang", "name": "书房"}],
+                    2: [{"id": "dev1", "area_id": "shu_fang"}],
+                    3: [{"entity_id": "light.desk", "device_id": "dev1", "area_id": None}],
+                    4: {"exposed_entities": {"light.desk": {"conversation": True}}},
+                }
+                for _ in range(4):
+                    _op, req_raw = _recv_client_frame(conn)
+                    req = json.loads(req_raw.decode())
+                    rid = req["id"]
+                    payload = json.dumps({"id": rid, "type": "result", "success": True, "result": responses[rid]}).encode()
+                    if rid == 3:
+                        # Fragment payload across two frames with an interleaved ping frame
+                        mid = len(payload) // 2
+                        _send_raw_frame(conn, False, 0x1, payload[:mid])
+                        _send_raw_frame(conn, True, 0x9, b"hb")
+                        op_pong, pong_data = _recv_client_frame(conn)
+                        assert op_pong == 0xA
+                        pong_received.extend(pong_data)
+                        _send_raw_frame(conn, True, 0x0, payload[mid:])
+                    else:
+                        _send_raw_frame(conn, True, 0x1, payload)
+        except Exception as exc:
+            server_errors.append(repr(exc))
+        finally:
+            srv.close()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    reg = fetch_ha_ws_registry(f"http://127.0.0.1:{port}", "tok-test", timeout=4.0)
+    t.join(timeout=4.0)
+    assert not server_errors, server_errors
+    assert bytes(pong_received) == b"hb"
+    assert reg["entity_to_area"]["light.desk"] == ("shu_fang", "书房")
+    assert "light.desk" in reg["exposed_ids"]
+
+
+def test_camera_health_diagnostics_and_cache_preservation_on_error(tmp_path):
+    rt, *_ = _make_runtime(tmp_path, orca_enabled=False, desk_enabled=True)
+    mode = {"behavior": "ok"}
+    cam_calls = 0
+
+    def _fetch_cam(eid: str) -> bytes:
+        nonlocal cam_calls
+        cam_calls += 1
+        if eid == "camera.too_big":
+            return b"\xff\xd8" + b"0" * (1024 * 1024 + 5)
+        if eid == "camera.secret_err":
+            raise RuntimeError("boom secret-ha-token-123")
+        if mode["behavior"] == "http500":
+            req = httpx.Request("GET", "http://127.0.0.1:8123/api/camera_proxy/" + eid)
+            resp = httpx.Response(500, request=req)
+            raise httpx.HTTPStatusError("500", request=req, response=resp)
+        return b"\xff\xd8\xff\xe0jpeg-frame-" + str(cam_calls).encode("ascii")
+
+    cache_dir = str(tmp_path / "cam_cache")
+    rt._desk_rooms = DeskRoomsStore(
+        rt.config.ha_api,
+        rt.config.desk_console,
+        fetch_states_fn=_sample_states,
+        fetch_registry_fn=_sample_registry,
+        fetch_camera_fn=_fetch_cam,
+        camera_cache_dir=cache_dir,
+    )
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # Camera health diagnostics extracted safely (never leaks access_token/entity_picture)
+    rooms_json = client.get("/api/desk/rooms").json()
+    cam_meta = rooms_json["cameras"][0]
+    assert cam_meta["entity_id"] == "camera.front_door_n1"
+    assert cam_meta["healthy"] is False
+    assert cam_meta["connection_status"] == "error"
+    assert cam_meta["last_error"] == "Xiaomi cloud HTTP error 426"
+    assert cam_meta["last_snapshot_error"] == "FFmpeg did not produce a complete snapshot"
+    assert "access_token" not in cam_meta and "entity_picture" not in cam_meta
+    assert "never-leak-me" not in json.dumps(rooms_json)
+
+    # Initial cached read -> 404
+    assert client.get("/api/desk/camera/camera.front_door_n1?cached=1").status_code == 404
+
+    # Fresh snapshot caches image to memory + disk
+    fresh = client.get("/api/desk/camera/camera.front_door_n1")
+    assert fresh.status_code == 200
+    assert fresh.content == b"\xff\xd8\xff\xe0jpeg-frame-1"
+    assert fresh.headers.get("x-snapshot-time")
+    assert cam_calls == 1
+
+    # Cached read serves cached frame without calling HA again
+    cached = client.get("/api/desk/camera/camera.front_door_n1?cached=1")
+    assert cached.status_code == 200 and cached.content == b"\xff\xd8\xff\xe0jpeg-frame-1"
+    assert cam_calls == 1
+
+    # Upstream HA 500 -> returns 500 JSON with HA error details + X-Camera-Has-Cache: 1, preserves cache!
+    mode["behavior"] = "http500"
+    failed = client.get("/api/desk/camera/camera.front_door_n1?t=99")
+    assert failed.status_code == 500
+    assert failed.headers.get("x-camera-has-cache") == "1"
+    err_json = failed.json()
+    assert err_json["has_cache"] is True
+    assert "Xiaomi cloud HTTP error 426" in err_json["error"]
+    assert "FFmpeg did not produce a complete snapshot" in err_json["error"]
+
+    # Cache must STILL be intact!
+    still_cached = client.get("/api/desk/camera/camera.front_door_n1?cached=1")
+    assert still_cached.status_code == 200 and still_cached.content == b"\xff\xd8\xff\xe0jpeg-frame-1"
+
+    # Disk reload works
+    reloaded = DeskRoomsStore(
+        rt.config.ha_api,
+        rt.config.desk_console,
+        fetch_states_fn=_sample_states,
+        fetch_camera_fn=_fetch_cam,
+        camera_cache_dir=cache_dir,
+    )
+    code_d, ctype_d, data_d, ts_d = reloaded.get_cached_camera_snapshot("camera.front_door_n1")
+    assert code_d == 200 and ctype_d == "image/jpeg" and data_d == b"\xff\xd8\xff\xe0jpeg-frame-1" and ts_d > 0
+
+    # Validation & secret redaction
+    assert client.get("/api/desk/camera/..bad").status_code == 400
+    assert client.get("/api/desk/camera/camera.too_big").status_code == 502
+    red = client.get("/api/desk/camera/camera.secret_err")
+    assert red.status_code == 502
+    assert b"secret-ha-token-123" not in red.content
+    assert b"<REDACTED>" in red.content
+
+
+def test_orca_hub_on_demand_suggest_sync_and_compact(tmp_path):
+    clk = _FakeClock()
+    rt, *_, hub, _ = _make_runtime(tmp_path, orca_enabled=False, desk_enabled=True, clock=clk)
+    calls: list[list[str]] = []
+    suggest_calls: list[list[str]] = []
+    now_ms = int(clk() * 1000)
+    active_sid = {"id": "session-a-111"}
+
+    def _suggest_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+        suggest_calls.append(cmd)
+        method = cmd[5]
+        if method == "suggest.get":
             return 0, json.dumps(
                 {
                     "ok": True,
                     "result": {
                         "result": {
                             "status": "ready",
-                            "suggestions": ["已刷新"],
+                            "model": "local",
+                            "suggestions": ["继续"],
                             "workspaceKey": "ws-1",
-                            "activeSessionId": "s2",
-                            "sessions": [
-                                {"orcaSessionId": "s1", "label": "Chat 1", "active": False},
-                                {"orcaSessionId": "s2", "label": "Chat 2", "active": True},
-                            ],
+                            "activeSessionId": active_sid["id"],
+                            "contextUsage": {"available": True, "usedPercent": 72.5, "modelLabel": "Neon"},
+                            "contextAction": {"command": "/compact", "label": "压缩", "confirmLabel": "确认压缩?"},
                         }
                     },
                 }
             ), ""
-        if method == "suggest.send":
-            return 0, json.dumps({"ok": True, "result": {"result": {"ok": True, "message": "已发送到会话"}}}), ""
+        if method == "suggest.selectSession":
+            data = json.loads(cmd[cmd.index("--data") + 1])
+            active_sid["id"] = data["orcaSessionId"]
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "result": {
+                            "status": "ready",
+                            "model": "local",
+                            "suggestions": ["切好了"],
+                            "workspaceKey": "ws-1",
+                            "activeSessionId": active_sid["id"],
+                            "contextUsage": {"available": True, "usedPercent": 68.0, "modelLabel": "Neon"},
+                            "contextAction": {"command": "/compact", "label": "压缩", "confirmLabel": "确认压缩?"},
+                        }
+                    },
+                }
+            ), ""
+        if method == "suggest.contextAction":
+            return 0, json.dumps({"ok": True, "result": {"result": {"ok": True, "message": "已发起压缩"}}}), ""
         return 1, "", "unsupported"
 
-    fake_suggest = SuggestBridge(runner=_fake_orca_runner, poll_interval_sec=60.0)
-    plugin = DeskOrcaPlugin(
-        cfg.desk_console,
-        fallback_stt_fn=voice_svc.transcribe_wav,
-        proxy=fake_proxy,
-        suggest=fake_suggest,
-    )
-    runtime._desk_orca_plugin = plugin
-    return runtime, fake_client, fake_player, fake_recorder, fake_proxy, plugin
+    def _agent_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+        calls.append(cmd)
+        sub = cmd[2]
+        if sub == "list":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agents": [
+                            {"orcaSessionId": "done-session-111", "kind": "chat", "agent": "pi", "state": "done", "workspace": "Deck", "title": "Add button", "lastAssistantMessage": "Done", "updatedAt": now_ms - 5000},
+                            {"orcaSessionId": "wait-session-222", "kind": "chat", "agent": "antigravity", "state": "waiting", "workspace": "turing-screen-mcp", "title": "iPad", "lastAssistantMessage": "Review", "updatedAt": now_ms - 10000},
+                            {"orcaSessionId": "work-session-333", "kind": "chat", "agent": "codex", "state": "working", "workspace": "gateway", "title": "Logs", "lastAssistantMessage": "Working", "updatedAt": now_ms - 2000},
+                        ]
+                    },
+                }
+            ), ""
+        if sub == "read":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agent": "antigravity",
+                        "kind": "chat",
+                        "state": "waiting",
+                        "entries": [
+                            {"kind": "message", "role": "user", "text": "Hi"},
+                            {"kind": "tool", "name": "bash", "state": "completed"},
+                            {"kind": "message", "role": "assistant", "text": "Hello!"},
+                        ],
+                    },
+                }
+            ), ""
+        if sub == "send":
+            return 0, json.dumps({"ok": True, "result": {"accepted": True}}), ""
+        return 1, "", "unsupported"
+
+    hub.suggest._runner = _suggest_runner
+    hub._agent_runner = _agent_runner
+    hub._custom_options_fn = True
+    hub._session_options_fn = lambda _sids: {
+        "wait-session-222": {"model": "gemini-pro-orchestrator-neon", "effort": "high"},
+    }
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # Disabled by default -> 503
+    assert client.get("/api/desk/orca/conversations").status_code == 503
+    assert client.get("/api/desk/suggest/state").status_code == 503
+
+    # Hot-enable via /api/settings spawns ZERO background threads
+    threads_before = {t.name for t in threading.enumerate()}
+    res_on = client.post("/api/settings", json={"desk_console_orca_enabled": True})
+    assert res_on.status_code == 200
+    hub.start()
+    threads_after = {t.name for t in threading.enumerate()}
+    assert threads_after == threads_before
+
+    # On-demand suggest TTL caching + since=304
+    s1 = client.get("/api/desk/suggest/state")
+    assert s1.status_code == 200
+    assert len(suggest_calls) == 1
+    s_seq = s1.json()["seq"]
+    clk.advance(1.0)
+    assert client.get(f"/api/desk/suggest/state?since={s_seq}").status_code == 304
+    assert len(suggest_calls) == 1
+    clk.advance(5.0)
+    assert client.get(f"/api/desk/suggest/state?since={s_seq}").status_code == 304
+    assert len(suggest_calls) == 2
+
+    # Conversations sorted waiting -> working -> done
+    r_list = client.get("/api/desk/orca/conversations?limit=8")
+    assert r_list.status_code == 200
+    convs = r_list.json()["conversations"]
+    assert [c["id"] for c in convs] == ["wait-session-222", "work-session-333", "done-session-111"]
+    assert convs[0]["model_label"] == "Orchestrator (Neon)"
+    assert convs[0]["effort_label"] == "高"
+
+    assert client.get("/api/desk/orca/conversations/bad!id").status_code == 400
+    r_detail = client.get("/api/desk/orca/conversations/wait-session-222")
+    assert r_detail.status_code == 200
+    assert r_detail.json()["messages"] == [
+        {"role": "user", "text": "Hi", "truncated": False},
+        {"role": "assistant", "text": "Hello!", "truncated": False},
+    ]
+
+    r_send = client.post("/api/desk/orca/conversations/wait-session-222/send", json={"text": "开工吧"})
+    assert r_send.status_code == 200 and r_send.json()["via"] == "agent_send"
+
+    # Compact automatically selects target session before triggering suggest.contextAction!
+    suggest_calls.clear()
+    r_compact = client.post("/api/desk/orca/conversations/wait-session-222/compact", json={})
+    assert r_compact.status_code == 200
+    assert r_compact.json()["via"] == "suggest_context_action"
+    methods = [c[5] for c in suggest_calls]
+    assert methods == ["suggest.selectSession", "suggest.contextAction", "suggest.get"]
+
+    # Hot-disable clears access
+    res_off = client.post("/api/settings", json={"desk_console_orca_enabled": False})
+    assert res_off.status_code == 200 and hub.is_enabled() is False
+    assert client.get("/api/desk/suggest/state").status_code == 503
 
 
-def test_build_ha_monitor_snapshot_generic_and_overrides():
-    cfg = DeskConsoleConfig(room_priority=["书房"], traffic_entity_id="sensor.custom_traffic")
-    snap = build_ha_monitor_snapshot(_SAMPLE_STATES, cfg)
-
-    assert snap["weather"] == "多云 23°C"
-    assert snap["lights"] == {"on": 1, "total": 2, "names": ["客厅主"]}
-    assert snap["doors"] == {"open_count": 1, "total": 1, "open_names": ["入户"]}
-    assert snap["occupancy"] == [{"label": "客厅", "present": True}]
-    assert snap["covers"] == [{"label": "客厅", "state": "open"}]
-    assert snap["climate"] == {"label": "客厅空调", "state": "cool", "temp": "25°C"}
-    assert snap["traffic"] == "120GB"
-    assert snap["cameras"] == [{"entity_id": "camera.front_door", "name": "门口摄像机", "state": "idle"}]
-    assert snap["playing_media"] == [{"name": "桌面", "title": "Test Track"}]
-    assert snap["rooms"][0] == {"label": "书房", "temp": "22°C", "hum": "", "sub": ""}
-    assert snap["rooms"][1] == {"label": "客厅", "temp": "24.2°C", "hum": "52%", "sub": "有人"}
-    assert all("Router" not in r["label"] for r in snap["rooms"])
-
-
-def test_monitor_cache_seq_stability_camera_validation_and_redaction():
-    ha_cfg = HaApiConfig(enabled=True, url="http://127.0.0.1:8123", token="super-secret-tok")
-    desk_cfg = DeskConsoleConfig(monitor_ttl_sec=2.0)
-    calls = 0
-
-    def _states():
-        nonlocal calls
-        calls += 1
-        return list(_SAMPLE_STATES)
-
-    def _cam(eid: str) -> bytes:
-        if eid == "camera.too_big":
-            return b"\xff\xd8" + b"0" * (1024 * 1024 + 5)
-        if eid == "camera.err":
-            raise RuntimeError("boom super-secret-tok")
-        return b"\x89PNG\r\n\x1a\npng-data"
-
-    cache = DeskMonitorCache(ha_cfg, desk_cfg, fetch_states_fn=_states, fetch_camera_fn=_cam)
-    s1 = cache.get_snapshot()
-    s2 = cache.get_snapshot()
-    assert calls == 1
-    assert s1["seq"] == 1
-    assert s2["seq"] == 1
-    s3 = cache.get_snapshot(force=True)
-    assert calls == 2
-    assert s3["seq"] == 1  # unchanged payload keeps seq stable
-
-    code_bad, _, _ = cache.fetch_camera_snapshot("../etc/passwd")
-    assert code_bad == 400
-    code_ok, ctype_ok, body_ok = cache.fetch_camera_snapshot("camera.front_door")
-    assert code_ok == 200 and ctype_ok == "image/png" and body_ok.startswith(b"\x89PNG")
-    code_big, _, _ = cache.fetch_camera_snapshot("camera.too_big")
-    assert code_big == 502
-    code_err, _, body_err = cache.fetch_camera_snapshot("camera.err")
-    assert code_err == 502
-    assert b"super-secret-tok" not in body_err
-    assert b"<REDACTED>" in body_err
-
-
-def test_desk_html_es5_no_pin_and_orca_tab_gating(tmp_path):
+def test_desk_html_css_js_ios12_es5_and_assets(tmp_path):
     rt_off, *_ = _make_runtime(tmp_path, orca_enabled=False, desk_enabled=True)
     client_off = TestClient(create_app(rt_off, manage_lifecycle=False))
     resp = client_off.get("/desk")
     assert resp.status_code == 200
     html = resp.text
-    assert "HA 桌面台" in html
-    assert "输入访问码" not in html
-    assert "rerollVoiceBtn" not in html
-    assert "var ORCA_ENABLED = false;" in html
-    assert 'id="tabOrcaBtn" class="tab-btn" style="display:none;"' in html
+    assert "HA 房间中控台" in html
+    assert 'id="modeOrcaBtn" style="display:none;"' in html
+    assert 'id="haInput"' in html and 'id="haSend"' in html and 'id="haQaQ"' in html and 'id="haQaA"' in html
+    assert 'id="haRoomChips"' in html and 'id="rightCamSnapBtn"' in html and 'id="openCamRightBtn"' in html
+    assert 'id="orcaCompactBtn"' in html and 'id="suggToggleBtn"' in html and 'id="orcaFontDecBtn"' in html
+    assert "syncSuggestSession" in html and "isSuggestSynced" in html and "syncFromRooms" in html
+    assert "需要维护的设备" in html and "maint-card" in html
+    for required_token in (
+        'id="voicePlaybackBtn"',
+        'id="voiceMicBtn"',
+        'id="haMicBtn"',
+        'id="haReplayBtn"',
+        'id="haStopBtn"',
+        'id="orcaMicBtn"',
+        "DeskVoice",
+    ):
+        assert required_token in html, f"Expected token {required_token} missing in /desk HTML"
+    for removed_token in (
+        "playbackBtn",
+        "haAudio",
+        'id="haMic"',
+        "haStopAudio",
+        "orcaDictateBtn",
+        "xhrUploadWav",
+        "createFreshAudioCtx",
+        "onFirstGestureUnlock",
+        "SILENT_WAV",
+        "<audio",
+        "/api/desk/ha/state",
+        "/api/desk/ha/playback",
+    ):
+        assert removed_token not in html, f"Removed token {removed_token} found in /desk HTML"
 
+    manifest = client_off.get("/desk/manifest.webmanifest")
+    assert manifest.status_code == 200 and manifest.json()["display"] == "standalone"
+    for icon_path, expected_size in (
+        ("/desk/apple-touch-icon.png", (180, 180)),
+        ("/desk/apple-touch-icon-152.png", (152, 152)),
+    ):
+        icon_resp = client_off.get(icon_path)
+        assert icon_resp.status_code == 200 and icon_resp.content.startswith(b"\x89PNG")
+        assert Image.open(io.BytesIO(icon_resp.content)).size == expected_size
+
+    # Strict ES5 checks on raw app.js, voice.js, and rendered <script> blocks
+    raw_js = (_WEB_DIR / "app.js").read_text(encoding="utf-8")
+    raw_voice_js = (_WEB_DIR / "voice.js").read_text(encoding="utf-8")
     scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, flags=re.S)
-    assert len(scripts) >= 2
-    for script in scripts:
+    assert len(scripts) >= 4
+    for src in [raw_js, raw_voice_js] + scripts:
         for forbidden in (r"\bconst\b", r"\blet\b", r"=>", r"`", r"\basync\b", r"\bawait\b", r"\bfetch\("):
-            assert re.search(forbidden, script) is None, f"ES6 token {forbidden} found in /desk script"
+            assert re.search(forbidden, src) is None, f"ES6 token {forbidden} found in /desk JS"
+
+    # Strict iOS 12 CSS checks on raw style.css and rendered <style> blocks
+    raw_css = (_WEB_DIR / "style.css").read_text(encoding="utf-8")
+    styles = re.findall(r"<style(?:\s[^>]*)?>(.*?)</style>", html, flags=re.S)
+    for css in [raw_css] + styles:
+        for forbidden_css in (r"\bgap\s*:", r"\brow-gap\s*:", r"\bcolumn-gap\s*:", r"\binset\s*:", r"display\s*:\s*contents"):
+            assert re.search(forbidden_css, css) is None, f"iOS 12 incompatible CSS {forbidden_css} found"
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        for idx, src in enumerate([raw_js, raw_voice_js] + scripts):
+            js_path = tmp_path / f"desk_{idx}.js"
+            js_path.write_text(src, encoding="utf-8")
+            chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, f"node --check failed #{idx}:\n{chk.stderr}"
 
     rt_on, *_ = _make_runtime(tmp_path / "on", orca_enabled=True, desk_enabled=True)
     html_on = TestClient(create_app(rt_on, manage_lifecycle=False)).get("/desk").text
-    assert "HA + Orca 桌面台" in html_on
-    assert "var ORCA_ENABLED = true;" in html_on
-    assert 'id="tabOrcaBtn" class="tab-btn" style=""' in html_on
+    assert "HA + Orca 中控台" in html_on and "orcaEnabled: true" in html_on
+    assert 'id="modeOrcaBtn" style=""' in html_on
 
     rt_dis, *_ = _make_runtime(tmp_path / "dis", desk_enabled=False)
     assert TestClient(create_app(rt_dis, manage_lifecycle=False)).get("/desk").status_code == 404
 
 
-def test_desk_api_open_access_playback_and_shared_mic_mutex(tmp_path):
-    rt, fake_client, fake_player, fake_recorder, fake_proxy, plugin = _make_runtime(
-        tmp_path, orca_enabled=False, desk_enabled=True
-    )
+def test_desk_api_open_access_text_assist_and_removed_routes(tmp_path):
+    rt, fake_client, fake_player, *_ = _make_runtime(tmp_path, orca_enabled=False, desk_enabled=True)
     client = TestClient(create_app(rt, manage_lifecycle=False))
 
-    # Open access with no token/cookie (even simulating LAN client header)
     health = client.get("/api/desk/health").json()
-    assert health["ok"] is True
-    assert health["desk_enabled"] is True
-    assert health["orca_enabled"] is False
-    assert health["ha_configured"] is True
+    assert health["ok"] is True and health["ha_configured"] is True
+    assert "mic" not in health and "voice_available" in health and "ffmpeg_available" in health
 
-    mon = client.get("/api/desk/monitor")
-    assert mon.status_code == 200
-    mon_seq = mon.json()["seq"]
-    assert client.get(f"/api/desk/monitor?since={mon_seq}").status_code == 304
-
-    cam = client.get("/api/desk/camera/camera.front_door")
-    assert cam.status_code == 200
-    assert cam.headers["content-type"].startswith("image/jpeg")
-
-    # Assist in browser mode yields Mac afplay and serves clip without auth
-    ask_browser = client.post(
-        "/api/desk/ha/assist",
-        json={"text": "现在几点", "language": "zh-CN", "playback": "browser"},
-    )
-    assert ask_browser.status_code == 200
-    data_b = ask_browser.json()
-    assert data_b["ok"] is True
-    assert data_b["audio_played"] is False
+    ask = client.post("/api/desk/ha/assist", json={"text": "现在几点", "language": "zh-CN"})
+    assert ask.status_code == 200
+    data = ask.json()
+    assert data["ok"] is True and data["reply"] == "收到：现在几点"
+    assert not any(k == "tts" for k, _ in fake_client.calls)
     assert len(fake_player.played) == 0
-    clip_id = data_b["state"]["assist"]["tts_clip_id"]
-    assert clip_id
-    clip_resp = client.get(f"/api/desk/tts/{clip_id}")
-    assert clip_resp.status_code == 200
-    assert clip_resp.content == b"ID3fake-mp3-data"
-    assert client.get(f"/api/desk/ha/state?since={data_b['state']['seq']}").status_code == 304
+    assert not any(k == "tts" for k, _ in rt._desk_voice._ha_client.calls)
+    assert len(rt._desk_voice._player.played) == 0
 
-    # Assist in mac mode plays on Mac afplay
-    ask_mac = client.post(
-        "/api/desk/ha/assist",
-        json={"text": "你好", "language": "zh-CN", "playback": "mac"},
-    )
-    assert ask_mac.status_code == 200
-    assert ask_mac.json()["audio_played"] is True
-    assert len(fake_player.played) == 1
+    for method, path in (
+        ("GET", "/api/desk/monitor"),
+        ("GET", "/api/desk/ha/state"),
+        ("POST", "/api/desk/ha/playback"),
+        ("POST", "/api/desk/ha/stop"),
+        ("GET", "/api/desk/tts/clip_1"),
+        ("POST", "/api/desk/ha/voice-audio"),
+        ("POST", "/api/desk/orca/voice-audio"),
+        ("GET", "/api/desk/mic/status"),
+        ("POST", "/api/desk/mic/start"),
+        ("POST", "/api/desk/mic/stop"),
+        ("GET", "/api/desk/orca/state"),
+        ("POST", "/api/desk/orca/send"),
+        ("POST", "/api/desk/suggest/send"),
+    ):
+        assert client.request(method, path).status_code == 404, f"Expected 404 for {method} {path}"
 
-    # Assist in off mode skips Mac playback
-    ask_off = client.post(
-        "/api/desk/ha/assist",
-        json={"text": "静音测试", "language": "zh-CN", "playback": "off"},
-    )
-    assert ask_off.status_code == 200
-    assert ask_off.json()["audio_played"] is False
-    assert len(fake_player.played) == 1
 
-    # Orca routes return 503 while plugin disabled
-    assert client.get("/api/desk/orca/state").status_code == 503
-    assert client.post("/api/desk/mic/start", json={"target": "orca"}).status_code == 503
+def test_normalize_tts_audio_loudnorm(tmp_path):
+    b_mock, ct_mock, ext_mock = normalize_tts_audio(b"ID3fake-mp3-data", "audio/mpeg", ".mp3")
+    assert (b_mock, ct_mock, ext_mock) == (b"ID3fake-mp3-data", "audio/mpeg", ".mp3")
 
-    # Hot-enable Orca plugin via /api/settings
-    res_on = client.post("/api/settings", json={"desk_console_orca_enabled": True})
-    assert res_on.status_code == 200
-    assert res_on.json()["settings"]["desk_console_orca_enabled"] is True
+    ffmpeg_bin = find_ffmpeg_bin()
+    if not ffmpeg_bin:
+        return
+    pcm = bytearray()
+    for i in range(16000):
+        sample = int(800 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0))
+        pcm.extend(struct.pack("<h", sample))
+    quiet_wav = build_wav_16k_mono(bytes(pcm), sample_rate=16000)
+    norm_b, norm_ct, norm_ext = normalize_tts_audio(quiet_wav, "audio/wav", ".wav", ffmpeg_bin=ffmpeg_bin)
+    assert norm_ct == "audio/mpeg" and norm_ext == ".mp3"
+    assert norm_b != quiet_wav and len(norm_b) > 512
+    in_p = tmp_path / "quiet.wav"
+    out_p = tmp_path / "norm.mp3"
+    in_p.write_bytes(quiet_wav)
+    out_p.write_bytes(norm_b)
 
-    # Shared mic mutex: HA mic start blocks Orca mic start with 409
-    r_ha = client.post("/api/desk/mic/start", json={"target": "ha", "playback": "browser"})
+    def _mean_db(path: Path) -> float:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        m = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", proc.stderr)
+        assert m is not None, proc.stderr
+        return float(m.group(1))
+
+    assert _mean_db(out_p) > _mean_db(in_p) + 10.0
+
+
+def test_desk_voice_ha_ask_three_playback_modes(tmp_path):
+    rt, ha_svc_client, ha_svc_player, *_ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True)
+    voice_svc = rt.get_ha_voice_service()
+    assert voice_svc is not None
+    before_session = dict(voice_svc.get_status()["session"])
+    desk_client = rt._desk_voice._ha_client
+    desk_player = rt._desk_voice._player
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # 1. playback="off" -> skips TTS & Mac playback completely
+    r_off = client.post("/api/desk/voice/ha-ask", json={"text": "关灯", "playback": "off"})
+    assert r_off.status_code == 200
+    d_off = r_off.json()
+    assert d_off["ok"] is True and d_off["reply"] == "收到：关灯"
+    assert d_off["playback"] == "off" and d_off["clip_url"] == "" and d_off["audio_played"] is False
+    assert not any(k == "tts" for k, _ in desk_client.calls)
+    assert len(desk_player.played) == 0
+
+    # 2. playback="ipad" -> synthesizes clip, serves bytes, NEVER plays on Mac
+    r_ipad = client.post("/api/desk/voice/ha-ask", json={"text": "查温度", "playback": "ipad"})
+    assert r_ipad.status_code == 200
+    d_ipad = r_ipad.json()
+    assert d_ipad["ok"] is True and d_ipad["tts_ok"] is True
+    assert d_ipad["clip_url"].startswith("/api/desk/voice/clips/")
+    assert d_ipad["audio_played"] is False
+    assert len(desk_player.played) == 0
+    clip_resp = client.get(d_ipad["clip_url"])
+    assert clip_resp.status_code == 200 and clip_resp.content == b"ID3fake"
+    assert client.get("/api/desk/voice/clips/bad!id").status_code == 404
+
+    # 3. playback="mac" -> plays on Mac player & stop cuts it off
+    r_mac = client.post("/api/desk/voice/ha-ask", json={"text": "播报一下", "playback": "mac"})
+    assert r_mac.status_code == 200
+    d_mac = r_mac.json()
+    assert d_mac["ok"] is True and d_mac["audio_played"] is True
+    assert len(desk_player.played) == 1
+    r_stop = client.post("/api/desk/voice/stop", json={})
+    assert r_stop.status_code == 200 and r_stop.json()["ok"] is True and r_stop.json()["stopped"] is True
+    assert desk_player.is_playing() is False
+
+    # Zero mutation to HaVoiceService (Stream Deck / /ipad)
+    assert voice_svc.get_status()["session"] == before_session
+    assert ha_svc_client.calls == [] and ha_svc_player.played == []
+
+
+def test_desk_voice_ha_audio_and_silent_guard(tmp_path):
+    rt, *_ = _make_runtime(tmp_path, orca_enabled=False, desk_enabled=True)
+    desk_client = rt._desk_voice._ha_client
+    desk_player = rt._desk_voice._player
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # Empty upload -> 400
+    r_empty = client.post("/api/desk/voice/ha-audio?playback=ipad", content=b"", headers={"Content-Type": "audio/wav"})
+    assert r_empty.status_code == 400
+
+    # Too short -> rejected before STT
+    short_wav = _make_tone_wav(duration_sec=0.05)
+    r_short = client.post("/api/desk/voice/ha-audio?playback=ipad", content=short_wav, headers={"Content-Type": "audio/wav"})
+    assert r_short.status_code == 200 and r_short.json()["ok"] is False
+    assert "太短" in r_short.json()["error"]
+    assert desk_client.calls == []
+
+    # Silent -> rejected before STT
+    silent_wav = _make_silent_wav(duration_sec=0.5)
+    r_sil = client.post("/api/desk/voice/ha-audio?playback=ipad", content=silent_wav, headers={"Content-Type": "audio/wav"})
+    assert r_sil.status_code == 200 and r_sil.json()["ok"] is False
+    assert "静音" in r_sil.json()["error"]
+    assert desk_client.calls == []
+
+    # Valid tone WAV with playback=ipad
+    good_wav = _make_tone_wav(duration_sec=0.5)
+    r_ok = client.post("/api/desk/voice/ha-audio?playback=ipad", content=good_wav, headers={"Content-Type": "audio/wav"})
+    assert r_ok.status_code == 200
+    d_ok = r_ok.json()
+    assert d_ok["ok"] is True and d_ok["stt_text"] == "打开客厅灯" and d_ok["reply"] == "收到：打开客厅灯"
+    assert d_ok["clip_url"].startswith("/api/desk/voice/clips/") and d_ok["audio_played"] is False
+    assert len(desk_player.played) == 0
+
+    # Valid tone WAV with playback=off skips TTS
+    desk_client.calls.clear()
+    r_off = client.post("/api/desk/voice/ha-audio?playback=off", content=good_wav, headers={"Content-Type": "audio/wav"})
+    assert r_off.status_code == 200 and r_off.json()["ok"] is True
+    assert r_off.json()["clip_url"] == ""
+    assert not any(k == "tts" for k, _ in desk_client.calls)
+
+
+def test_desk_voice_orca_transcribe_stateless(tmp_path):
+    rt, ha_svc_client, ha_svc_player, *_ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True)
+    voice_svc = rt.get_ha_voice_service()
+    assert voice_svc is not None
+    before_session = dict(voice_svc.get_status()["session"])
+    desk_client = rt._desk_voice._ha_client
+    desk_player = rt._desk_voice._player
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # Empty & silent guard
+    assert client.post("/api/desk/voice/transcribe", content=b"").status_code == 400
+    r_sil = client.post("/api/desk/voice/transcribe", content=_make_silent_wav(0.5), headers={"Content-Type": "audio/wav"})
+    assert r_sil.status_code == 200 and r_sil.json()["ok"] is False
+    assert desk_client.calls == []
+
+    # Fallback to HA STT when orca_asr_url is empty — NEVER calls Assist/TTS/player
+    good_wav = _make_tone_wav(0.5)
+    r_ha = client.post("/api/desk/voice/transcribe", content=good_wav, headers={"Content-Type": "audio/wav"})
     assert r_ha.status_code == 200
-    r_orca_busy = client.post("/api/desk/mic/start", json={"target": "orca"})
-    assert r_orca_busy.status_code == 409
-    fake_recorder.finish(b"RIFFwav")
+    d_ha = r_ha.json()
+    assert d_ha["ok"] is True and d_ha["text"] == "打开客厅灯" and d_ha["source"] == "ha_stt"
+    assert [k for k, _ in desk_client.calls] == ["stt"]
+    assert desk_player.played == []
 
-    # Now Orca mic dictation works, falls back to HA STT, and stages draft on Orca proxy
-    r_orca = client.post("/api/desk/mic/start", json={"target": "orca"})
+    # Configured orca_asr_url routes through openai_transcribe_fn without calling HA
+    desk_client.calls.clear()
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_openai_asr(wav: bytes, **kwargs: Any) -> dict[str, Any]:
+        seen_calls.append({"len": len(wav), **kwargs})
+        return {"ok": True, "text": "继续重构语音模块", "error": ""}
+
+    rt.config.desk_console.orca_asr_url = "http://127.0.0.1:17495/v1"
+    rt._desk_voice._openai_transcribe_fn = _fake_openai_asr
+    r_orca = client.post("/api/desk/voice/transcribe?language=zh", content=good_wav, headers={"Content-Type": "audio/wav"})
     assert r_orca.status_code == 200
-    fake_recorder.finish(b"RIFFwav2")
-    mic_st = client.get("/api/desk/mic/status").json()
-    assert mic_st["state"] == "done"
-    assert mic_st["target"] == "orca"
-    assert mic_st["text"] == "打开客厅灯"
-    assert ("/api/v1/remote/draft", {"text": "打开客厅灯", "stage": True}) in fake_proxy.posts
+    d_orca = r_orca.json()
+    assert d_orca["ok"] is True and d_orca["text"] == "继续重构语音模块" and d_orca["source"] == "orca_asr"
+    assert len(seen_calls) == 1 and seen_calls[0]["url"] == "http://127.0.0.1:17495/v1"
+    assert desk_client.calls == [] and desk_player.played == []
+    assert voice_svc.get_status()["session"] == before_session
+    assert ha_svc_client.calls == [] and ha_svc_player.played == []
 
-    # Offline fallback from Orca proxy 17492 to SuggestBridge on send & target/next
-    s_send = client.post("/api/desk/orca/send", json={"text": "继续"})
-    assert s_send.status_code == 200
-    assert s_send.json()["via"] == "suggest"
-    s_next = client.post("/api/desk/orca/target/next", json={})
-    assert s_next.status_code == 200
-    assert s_next.json()["via"] == "suggest"
 
-    # Hot-disable Orca plugin stops polling cleanly
-    res_off = client.post("/api/settings", json={"desk_console_orca_enabled": False})
-    assert res_off.status_code == 200
-    assert plugin.is_enabled() is False
-    assert client.get("/api/desk/orca/state").status_code == 503
-    assert any(kind == "stt" for kind, _ in fake_client.calls)
+def test_desk_voice_mac_mic_isolated_jobs(tmp_path):
+    rt, *_ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True)
+    voice_svc = rt.get_ha_voice_service()
+    assert voice_svc is not None
+    before_session = dict(voice_svc.get_status()["session"])
+    rec = rt._desk_voice._recorder
+    desk_client = rt._desk_voice._ha_client
+    desk_player = rt._desk_voice._player
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # 409 when external Stream Deck mic is busy
+    rt._desk_voice._external_mic_busy_fn = lambda: True
+    assert client.post("/api/desk/voice/mac-mic/start", json={"target": "ha", "playback": "ipad"}).status_code == 409
+    rt._desk_voice._external_mic_busy_fn = lambda: False
+
+    # Job ID validation
+    assert client.get("/api/desk/voice/mac-mic/jobs/bad!id").status_code == 400
+    assert client.get("/api/desk/voice/mac-mic/jobs/djob_missing_000").status_code == 404
+
+    # 1. Orca job: transcribe only, never Assist/TTS
+    s1 = client.post("/api/desk/voice/mac-mic/start", json={"target": "orca", "playback": "ipad"})
+    assert s1.status_code == 200 and s1.json()["ok"] is True
+    j1 = s1.json()["job_id"]
+    rec.finish(_make_tone_wav(0.5))
+    r_j1 = client.get(f"/api/desk/voice/mac-mic/jobs/{j1}").json()["job"]
+    assert r_j1["state"] == "done" and r_j1["text"] == "打开客厅灯" and r_j1["reply"] == ""
+    assert [k for k, _ in desk_client.calls] == ["stt"]
+
+    # 2. HA playback="off" job: Assist only, zero TTS/player
+    desk_client.calls.clear()
+    s2 = client.post("/api/desk/voice/mac-mic/start", json={"target": "ha", "playback": "off"})
+    assert s2.status_code == 200
+    j2 = s2.json()["job_id"]
+    rec.finish(_make_tone_wav(0.5))
+    r_j2 = client.get(f"/api/desk/voice/mac-mic/jobs/{j2}").json()["job"]
+    assert r_j2["state"] == "done" and r_j2["reply"] == "收到：打开客厅灯" and r_j2["clip_url"] == ""
+    assert not any(k == "tts" for k, _ in desk_client.calls) and desk_player.played == []
+
+    # 3. HA playback="ipad" job: produces clip_url, zero Mac playback
+    desk_client.calls.clear()
+    s3 = client.post("/api/desk/voice/mac-mic/start", json={"target": "ha", "playback": "ipad"})
+    assert s3.status_code == 200
+    j3 = s3.json()["job_id"]
+    rec.finish(_make_tone_wav(0.5))
+    r_j3 = client.get(f"/api/desk/voice/mac-mic/jobs/{j3}").json()["job"]
+    assert r_j3["state"] == "done" and r_j3["clip_url"].startswith("/api/desk/voice/clips/")
+    assert r_j3["audio_played"] is False and desk_player.played == []
+
+    # 4. Cancel job immediately marks cancelled
+    s4 = client.post("/api/desk/voice/mac-mic/start", json={"target": "ha", "playback": "mac"})
+    assert s4.status_code == 200
+    j4 = s4.json()["job_id"]
+    c4 = client.post("/api/desk/voice/mac-mic/stop", json={"job_id": j4, "cancel": True})
+    assert c4.status_code == 200 and c4.json()["action"] == "cancelled"
+    assert client.get(f"/api/desk/voice/mac-mic/jobs/{j4}").json()["job"]["state"] == "cancelled"
+    assert voice_svc.get_status()["session"] == before_session
+
+
+def test_desk_mic_test_page_es5_and_ios12_css(tmp_path):
+    rt, *_ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True)
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+    resp = client.get("/desk/mic-test")
+    assert resp.status_code == 200
+    html = resp.text
+    for required in (
+        "模式 A",
+        "模式 B",
+        "模式 C",
+        "模式 D",
+        "MediaRecorder",
+        "decodeAudioData",
+        "/api/desk/voice/transcribe",
+        "/api/desk/voice/ha-audio",
+        "/api/desk/voice/mac-mic/start",
+        "/api/desk/voice/mic-report",
+        'id="sendMacBtn"',
+        "reused=",
+    ):
+        assert required in html, f"Missing {required} in /desk/mic-test"
+    for forbidden in ("<audio", "SILENT_WAV", "onFirstGestureUnlock"):
+        assert forbidden not in html, f"Forbidden token {forbidden} in /desk/mic-test"
+
+    scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, flags=re.S)
+    assert len(scripts) >= 2
+    for src in scripts:
+        for es6 in (r"\bconst\b", r"\blet\b", r"=>", r"`", r"\basync\b", r"\bawait\b", r"\bfetch\("):
+            assert re.search(es6, src) is None, f"ES6 token {es6} found in /desk/mic-test JS"
+
+    styles = re.findall(r"<style(?:\s[^>]*)?>(.*?)</style>", html, flags=re.S)
+    assert len(styles) >= 1
+    for css in styles:
+        for bad_css in (r"\bgap\s*:", r"\brow-gap\s*:", r"\bcolumn-gap\s*:", r"\binset\s*:", r"display\s*:\s*contents"):
+            assert re.search(bad_css, css) is None, f"iOS 12 incompatible CSS {bad_css} in /desk/mic-test"
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        for idx, src in enumerate(scripts):
+            js_path = tmp_path / f"mic_test_{idx}.js"
+            js_path.write_text(src, encoding="utf-8")
+            chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, f"node --check failed mic_test #{idx}:\n{chk.stderr}"
+
+    rt_dis, *_ = _make_runtime(tmp_path / "dis", desk_enabled=False)
+    assert TestClient(create_app(rt_dis, manage_lifecycle=False)).get("/desk/mic-test").status_code == 404
+
+
+def test_desk_voice_mic_report_roundtrip(tmp_path):
+    rt, *_ = _make_runtime(tmp_path, orca_enabled=False, desk_enabled=True)
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    init = client.get("/api/desk/voice/mic-report")
+    assert init.status_code == 200
+    assert init.json()["ok"] is True and init.json()["has_report"] is False
+
+    assert client.post("/api/desk/voice/mic-report", json={"report": ""}).status_code == 422
+
+    saved = client.post(
+        "/api/desk/voice/mic-report",
+        json={"report": "mode A maxPeak=0.34", "meta": {"modeStats": {"A": "ok"}}},
+    )
+    assert saved.status_code == 200
+    s_json = saved.json()
+    assert s_json["ok"] is True and s_json["seq"] == 1
+
+    fetched = client.get("/api/desk/voice/mic-report")
+    assert fetched.status_code == 200
+    f_json = fetched.json()
+    assert f_json["has_report"] is True and f_json["seq"] == 1
+    assert f_json["report"] == "mode A maxPeak=0.34"
+    assert f_json["meta"] == {"modeStats": {"A": "ok"}}
+
+
+def test_ha_rooms_maintenance_items():
+    reg = {
+        "areas": [
+            {"area_id": "men_qian", "name": "门前"},
+            {"area_id": "wei_sheng", "name": "卫生间"},
+            {"area_id": "chu_fang", "name": "厨房"},
+            {"area_id": "ke_ting", "name": "客厅"},
+            {"area_id": "bei_yong", "name": "备用"},
+        ],
+        "entity_to_area": {
+            "sensor.door_sensor_battery": ("men_qian", "门前"),
+            "sensor.toilet_sw2_battery": ("wei_sheng", "卫生间"),
+            "sensor.toilet_sw1_battery": ("men_qian", "门前"),
+            "sensor.curtain_battery": ("ke_ting", "客厅"),
+            "sensor.phone_battery": ("ke_ting", "客厅"),
+            "sensor.spare_battery": ("bei_yong", "备用"),
+            "sensor.enum_battery_level": ("ke_ting", "客厅"),
+            "binary_sensor.bin_low_batt": ("men_qian", "门前"),
+            "sensor.filter_low": ("chu_fang", "厨房"),
+            "sensor.filter_ok": ("chu_fang", "厨房"),
+            "binary_sensor.oven_problem_on": ("chu_fang", "厨房"),
+            "binary_sensor.oven_problem_off": ("chu_fang", "厨房"),
+            "sensor.plug_fault_ok": ("ke_ting", "客厅"),
+            "sensor.plug_fault_en_ok": ("ke_ting", "客厅"),
+            "sensor.washer_fault_real": ("chu_fang", "厨房"),
+            "camera.front_door_n1": ("men_qian", "门前"),
+            "camera.back_offline": ("chu_fang", "厨房"),
+            "event.low_battery_hist": ("men_qian", "门前"),
+            "sensor.unplugged_filter": ("ke_ting", "客厅"),
+        },
+        "exposed_ids": {"sensor.dummy_exposed"},
+        "hidden_or_disabled_ids": set(),
+    }
+    states = [
+        {"entity_id": "sensor.door_sensor_battery", "state": "5", "attributes": {"device_class": "battery", "unit_of_measurement": "%", "friendly_name": "小米门窗传感器2  电量 电池电量"}},
+        {"entity_id": "sensor.toilet_sw2_battery", "state": "20", "attributes": {"device_class": "battery", "unit_of_measurement": "%", "friendly_name": "马桶开关2  电池 电池电量"}},
+        {"entity_id": "sensor.toilet_sw1_battery", "state": "30", "attributes": {"device_class": "battery", "unit_of_measurement": "%", "friendly_name": "马桶开关1  电池 电池电量"}},
+        {"entity_id": "sensor.curtain_battery", "state": "62", "attributes": {"device_class": "battery", "unit_of_measurement": "%", "friendly_name": "窗帘  电池 电池电量"}},
+        {"entity_id": "sensor.phone_battery", "state": "10", "attributes": {"device_class": "battery", "unit_of_measurement": "%", "friendly_name": "NMB iPhone14Pro Battery Level"}},
+        {"entity_id": "sensor.spare_battery", "state": "3", "attributes": {"device_class": "battery", "unit_of_measurement": "%", "friendly_name": "备用设备 电池电量"}},
+        {"entity_id": "sensor.enum_battery_level", "state": "low", "attributes": {"device_class": "enum", "friendly_name": "光照传感器 电池电量"}},
+        {"entity_id": "binary_sensor.bin_low_batt", "state": "on", "attributes": {"device_class": "battery", "friendly_name": "门磁低电 电池"}},
+        {"entity_id": "sensor.filter_low", "state": "18", "attributes": {"unit_of_measurement": "%", "friendly_name": "净水器 RO滤芯剩余寿命"}},
+        {"entity_id": "sensor.filter_ok", "state": "56", "attributes": {"unit_of_measurement": "%", "friendly_name": "净水器 PPC滤芯剩余寿命"}},
+        {"entity_id": "binary_sensor.oven_problem_on", "state": "on", "attributes": {"device_class": "problem", "friendly_name": "烤箱 缺水"}},
+        {"entity_id": "binary_sensor.oven_problem_off", "state": "off", "attributes": {"device_class": "problem", "friendly_name": "烤箱 水箱弹出"}},
+        {"entity_id": "sensor.plug_fault_ok", "state": "正常", "attributes": {"device_class": "enum", "friendly_name": "插座 开关 故障"}},
+        {"entity_id": "sensor.plug_fault_en_ok", "state": "No Faults", "attributes": {"device_class": "enum", "friendly_name": "窗帘 故障"}},
+        {"entity_id": "sensor.washer_fault_real", "state": "E04", "attributes": {"device_class": "enum", "friendly_name": "洗衣机 故障"}},
+        {"entity_id": "camera.front_door_n1", "state": "idle", "attributes": {"friendly_name": "门前摄像机", "connection_status": "error", "last_error": "HTTP 426"}},
+        {"entity_id": "camera.back_offline", "state": "unavailable", "attributes": {"friendly_name": "后门摄像机"}},
+        {"entity_id": "event.low_battery_hist", "state": "2026-10-13T06:10:44+00:00", "attributes": {"friendly_name": "弱电箱 电池 电量低"}},
+        {"entity_id": "sensor.unplugged_filter", "state": "unavailable", "attributes": {"unit_of_measurement": "%", "friendly_name": "净化器 滤芯剩余寿命"}},
+    ]
+
+    snap = build_ha_rooms_snapshot(states, reg)
+    items = snap["maintenance_items"]
+    by_eid = {it["entity_id"]: it for it in items}
+
+    # Expected included
+    assert "camera.front_door_n1" in by_eid and by_eid["camera.front_door_n1"]["value"] == "异常"
+    assert "camera.back_offline" in by_eid and by_eid["camera.back_offline"]["value"] == "离线"
+    assert "binary_sensor.oven_problem_on" in by_eid and by_eid["binary_sensor.oven_problem_on"]["severity"] == "crit"
+    assert "sensor.washer_fault_real" in by_eid and by_eid["sensor.washer_fault_real"]["value"] == "E04"
+    assert "sensor.door_sensor_battery" in by_eid
+    assert by_eid["sensor.door_sensor_battery"]["name"] == "小米门窗传感器2"
+    assert by_eid["sensor.door_sensor_battery"]["value"] == "5%"
+    assert by_eid["sensor.door_sensor_battery"]["severity"] == "crit"
+    assert "sensor.toilet_sw2_battery" in by_eid and by_eid["sensor.toilet_sw2_battery"]["severity"] == "warn"
+    assert "sensor.toilet_sw1_battery" in by_eid and by_eid["sensor.toilet_sw1_battery"]["value"] == "30%"
+    assert "sensor.enum_battery_level" in by_eid and by_eid["sensor.enum_battery_level"]["value"] == "电量低"
+    assert "binary_sensor.bin_low_batt" in by_eid and by_eid["binary_sensor.bin_low_batt"]["severity"] == "crit"
+    assert "sensor.filter_low" in by_eid and by_eid["sensor.filter_low"]["value"] == "18%"
+
+    # Expected excluded
+    for excluded in (
+        "sensor.curtain_battery",
+        "sensor.phone_battery",
+        "sensor.spare_battery",
+        "sensor.filter_ok",
+        "binary_sensor.oven_problem_off",
+        "sensor.plug_fault_ok",
+        "sensor.plug_fault_en_ok",
+        "event.low_battery_hist",
+        "sensor.unplugged_filter",
+    ):
+        assert excluded not in by_eid, f"Should exclude {excluded}"
+
+    # Sort order: crit (camera/problem/fault -> battery) before warn (battery -> consumable)
+    order = [it["entity_id"] for it in items]
+    assert order.index("camera.back_offline") < order.index("sensor.door_sensor_battery")
+    assert order.index("binary_sensor.oven_problem_on") < order.index("sensor.door_sensor_battery")
+    assert order.index("sensor.door_sensor_battery") < order.index("sensor.toilet_sw2_battery")
+    assert order.index("sensor.toilet_sw2_battery") < order.index("sensor.toilet_sw1_battery")
+    assert order.index("sensor.toilet_sw1_battery") < order.index("sensor.filter_low")

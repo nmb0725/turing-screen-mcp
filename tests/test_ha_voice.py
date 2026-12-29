@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import random
+import subprocess
 import struct
 import threading
 import time
@@ -24,7 +27,12 @@ from turing_screen.voice.audio import (
     _format_ffmpeg_error,
     build_wav_16k_mono,
     compute_pcm_rms,
+    ensure_ha_stt_safe_wav,
+    find_ffmpeg_bin,
+    inspect_wav_pcm,
+    is_wav_16k_mono_pcm,
     rms_to_level,
+    transcode_to_wav_16k_mono,
 )
 from turing_screen.voice.ha_client import (
     HaVoiceClient,
@@ -724,4 +732,153 @@ def test_single_green_overlay_and_remote_audio_auto_yield(tmp_path):
     assert svc.has_active_remote_audio() is True  # omitted param must not clear
     assert lb.get("/api/frame/meta?audio=0").status_code == 200
     assert svc.has_active_remote_audio() is False
+
+
+def test_inspect_wav_pcm_and_ha_stt_safe_wav():
+    # 1. Silent 6-second 16kHz mono WAV (192044 bytes, zero 0x0a bytes)
+    silent_pcm = b"\x00\x00" * (16000 * 6)
+    silent_wav = build_wav_16k_mono(silent_pcm)
+    assert len(silent_wav) == 192044
+    info_silent = inspect_wav_pcm(silent_wav)
+    assert info_silent["sample_rate"] == 16000
+    assert info_silent["channels"] == 1
+    assert info_silent["bits_per_sample"] == 16
+    assert abs(info_silent["duration_sec"] - 6.0) < 1e-6
+    assert info_silent["rms"] == 0.0
+    assert info_silent["peak"] == 0
+    assert info_silent["nonzero_samples"] == 0
+    assert info_silent["total_samples"] == 16000 * 6
+
+    safe_silent = ensure_ha_stt_safe_wav(silent_wav)
+    assert len(safe_silent) == len(silent_wav)
+    assert safe_silent[:44] == silent_wav[:44]
+    # Verify max gap between 0x0a bytes is <= 65536
+    pos = 0
+    max_gap = 0
+    while True:
+        idx = safe_silent.find(b"\n", pos)
+        if idx == -1:
+            max_gap = max(max_gap, len(safe_silent) - pos)
+            break
+        max_gap = max(max_gap, idx - pos)
+        pos = idx + 1
+    assert max_gap <= 65536
+    # Verify sample deviation is tiny (<= 10)
+    orig_samples = struct.unpack(f"<{len(silent_pcm)//2}h", silent_wav[44:])
+    safe_samples = struct.unpack(f"<{len(silent_pcm)//2}h", safe_silent[44:])
+    assert max(abs(a - b) for a, b in zip(orig_samples, safe_samples)) <= 10
+    assert any(b != 0 for b in safe_samples)
+
+    # 2. Sine wave stats
+    n = 16000
+    sine_pcm = struct.pack(f"<{n}h", *[int(1000 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0)) for i in range(n)])
+    sine_wav = build_wav_16k_mono(sine_pcm)
+    info_sine = inspect_wav_pcm(sine_wav)
+    assert info_sine["sample_rate"] == 16000
+    assert abs(info_sine["duration_sec"] - 1.0) < 1e-6
+    assert 690.0 < info_sine["rms"] < 720.0
+    assert 990 <= info_sine["peak"] <= 1000
+    assert info_sine["nonzero_samples"] > 15000
+
+    # 3. Normal noisy 6s WAV stays byte-for-byte identical (zero-copy fast path)
+    rng = random.Random(123)
+    noisy_pcm = struct.pack(f"<{16000 * 6}h", *[rng.randint(-8000, 8000) for _ in range(16000 * 6)])
+    noisy_wav = build_wav_16k_mono(noisy_pcm)
+    assert ensure_ha_stt_safe_wav(noisy_wav) is noisy_wav
+
+    # 4. HaVoiceClient.transcribe_stt applies ensure_ha_stt_safe_wav before POST
+    captured: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/api/stt/stt.openai":
+            return httpx.Response(200, json={"languages": ["zh", "en"], "formats": ["wav"]})
+        if request.method == "POST" and request.url.path == "/api/stt/stt.openai":
+            captured.append(request.content)
+            return httpx.Response(200, json={"result": "success", "text": "测试"})
+        return httpx.Response(404)
+
+    ha_cfg = HaApiConfig(enabled=True, url="http://ha.local:8123", token="tok")
+    voice_cfg = HaVoiceConfig(enabled=True, language="zh-CN")
+    client = HaVoiceClient(
+        ha_cfg,
+        voice_cfg,
+        client=httpx.Client(base_url="http://ha.local:8123", transport=httpx.MockTransport(handler)),
+    )
+    res = client.transcribe_stt(silent_wav)
+    assert res.ok is True and len(captured) == 1
+    sent = captured[0]
+    assert len(sent) == len(silent_wav)
+    pos = 0
+    sent_max_gap = 0
+    while True:
+        idx = sent.find(b"\n", pos)
+        if idx == -1:
+            sent_max_gap = max(sent_max_gap, len(sent) - pos)
+            break
+        sent_max_gap = max(sent_max_gap, idx - pos)
+        pos = idx + 1
+    assert sent_max_gap <= 65536
+
+
+def test_is_wav_16k_mono_pcm_and_transcode_to_wav_16k_mono(tmp_path):
+    n = 16000
+    sine_pcm = struct.pack(f"<{n}h", *[int(1200 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0)) for i in range(n)])
+    wav_16k = build_wav_16k_mono(sine_pcm, sample_rate=16000)
+    wav_24k = build_wav_16k_mono(sine_pcm, sample_rate=24000)
+
+    assert is_wav_16k_mono_pcm(wav_16k) is True
+    assert is_wav_16k_mono_pcm(wav_24k) is False
+    assert is_wav_16k_mono_pcm(b"not-a-wav") is False
+    assert transcode_to_wav_16k_mono(wav_16k, content_type="audio/wav") is wav_16k
+
+    ffmpeg_bin = find_ffmpeg_bin()
+    if ffmpeg_bin:
+        in_wav = tmp_path / "src.wav"
+        out_mp4 = tmp_path / "src.mp4"
+        in_wav.write_bytes(wav_16k)
+        conv = subprocess.run(
+            [ffmpeg_bin, "-y", "-loglevel", "error", "-i", str(in_wav), "-c:a", "aac", "-b:a", "64k", str(out_mp4)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert conv.returncode == 0, conv.stderr
+        mp4_bytes = out_mp4.read_bytes()
+        assert is_wav_16k_mono_pcm(mp4_bytes) is False
+
+        decoded = transcode_to_wav_16k_mono(mp4_bytes, content_type="audio/mp4", ffmpeg_bin=ffmpeg_bin)
+        assert is_wav_16k_mono_pcm(decoded) is True
+        info = inspect_wav_pcm(decoded)
+        assert info["rms"] > 100.0
+        assert 0.8 <= info["duration_sec"] <= 1.2
+
+
+def test_voice_service_stop_playback_preserves_replay(tmp_path):
+    runtime = _make_runtime(tmp_path)
+    mock_client = MagicMock()
+    mock_player = MagicMock()
+    mock_player.is_playing.return_value = True
+    svc = HaVoiceService(
+        runtime.config.ha_api,
+        runtime.config.ha_voice,
+        client=mock_client,
+        player=mock_player,
+    )
+
+    with svc._lock:
+        svc._state = "playing"
+        svc._reply = "客厅温度 23 度"
+        svc._clip_id = "clip_test_1"
+        svc._clip_url = "/api/desk/tts/clip_test_1"
+        before_seq = svc._seq
+
+    res = svc.stop_playback()
+    assert res["ok"] is True and res["stopped"] is True
+    mock_player.stop.assert_called_once()
+    snap = svc.get_status()["session"]
+    assert snap["state"] == "done"
+    assert snap["reply"] == "客厅温度 23 度"
+    assert snap["clip_id"] == "clip_test_1"
+    assert snap["clip_url"] == "/api/desk/tts/clip_test_1"
+    assert svc.get_seq() == before_seq + 1
 

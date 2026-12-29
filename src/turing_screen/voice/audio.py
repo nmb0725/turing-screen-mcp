@@ -13,9 +13,9 @@ import struct
 import subprocess
 import tempfile
 import threading
-from typing import Callable
+from typing import Any, Callable
 
-from .ha_client import MAX_TTS_AUDIO_BYTES
+from .ha_client import MAX_STT_AUDIO_BYTES, MAX_TTS_AUDIO_BYTES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +92,302 @@ def build_wav_16k_mono(pcm_bytes: bytes, sample_rate: int = PCM_SAMPLE_RATE) -> 
         data_len,
     )
     return header + payload
+
+
+def inspect_wav_pcm(wav_bytes: bytes) -> dict[str, Any]:
+    """Parse WAV header (or raw s16le fallback) and compute PCM amplitude stats."""
+    sample_rate = PCM_SAMPLE_RATE
+    channels = 1
+    bits_per_sample = 16
+    data_offset = 0
+    data_size = len(wav_bytes)
+
+    if len(wav_bytes) >= 12 and wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE":
+        off = 12
+        total_len = len(wav_bytes)
+        found_data = False
+        while off + 8 <= total_len:
+            chunk_id = wav_bytes[off : off + 4]
+            chunk_size = struct.unpack_from("<I", wav_bytes, off + 4)[0]
+            body_off = off + 8
+            if chunk_id == b"fmt " and chunk_size >= 16 and body_off + 16 <= total_len:
+                _audio_fmt, channels, sample_rate, _byte_rate, _block_align, bits_per_sample = (
+                    struct.unpack_from("<HHIIHH", wav_bytes, body_off)
+                )
+                channels = max(1, int(channels))
+                sample_rate = max(1, int(sample_rate))
+                bits_per_sample = max(1, int(bits_per_sample))
+            elif chunk_id == b"data":
+                data_offset = body_off
+                data_size = min(chunk_size, max(0, total_len - body_off))
+                found_data = True
+                break
+            off = body_off + chunk_size + (chunk_size & 1)
+        if not found_data:
+            data_offset = min(44, total_len)
+            data_size = max(0, total_len - data_offset)
+
+    rms = 0.0
+    peak = 0
+    nonzero_samples = 0
+    total_samples = 0
+    duration_sec = 0.0
+
+    if bits_per_sample == 16 and data_size >= 2 and data_offset < len(wav_bytes):
+        usable_bytes = min(data_size, len(wav_bytes) - data_offset)
+        usable_bytes -= usable_bytes % 2
+        sample_count = usable_bytes // 2
+        if sample_count > 0:
+            pcm = wav_bytes[data_offset : data_offset + usable_bytes]
+            samples = struct.unpack(f"<{sample_count}h", pcm)
+            sq_sum = 0
+            for s in samples:
+                if s:
+                    nonzero_samples += 1
+                    a = -s if s < 0 else s
+                    if a > peak:
+                        peak = a
+                    sq_sum += s * s
+            total_samples = sample_count
+            rms = math.sqrt(sq_sum / sample_count)
+            duration_sec = sample_count / float(sample_rate * channels)
+
+    return {
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "bits_per_sample": bits_per_sample,
+        "data_offset": data_offset,
+        "data_size": data_size,
+        "duration_sec": duration_sec,
+        "rms": rms,
+        "peak": peak,
+        "nonzero_samples": nonzero_samples,
+        "total_samples": total_samples,
+    }
+
+
+def ensure_ha_stt_safe_wav(wav_bytes: bytes, *, max_span: int = 65536) -> bytes:
+    """Prevent HA Core/aiohttp LineTooLong 500 on >128KB PCM runs without 0x0a.
+
+    HA's SpeechToTextView streams request.content via `async for`, which invokes
+    aiohttp StreamReader.readline() (131072-byte limit). Normal speech contains
+    frequent 0x0a bytes, so this is zero-copy on the fast path. Only when a span
+    exceeds `max_span` does it nudge a single int16 sample's low byte to 0x0a
+    (e.g. 0 -> +10, -70.3 dBFS for 0.0625 ms at 16 kHz).
+    """
+    n = len(wav_bytes)
+    if max_span < 4 or n <= max_span:
+        return wav_bytes
+
+    pos = 0
+    needs_patch = False
+    while n - pos > max_span:
+        nxt = wav_bytes.find(b"\n", pos, pos + max_span)
+        if nxt == -1:
+            needs_patch = True
+            break
+        pos = nxt + 1
+    if not needs_patch:
+        return wav_bytes
+
+    info = inspect_wav_pcm(wav_bytes)
+    data_start = int(info["data_offset"])
+    data_end = min(n, data_start + int(info["data_size"]))
+    if int(info["bits_per_sample"]) != 16 or data_end - data_start < 2:
+        return wav_bytes
+
+    buf = bytearray(wav_bytes)
+    pos = 0
+    while pos < n:
+        window_end = min(n, pos + max_span)
+        nxt = buf.find(b"\n", pos, window_end)
+        if nxt != -1:
+            pos = nxt + 1
+            continue
+        if n - pos <= max_span:
+            break
+        target = min(window_end - 2, data_end - 2)
+        target = data_start + ((target - data_start) & ~1)
+        if target < data_start or target < pos:
+            break
+        sample = struct.unpack_from("<h", buf, target)[0]
+        cand_a = (sample & ~0xFF) | 0x0A
+        if cand_a > 32767:
+            cand_a -= 256
+        cand_b = cand_a - 256 if cand_a >= sample else cand_a + 256
+        chosen = (
+            cand_b
+            if (-32768 <= cand_b <= 32767 and abs(cand_b - sample) < abs(cand_a - sample))
+            else cand_a
+        )
+        struct.pack_into("<h", buf, target, chosen)
+        pos = target + 1
+    return bytes(buf)
+
+
+def is_wav_16k_mono_pcm(raw_bytes: bytes) -> bool:
+    """Return True if raw_bytes is a standard 16 kHz mono 16-bit PCM WAV with data."""
+    if len(raw_bytes) < 44 or raw_bytes[:4] != b"RIFF" or raw_bytes[8:12] != b"WAVE":
+        return False
+    info = inspect_wav_pcm(raw_bytes)
+    return (
+        int(info["sample_rate"]) == 16000
+        and int(info["channels"]) == 1
+        and int(info["bits_per_sample"]) == 16
+        and int(info["data_size"]) > 0
+    )
+
+
+def _infer_audio_suffix(content_type: str) -> str:
+    ct = (content_type or "").lower()
+    if "quicktime" in ct:
+        return ".mov"
+    if "mp4" in ct:
+        return ".mp4"
+    if "m4a" in ct or "aac" in ct:
+        return ".m4a"
+    if "webm" in ct:
+        return ".webm"
+    if "ogg" in ct:
+        return ".ogg"
+    if "wav" in ct:
+        return ".wav"
+    return ".bin"
+
+
+def transcode_to_wav_16k_mono(
+    raw_bytes: bytes,
+    *,
+    content_type: str = "",
+    ffmpeg_bin: str | None = None,
+) -> bytes:
+    """Convert non-WAV audio/video containers (mp4/mov/webm/m4a) to 16 kHz mono s16le WAV."""
+    if not raw_bytes:
+        raise ValueError("音频内容为空")
+    if is_wav_16k_mono_pcm(raw_bytes):
+        return raw_bytes
+    ffmpeg = find_ffmpeg_bin() if ffmpeg_bin is None else ffmpeg_bin
+    if not ffmpeg:
+        raise ValueError("服务器未安装 ffmpeg，无法转码非 WAV 音频")
+
+    suffix = _infer_audio_suffix(content_type)
+    in_path = ""
+    out_path = ""
+    try:
+        fd_in, in_path = tempfile.mkstemp(prefix="turing_stt_in_", suffix=suffix)
+        with os.fdopen(fd_in, "wb") as fp:
+            fp.write(raw_bytes)
+        fd_out, out_path = tempfile.mkstemp(prefix="turing_stt_out_", suffix=".wav")
+        os.close(fd_out)
+        conv = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                in_path,
+                "-vn",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                out_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=12,
+            check=False,
+        )
+        if conv.returncode != 0:
+            detail = (conv.stderr or b"").decode("utf-8", errors="replace").strip().replace("\r", " ").replace("\n", " ")
+            raise ValueError(f"ffmpeg 转码失败 (code={conv.returncode}): {detail[:120]}" if detail else f"ffmpeg 转码失败 (code={conv.returncode})")
+        with open(out_path, "rb") as fp:
+            out_bytes = fp.read()
+        if not out_bytes:
+            raise ValueError("ffmpeg 转码输出为空")
+        if len(out_bytes) > MAX_STT_AUDIO_BYTES:
+            raise ValueError("转码后音频超过上限")
+        return out_bytes
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("ffmpeg 转码超时") from exc
+    finally:
+        for path in (in_path, out_path):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
+def normalize_tts_audio(
+    audio_bytes: bytes,
+    content_type: str,
+    ext: str,
+    *,
+    ffmpeg_bin: str | None = None,
+) -> tuple[bytes, str, str]:
+    """Boost quiet TTS output to ~-14 LUFS MP3 for iPad/small speakers using ffmpeg."""
+    if not audio_bytes or len(audio_bytes) < 512:
+        return audio_bytes, content_type, ext
+    ffmpeg = find_ffmpeg_bin() if ffmpeg_bin is None else ffmpeg_bin
+    if not ffmpeg:
+        return audio_bytes, content_type, ext
+
+    clean_ext = ext if (ext and ext.startswith(".")) else ".mp3"
+    in_path = ""
+    out_path = ""
+    try:
+        fd_in, in_path = tempfile.mkstemp(prefix="turing_tts_in_", suffix=clean_ext)
+        with os.fdopen(fd_in, "wb") as fp:
+            fp.write(audio_bytes)
+        fd_out, out_path = tempfile.mkstemp(prefix="turing_tts_out_", suffix=".mp3")
+        os.close(fd_out)
+        conv = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                in_path,
+                "-af",
+                "loudnorm=I=-14:TP=-1.0:LRA=9",
+                "-ar",
+                "44100",
+                "-ac",
+                "1",
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                out_path,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            check=False,
+        )
+        if conv.returncode != 0:
+            return audio_bytes, content_type, ext
+        with open(out_path, "rb") as fp:
+            out_bytes = fp.read()
+        if not out_bytes or len(out_bytes) > MAX_TTS_AUDIO_BYTES:
+            return audio_bytes, content_type, ext
+        return out_bytes, "audio/mpeg", ".mp3"
+    except Exception:
+        return audio_bytes, content_type, ext
+    finally:
+        for path in (in_path, out_path):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
 
 class TTSAudioCache:

@@ -129,15 +129,12 @@ desk_console:
   monitor_ttl_sec: 10.0
   # room_priority: ["客厅", "卧室", "书房"]
   # ignore_light_tokens: []
-  # ignore_door_tokens: []
   # ignore_temp_tokens: []
-  # traffic_entity_id: ""
   # quick_queries:
   #   - label: "室内温度"
   #     text: "家里现在各个房间温度分别是多少？只查询，不要操作任何设备。"
   # Temporary Orca voice remote + Local Suggest plugin (disabled by default; toggle in /settings).
   orca_enabled: false
-  # orca_url: "http://127.0.0.1:17492"
   # orca_suggest_enabled: true
   # orca_suggest_plugin_key: "local.local-suggest"
   # orca_suggest_poll_sec: 3.0

@@ -1,0 +1,723 @@
+"""Isolated voice bridge for the /desk LAN touch console.
+
+Keeps /desk audio capture, stateless Orca dictation, and explicit per-request
+playback routing ("ipad" | "mac" | "off") completely decoupled from
+HaVoiceService so Stream Deck (/api/sd/voice/*) and /ipad are never affected.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import logging
+import re
+import secrets
+import threading
+import time
+from typing import Any, Callable
+
+from ..renderer.config import DeskConsoleConfig, HaApiConfig, HaVoiceConfig
+from ..voice.audio import (
+    MacAudioPlayer,
+    MacMicRecorder,
+    TTSAudioCache,
+    find_afplay_bin,
+    find_ffmpeg_bin,
+    inspect_wav_pcm,
+    normalize_tts_audio,
+    transcode_to_wav_16k_mono,
+)
+from ..voice.ha_client import MAX_STT_AUDIO_BYTES, HaVoiceClient
+from .orca_hub import transcribe_openai_wav
+
+_LOGGER = logging.getLogger(__name__)
+
+VALID_PLAYBACK_MODES = frozenset({"ipad", "mac", "off"})
+VALID_MAC_TARGETS = frozenset({"ha", "orca"})
+MIN_SPEECH_DURATION_SEC = 0.2
+MIN_SPEECH_PEAK = 32
+MAX_JOBS_KEPT = 12
+MAX_MIC_REPORT_CHARS = 16384
+_CLIP_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+
+
+def _normalize_playback(raw: str | None, *, default: str = "ipad") -> str:
+    val = str(raw or "").strip().lower()
+    if val in VALID_PLAYBACK_MODES:
+        return val
+    return default
+
+
+class DeskVoiceBridge:
+    """Standalone voice coordinator for /desk with zero HaVoiceService mutation."""
+
+    def __init__(
+        self,
+        ha_cfg: HaApiConfig,
+        voice_cfg: HaVoiceConfig,
+        desk_cfg: DeskConsoleConfig,
+        *,
+        ha_client: HaVoiceClient | None = None,
+        mac_player: MacAudioPlayer | None = None,
+        mac_recorder: MacMicRecorder | None = None,
+        cache: TTSAudioCache | None = None,
+        external_mic_busy_fn: Callable[[], bool] | None = None,
+        on_stop_external_playback: Callable[[], bool | None] | None = None,
+        openai_transcribe_fn: Callable[..., dict[str, Any]] | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.ha_cfg = ha_cfg
+        self.voice_cfg = voice_cfg
+        self.desk_cfg = desk_cfg
+        self._logger = logger or _LOGGER
+        self._owns_ha_client = ha_client is None
+        self._ha_client = ha_client or HaVoiceClient(ha_cfg, voice_cfg)
+        self._player = mac_player or MacAudioPlayer(logger=self._logger)
+        self._recorder = mac_recorder or MacMicRecorder(logger=self._logger)
+        self._cache = cache or TTSAudioCache(max_clips=6)
+        self._external_mic_busy_fn = external_mic_busy_fn
+        self._on_stop_external_playback = on_stop_external_playback
+        self._openai_transcribe_fn = openai_transcribe_fn or transcribe_openai_wav
+
+        self._lock = threading.Lock()
+        self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._cancelled_jobs: set[str] = set()
+        self._active_job_id = ""
+        self._job_counter = 0
+        self._mic_report: dict[str, Any] | None = None
+        self._mic_report_seq = 0
+
+    def _orca_asr_configured(self) -> bool:
+        return bool((self.desk_cfg.orca_asr_url or "").strip())
+
+    def _tts_configured(self) -> bool:
+        return bool((self.voice_cfg.tts_engine_id or "").strip())
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "ha_configured": bool(self._ha_client.is_configured()),
+            "tts_configured": bool(self._ha_client.is_configured() and self._tts_configured()),
+            "mac_mic_available": bool(find_ffmpeg_bin()),
+            "mac_play_available": bool(find_afplay_bin()),
+            "orca_asr_configured": self._orca_asr_configured(),
+        }
+
+    def _stop_external_playback(self) -> bool:
+        if self._on_stop_external_playback is None:
+            return False
+        try:
+            return bool(self._on_stop_external_playback())
+        except Exception:
+            self._logger.debug("External playback stop callback failed", exc_info=True)
+            return False
+
+    def _is_external_mic_busy(self) -> bool:
+        if self._external_mic_busy_fn is None:
+            return False
+        try:
+            return bool(self._external_mic_busy_fn())
+        except Exception:
+            return False
+
+    def _is_job_cancelled(self, job_id: str) -> bool:
+        with self._lock:
+            return job_id in self._cancelled_jobs
+
+    def _prepare_wav_for_stt(
+        self,
+        raw_bytes: bytes,
+        content_type: str = "",
+    ) -> tuple[bytes | None, dict[str, Any], str]:
+        if not raw_bytes:
+            return None, {}, "音频内容为空"
+        if len(raw_bytes) > MAX_STT_AUDIO_BYTES:
+            return None, {}, f"音频超过 {MAX_STT_AUDIO_BYTES} 字节上限"
+        try:
+            wav_bytes = transcode_to_wav_16k_mono(raw_bytes, content_type=content_type)
+        except ValueError as exc:
+            return None, {}, str(exc)
+        info = inspect_wav_pcm(wav_bytes)
+        dur = float(info.get("duration_sec") or 0.0)
+        peak = int(info.get("peak") or 0)
+        nonzero = int(info.get("nonzero_samples") or 0)
+        if dur < MIN_SPEECH_DURATION_SEC:
+            return None, info, "录音时间太短，请说完后再停止"
+        if nonzero == 0 or peak < MIN_SPEECH_PEAK:
+            return (
+                None,
+                info,
+                "未检测到有效人声（音频几乎为静音，请检查话筒权限或切到 Mac 话筒）",
+            )
+        return wav_bytes, info, ""
+
+    def _synthesize_for_playback(
+        self,
+        reply_text: str,
+        *,
+        playback: str,
+        language: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        eff_playback = _normalize_playback(playback, default="off")
+        if eff_playback == "off":
+            return {
+                "tts_ok": False,
+                "clip_id": "",
+                "clip_url": "",
+                "content_type": "",
+                "audio_played": False,
+                "tts_error": "",
+            }
+        if not self._tts_configured():
+            return {
+                "tts_ok": False,
+                "clip_id": "",
+                "clip_url": "",
+                "content_type": "",
+                "audio_played": False,
+                "tts_error": "未配置 HA TTS 引擎",
+            }
+        tts_res = self._ha_client.synthesize_tts(reply_text, language=language)
+        if cancel_check is not None and cancel_check():
+            return {
+                "tts_ok": False,
+                "clip_id": "",
+                "clip_url": "",
+                "content_type": "",
+                "audio_played": False,
+                "tts_error": "",
+                "cancelled": True,
+            }
+        if not tts_res.ok or not tts_res.audio_bytes:
+            return {
+                "tts_ok": False,
+                "clip_id": "",
+                "clip_url": "",
+                "content_type": tts_res.content_type,
+                "audio_played": False,
+                "tts_error": tts_res.error or "TTS 合成失败",
+            }
+        norm_bytes, norm_ct, norm_ext = normalize_tts_audio(
+            tts_res.audio_bytes,
+            tts_res.content_type,
+            tts_res.ext,
+        )
+        clip_id = ""
+        clip_url = ""
+        tts_error = ""
+        try:
+            clip_id = self._cache.put(norm_bytes, norm_ct, norm_ext)
+            clip_url = f"/api/desk/voice/clips/{clip_id}"
+        except ValueError as exc:
+            tts_error = str(exc)
+
+        audio_played = False
+        if eff_playback == "mac" and (cancel_check is None or not cancel_check()):
+            self._stop_external_playback()
+            audio_played = bool(self._player.play(norm_bytes, norm_ext))
+
+        return {
+            "tts_ok": bool(clip_id or audio_played),
+            "clip_id": clip_id,
+            "clip_url": clip_url,
+            "content_type": norm_ct,
+            "audio_played": audio_played,
+            "tts_error": tts_error,
+        }
+
+    def ask_ha_text(
+        self,
+        text: str,
+        *,
+        language: str | None = None,
+        playback: str = "off",
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        clean_text = str(text or "").strip()
+        eff_playback = _normalize_playback(playback, default="off")
+        now_str = time.strftime("%H:%M:%S")
+        if not clean_text:
+            return {
+                "ok": False,
+                "query": "",
+                "reply": "",
+                "error": "输入文本为空",
+                "playback": eff_playback,
+                "tts_ok": False,
+                "content_type": "",
+                "clip_id": "",
+                "clip_url": "",
+                "audio_played": False,
+                "tts_error": "",
+                "updated_at": now_str,
+            }
+        if not self._ha_client.is_configured():
+            return {
+                "ok": False,
+                "query": clean_text,
+                "reply": "",
+                "error": "Home Assistant API 未配置",
+                "playback": eff_playback,
+                "tts_ok": False,
+                "content_type": "",
+                "clip_id": "",
+                "clip_url": "",
+                "audio_played": False,
+                "tts_error": "",
+                "updated_at": now_str,
+            }
+
+        assist_res = self._ha_client.ask_assist(clean_text, language=language)
+        if cancel_check is not None and cancel_check():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "query": clean_text,
+                "reply": "",
+                "error": "已取消",
+                "playback": eff_playback,
+                "tts_ok": False,
+                "content_type": "",
+                "clip_id": "",
+                "clip_url": "",
+                "audio_played": False,
+                "tts_error": "",
+                "updated_at": time.strftime("%H:%M:%S"),
+            }
+        if not assist_res.ok:
+            return {
+                "ok": False,
+                "query": clean_text,
+                "reply": "",
+                "error": assist_res.error or "HA Assist 请求失败",
+                "playback": eff_playback,
+                "tts_ok": False,
+                "content_type": "",
+                "clip_id": "",
+                "clip_url": "",
+                "audio_played": False,
+                "tts_error": "",
+                "updated_at": time.strftime("%H:%M:%S"),
+            }
+
+        tts_info = self._synthesize_for_playback(
+            assist_res.reply,
+            playback=eff_playback,
+            language=language,
+            cancel_check=cancel_check,
+        )
+        if tts_info.get("cancelled"):
+            return {
+                "ok": False,
+                "cancelled": True,
+                "query": clean_text,
+                "reply": assist_res.reply,
+                "error": "已取消",
+                "playback": eff_playback,
+                "tts_ok": False,
+                "content_type": "",
+                "clip_id": "",
+                "clip_url": "",
+                "audio_played": False,
+                "tts_error": "",
+                "updated_at": time.strftime("%H:%M:%S"),
+            }
+        return {
+            "ok": True,
+            "query": clean_text,
+            "reply": assist_res.reply,
+            "error": "",
+            "playback": eff_playback,
+            "tts_ok": bool(tts_info["tts_ok"]),
+            "content_type": str(tts_info["content_type"]),
+            "clip_id": str(tts_info["clip_id"]),
+            "clip_url": str(tts_info["clip_url"]),
+            "audio_played": bool(tts_info["audio_played"]),
+            "tts_error": str(tts_info["tts_error"]),
+            "updated_at": time.strftime("%H:%M:%S"),
+        }
+
+    def transcribe_audio(
+        self,
+        raw_bytes: bytes,
+        *,
+        content_type: str = "",
+        language: str | None = None,
+        prefer_orca_asr: bool = True,
+    ) -> dict[str, Any]:
+        wav_bytes, info, prep_err = self._prepare_wav_for_stt(raw_bytes, content_type=content_type)
+        dur = round(float(info.get("duration_sec") or 0.0), 3)
+        peak = int(info.get("peak") or 0)
+        if prep_err or wav_bytes is None:
+            return {
+                "ok": False,
+                "text": "",
+                "error": prep_err or "音频处理失败",
+                "source": "",
+                "duration_sec": dur,
+                "peak": peak,
+            }
+
+        if prefer_orca_asr and self._orca_asr_configured():
+            eff_lang = (language or self.desk_cfg.orca_asr_language or "zh").strip()
+            res = self._openai_transcribe_fn(
+                wav_bytes,
+                url=self.desk_cfg.orca_asr_url,
+                model=self.desk_cfg.orca_asr_model or "asr",
+                language=eff_lang,
+                api_key=self.desk_cfg.orca_asr_api_key or "",
+                timeout_sec=float(self.desk_cfg.orca_asr_timeout_sec or 30.0),
+            )
+            txt = str((res or {}).get("text") or "").strip()
+            ok = bool((res or {}).get("ok") and txt)
+            return {
+                "ok": ok,
+                "text": txt,
+                "error": "" if ok else str((res or {}).get("error") or "未识别到有效文字"),
+                "source": "orca_asr",
+                "duration_sec": dur,
+                "peak": peak,
+            }
+
+        if not self._ha_client.is_configured():
+            return {
+                "ok": False,
+                "text": "",
+                "error": "Home Assistant API 未配置",
+                "source": "",
+                "duration_sec": dur,
+                "peak": peak,
+            }
+        stt_res = self._ha_client.transcribe_stt(wav_bytes, language=language)
+        ok = bool(stt_res.ok and stt_res.text)
+        return {
+            "ok": ok,
+            "text": stt_res.text,
+            "error": "" if ok else (stt_res.error or "未识别到有效文字"),
+            "source": "ha_stt",
+            "duration_sec": dur,
+            "peak": peak,
+        }
+
+    def ask_ha_audio(
+        self,
+        raw_bytes: bytes,
+        *,
+        content_type: str = "",
+        language: str | None = None,
+        playback: str = "ipad",
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        eff_playback = _normalize_playback(playback, default="ipad")
+        stt = self.transcribe_audio(
+            raw_bytes,
+            content_type=content_type,
+            language=language,
+            prefer_orca_asr=False,
+        )
+        if not stt["ok"]:
+            return {
+                "ok": False,
+                "stt_text": "",
+                "query": "",
+                "reply": "",
+                "error": stt["error"],
+                "playback": eff_playback,
+                "tts_ok": False,
+                "content_type": "",
+                "clip_id": "",
+                "clip_url": "",
+                "audio_played": False,
+                "tts_error": "",
+                "duration_sec": stt["duration_sec"],
+                "updated_at": time.strftime("%H:%M:%S"),
+            }
+        if cancel_check is not None and cancel_check():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "stt_text": stt["text"],
+                "query": stt["text"],
+                "reply": "",
+                "error": "已取消",
+                "playback": eff_playback,
+                "tts_ok": False,
+                "content_type": "",
+                "clip_id": "",
+                "clip_url": "",
+                "audio_played": False,
+                "tts_error": "",
+                "duration_sec": stt["duration_sec"],
+                "updated_at": time.strftime("%H:%M:%S"),
+            }
+        result = self.ask_ha_text(
+            stt["text"],
+            language=language,
+            playback=eff_playback,
+            cancel_check=cancel_check,
+        )
+        result["stt_text"] = stt["text"]
+        result["duration_sec"] = stt["duration_sec"]
+        return result
+
+    def get_clip(self, clip_id: str) -> tuple[bytes, str, str] | None:
+        clean = str(clip_id or "").strip()
+        if not _CLIP_ID_RE.fullmatch(clean):
+            return None
+        return self._cache.get(clean)
+
+    def stop_playback(self) -> dict[str, Any]:
+        local_was_playing = self._player.is_playing()
+        self._player.stop()
+        ext_stopped = self._stop_external_playback()
+        return {"ok": True, "stopped": bool(local_was_playing or ext_stopped)}
+
+    def _update_job(self, job_id: str, **updates: Any) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job.update(updates)
+            job["updated_at"] = time.strftime("%H:%M:%S")
+            if updates.get("state") in ("done", "error", "cancelled") and self._active_job_id == job_id:
+                self._active_job_id = ""
+
+    def start_mac_mic(
+        self,
+        *,
+        target: str = "ha",
+        playback: str = "ipad",
+        language: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        clean_target = str(target or "").strip().lower()
+        if clean_target not in VALID_MAC_TARGETS:
+            return 400, {"ok": False, "error": "Invalid target"}
+        eff_playback = "off" if clean_target == "orca" else _normalize_playback(playback, default="ipad")
+
+        if self._is_external_mic_busy():
+            return 409, {"ok": False, "error": "Mac 麦克风正被 Stream Deck 语音占用，请稍候"}
+
+        if clean_target == "ha" and not self._ha_client.is_configured():
+            return 503, {"ok": False, "error": "Home Assistant API 未配置"}
+        if clean_target == "orca" and not self._orca_asr_configured() and not self._ha_client.is_configured():
+            return 503, {"ok": False, "error": "ASR 服务与 Home Assistant API 均未配置"}
+
+        with self._lock:
+            active_id = self._active_job_id
+            active_state = self._jobs.get(active_id, {}).get("state") if active_id else ""
+            if (active_id and active_state in ("recording", "processing")) or self._recorder.is_recording():
+                return 409, {"ok": False, "error": "Mac 麦克风正在录音或处理中，请稍候"}
+            self._job_counter += 1
+            job_id = f"djob_{self._job_counter}_{secrets.token_hex(3)}"
+            job = {
+                "job_id": job_id,
+                "target": clean_target,
+                "playback": eff_playback,
+                "state": "recording",
+                "level": 0,
+                "elapsed_ms": 0,
+                "speech_detected": False,
+                "text": "",
+                "query": "",
+                "reply": "",
+                "clip_id": "",
+                "clip_url": "",
+                "content_type": "",
+                "tts_ok": False,
+                "tts_error": "",
+                "audio_played": False,
+                "error": "",
+                "updated_at": time.strftime("%H:%M:%S"),
+            }
+            self._jobs[job_id] = job
+            while len(self._jobs) > MAX_JOBS_KEPT:
+                evicted_id, _ = self._jobs.popitem(last=False)
+                self._cancelled_jobs.discard(evicted_id)
+            self._active_job_id = job_id
+
+        # Stop any active Mac playback before opening the mic to avoid speaker tail pickup.
+        self._player.stop()
+        self._stop_external_playback()
+
+        def _on_progress(target_id: str, level: int, elapsed_ms: int, speech_detected: bool) -> None:
+            with self._lock:
+                cur = self._jobs.get(target_id)
+                if cur is None or cur.get("state") != "recording":
+                    return
+                cur["level"] = int(level)
+                cur["elapsed_ms"] = int(elapsed_ms)
+                cur["speech_detected"] = bool(speech_detected)
+
+        def _on_complete(
+            target_id: str,
+            wav_bytes: bytes | None,
+            err: str | None,
+            cancelled: bool,
+        ) -> None:
+            if cancelled or self._is_job_cancelled(target_id):
+                self._update_job(target_id, state="cancelled", level=0, error="")
+                return
+            if err or not wav_bytes:
+                self._update_job(
+                    target_id,
+                    state="error",
+                    level=0,
+                    error=err or "未录到有效音频",
+                )
+                return
+            self._update_job(target_id, state="processing", level=0)
+            if clean_target == "orca":
+                stt_res = self.transcribe_audio(
+                    wav_bytes,
+                    content_type="audio/wav",
+                    language=language or self.desk_cfg.orca_asr_language,
+                    prefer_orca_asr=True,
+                )
+                if self._is_job_cancelled(target_id):
+                    self._update_job(target_id, state="cancelled", level=0, error="")
+                    return
+                if not stt_res["ok"]:
+                    self._update_job(target_id, state="error", error=stt_res["error"])
+                    return
+                self._update_job(target_id, state="done", text=stt_res["text"], error="")
+                return
+
+            ha_res = self.ask_ha_audio(
+                wav_bytes,
+                content_type="audio/wav",
+                language=language or self.voice_cfg.language,
+                playback=eff_playback,
+                cancel_check=lambda: self._is_job_cancelled(target_id),
+            )
+            if ha_res.get("cancelled") or self._is_job_cancelled(target_id):
+                self._update_job(target_id, state="cancelled", level=0, error="")
+                return
+            if not ha_res["ok"]:
+                self._update_job(
+                    target_id,
+                    state="error",
+                    text=str(ha_res.get("stt_text") or ""),
+                    query=str(ha_res.get("query") or ""),
+                    error=str(ha_res.get("error") or "HA 请求失败"),
+                )
+                return
+            self._update_job(
+                target_id,
+                state="done",
+                text=str(ha_res.get("stt_text") or ""),
+                query=str(ha_res.get("query") or ""),
+                reply=str(ha_res.get("reply") or ""),
+                clip_id=str(ha_res.get("clip_id") or ""),
+                clip_url=str(ha_res.get("clip_url") or ""),
+                content_type=str(ha_res.get("content_type") or ""),
+                tts_ok=bool(ha_res.get("tts_ok")),
+                tts_error=str(ha_res.get("tts_error") or ""),
+                audio_played=bool(ha_res.get("audio_played")),
+                error="",
+            )
+
+        started = self._recorder.start(
+            job_id,
+            max_record_sec=float(self.voice_cfg.max_record_sec or 20.0),
+            vad_enabled=bool(self.voice_cfg.vad_enabled),
+            vad_silence_ms=int(self.voice_cfg.vad_silence_ms or 1400),
+            vad_initial_timeout_ms=int(self.voice_cfg.vad_initial_timeout_ms or 8000),
+            mic_device=self.voice_cfg.mic_device,
+            on_progress=_on_progress,
+            on_complete=_on_complete,
+        )
+        if not started:
+            self._update_job(job_id, state="error", error="Mac 麦克风启动失败（设备忙）")
+            return 409, {"ok": False, "error": "Mac 麦克风启动失败（设备忙）"}
+        return 200, {"ok": True, "job_id": job_id, "job": self._copy_job(job_id)}
+
+    def stop_mac_mic(self, *, job_id: str = "", cancel: bool = False) -> dict[str, Any]:
+        with self._lock:
+            target_id = str(job_id or "").strip() or self._active_job_id
+            if cancel and target_id:
+                self._cancelled_jobs.add(target_id)
+                cur = self._jobs.get(target_id)
+                if cur is not None:
+                    cur["state"] = "cancelled"
+                    cur["level"] = 0
+                    cur["updated_at"] = time.strftime("%H:%M:%S")
+                if self._active_job_id == target_id:
+                    self._active_job_id = ""
+        if cancel:
+            self._recorder.cancel()
+            return {"ok": True, "action": "cancelled", "job_id": target_id}
+        stopped = self._recorder.stop()
+        return {
+            "ok": True,
+            "action": "stopping" if stopped else "idle",
+            "job_id": target_id,
+        }
+
+    def _copy_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return dict(job) if job is not None else None
+
+    def get_mac_job(self, job_id: str) -> tuple[int, dict[str, Any]]:
+        clean = str(job_id or "").strip()
+        if not _JOB_ID_RE.fullmatch(clean):
+            return 400, {"ok": False, "error": "Invalid job_id"}
+        snap = self._copy_job(clean)
+        if snap is None:
+            return 404, {"ok": False, "error": "Job not found"}
+        return 200, {"ok": True, "job": snap}
+
+    def stop_all(self) -> None:
+        self.stop_mac_mic(cancel=True)
+        self._player.stop()
+
+    def save_mic_test_report(
+        self,
+        report: str,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Store the latest manual /desk/mic-test report in memory without writing logs."""
+        clean = str(report or "").strip()[:MAX_MIC_REPORT_CHARS]
+        received_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            self._mic_report_seq += 1
+            seq = self._mic_report_seq
+            self._mic_report = {
+                "seq": seq,
+                "received_at": received_at,
+                "report": clean,
+                "meta": dict(meta or {}),
+            }
+        return {
+            "ok": True,
+            "seq": seq,
+            "received_at": received_at,
+            "chars": len(clean),
+        }
+
+    def get_mic_test_report(self) -> dict[str, Any]:
+        """Return the latest in-memory /desk/mic-test report."""
+        with self._lock:
+            rec = dict(self._mic_report) if self._mic_report is not None else None
+        if rec is None:
+            return {
+                "ok": True,
+                "has_report": False,
+                "seq": 0,
+                "received_at": "",
+                "report": "",
+                "meta": {},
+            }
+        return {"ok": True, "has_report": True, **rec}
+
+    def shutdown(self) -> None:
+        self.stop_all()
+        try:
+            self._recorder.shutdown(timeout=2.0)
+        except Exception:
+            pass
+        if self._owns_ha_client and hasattr(self._ha_client, "close"):
+            try:
+                self._ha_client.close()
+            except Exception:
+                pass

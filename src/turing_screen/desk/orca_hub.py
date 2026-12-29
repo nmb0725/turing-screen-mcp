@@ -1,0 +1,902 @@
+"""On-demand Orca conversation hub and Local Suggest client (zero background polling)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import quote
+
+import httpx
+
+from ..renderer.config import DeskConsoleConfig
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _scrub_secret(msg: str, secret: str) -> str:
+    if secret and secret in msg:
+        return msg.replace(secret, "<REDACTED>")
+    return msg
+
+
+def transcribe_openai_wav(
+    wav_bytes: bytes,
+    *,
+    url: str,
+    model: str = "asr",
+    language: str = "zh",
+    api_key: str = "",
+    timeout_sec: float = 30.0,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Send WAV bytes to an OpenAI-compatible `/audio/transcriptions` endpoint."""
+    base = (url or "").strip().rstrip("/")
+    if not base:
+        return {"ok": False, "text": "", "error": "ASR URL 未配置"}
+    if not wav_bytes:
+        return {"ok": False, "text": "", "error": "音频内容为空"}
+
+    endpoint = base if base.endswith("/audio/transcriptions") else f"{base}/audio/transcriptions"
+    fields: dict[str, str] = {"model": (model or "asr").strip() or "asr"}
+    eff_lang = (language or "").strip()
+    if eff_lang:
+        fields["language"] = eff_lang
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    owns_client = client is None
+    http = client or httpx.Client(timeout=max(5.0, float(timeout_sec)), trust_env=False)
+    try:
+        resp = http.post(
+            endpoint,
+            headers=headers,
+            data=fields,
+            files={"file": ("voice.wav", wav_bytes, "audio/wav")},
+            timeout=max(5.0, float(timeout_sec)),
+        )
+        if resp.status_code >= 400:
+            detail = _scrub_secret(resp.text[:240], api_key)
+            return {"ok": False, "text": "", "error": f"ASR HTTP {resp.status_code}: {detail}"}
+        data = resp.json()
+        text = str((data or {}).get("text") or "").strip() if isinstance(data, dict) else ""
+        if not text:
+            return {"ok": False, "text": "", "error": "未识别到有效文字"}
+        return {"ok": True, "text": text, "error": ""}
+    except Exception as exc:
+        return {"ok": False, "text": "", "error": _scrub_secret(str(exc), api_key)}
+    finally:
+        if owns_client:
+            try:
+                http.close()
+            except Exception:
+                pass
+
+
+class LocalSuggestClient:
+    """Thread-safe on-demand TTL client for local.local-suggest (no background thread)."""
+
+    def __init__(
+        self,
+        *,
+        plugin_key: str = "local.local-suggest",
+        ttl_sec: float = 3.0,
+        runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
+        clock_fn: Callable[[], float] = time.time,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.plugin_key = plugin_key or "local.local-suggest"
+        self.ttl_sec = max(1.0, float(ttl_sec))
+        self._runner = runner or self._default_runner
+        self._clock_fn = clock_fn
+        self._logger = logger or _LOGGER
+        self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
+        self._seq = 1
+        self._last_ts = 0.0
+        self._ever_polled = False
+        self._state: dict[str, Any] = self._offline_payload("等待连接 Local Suggest...")
+
+    @staticmethod
+    def _offline_payload(error: str = "") -> dict[str, Any]:
+        return {
+            "available": False,
+            "status": "idle",
+            "model": "",
+            "suggestions": [],
+            "quickPrompts": [],
+            "notice": "",
+            "workspaceName": "",
+            "branch": "",
+            "dirtyTotal": 0,
+            "workspaceKey": "",
+            "activeSessionId": "",
+            "sessions": [],
+            "contextPercent": None,
+            "contextLabel": "",
+            "contextAction": None,
+            "error": error,
+        }
+
+    @staticmethod
+    def _default_runner(cmd: list[str], timeout_sec: float) -> tuple[int, str, str]:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+
+    def _call(
+        self,
+        method: str,
+        data: dict[str, Any] | None = None,
+        *,
+        timeout_ms: int = 5000,
+    ) -> tuple[bool, Any, str]:
+        orca_bin = os.environ.get("ORCA_CLI_COMMAND") or "orca"
+        cmd = [
+            orca_bin,
+            "plugin",
+            "dev",
+            "request",
+            self.plugin_key,
+            method,
+            "--json",
+            "--timeout-ms",
+            str(timeout_ms),
+        ]
+        if data is not None:
+            cmd.extend(["--data", json.dumps(data, ensure_ascii=False)])
+        try:
+            rc, stdout, stderr = self._runner(cmd, (timeout_ms / 1000.0) + 3.0)
+        except Exception as exc:
+            return False, None, f"orca CLI 调用失败: {exc}"
+        if rc != 0:
+            msg = (stderr or stdout or f"exit {rc}").strip().splitlines()[0][:160]
+            return False, None, msg
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError:
+            return False, None, "Local Suggest 返回非 JSON"
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            err = str((parsed or {}).get("error") or "Local Suggest 请求失败")
+            return False, None, err
+        result_wrap = parsed.get("result")
+        if isinstance(result_wrap, dict) and "result" in result_wrap:
+            return True, result_wrap["result"], ""
+        return True, result_wrap, ""
+
+    @staticmethod
+    def _normalize_snapshot(raw: Any) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            return LocalSuggestClient._offline_payload("Local Suggest 快照异常")
+        ws = raw.get("workspace") if isinstance(raw.get("workspace"), dict) else {}
+        ctx = raw.get("contextUsage") if isinstance(raw.get("contextUsage"), dict) else {}
+        raw_sugg = raw.get("suggestions") if isinstance(raw.get("suggestions"), list) else []
+        suggestions = [str(s).strip() for s in raw_sugg if isinstance(s, str) and s.strip()][:3]
+        raw_qp = raw.get("quickPrompts") if isinstance(raw.get("quickPrompts"), list) else []
+        quick_prompts = [str(s).strip() for s in raw_qp if isinstance(s, str) and s.strip()][:4]
+        raw_sessions = raw.get("sessions") if isinstance(raw.get("sessions"), list) else []
+        sessions: list[dict[str, Any]] = []
+        for s in raw_sessions[:10]:
+            if not isinstance(s, dict):
+                continue
+            sid = str(s.get("orcaSessionId") or "").strip()
+            if not sid:
+                continue
+            sessions.append(
+                {
+                    "orcaSessionId": sid,
+                    "agent": str(s.get("agent") or ""),
+                    "label": str(s.get("label") or sid[:8]),
+                    "active": bool(s.get("active")),
+                }
+            )
+        pct = ctx.get("usedPercent") if ctx.get("available") else None
+        ctx_pct: float | None = round(float(pct), 1) if isinstance(pct, (int, float)) else None
+        raw_ctx_action = raw.get("contextAction")
+        ctx_action: dict[str, str] | None = None
+        if isinstance(raw_ctx_action, dict):
+            cmd = str(raw_ctx_action.get("command") or "").strip()
+            if cmd:
+                ctx_action = {
+                    "command": cmd,
+                    "label": str(raw_ctx_action.get("label") or "压缩").strip() or "压缩",
+                    "confirmLabel": str(raw_ctx_action.get("confirmLabel") or "确认压缩?").strip() or "确认压缩?",
+                    "agent": str(raw_ctx_action.get("agent") or "").strip(),
+                }
+        return {
+            "available": True,
+            "status": str(raw.get("status") or "idle"),
+            "model": str(raw.get("model") or ""),
+            "suggestions": suggestions,
+            "quickPrompts": quick_prompts,
+            "notice": str(raw.get("notice") or ""),
+            "workspaceName": str(ws.get("workspaceName") or ""),
+            "branch": str(ws.get("branch") or ""),
+            "dirtyTotal": int(ws.get("dirtyTotal") or 0),
+            "workspaceKey": str(raw.get("workspaceKey") or ""),
+            "activeSessionId": str(raw.get("activeSessionId") or ""),
+            "sessions": sessions,
+            "contextPercent": ctx_pct,
+            "contextLabel": str(ctx.get("modelLabel") or ""),
+            "contextAction": ctx_action,
+            "error": "",
+        }
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        snap = dict(self._state)
+        snap["seq"] = self._seq
+        snap["suggestions"] = list(self._state.get("suggestions") or [])
+        snap["quickPrompts"] = list(self._state.get("quickPrompts") or [])
+        snap["sessions"] = [dict(s) for s in (self._state.get("sessions") or [])]
+        return snap
+
+    def _update_state(self, next_state: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            was_avail = bool(self._state.get("available"))
+            now_avail = bool(next_state.get("available"))
+            if self._ever_polled and was_avail != now_avail:
+                self._logger.warning(
+                    "Local Suggest %s%s",
+                    "connected" if now_avail else "disconnected",
+                    "" if now_avail else f": {next_state.get('error', '')}",
+                )
+            changed = (next_state != self._state) or (not self._ever_polled)
+            self._state = next_state
+            self._ever_polled = True
+            self._last_ts = float(self._clock_fn())
+            if changed:
+                self._seq += 1
+            return self._snapshot_locked()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def current_seq(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def health_summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "available": bool(self._state.get("available")),
+                "status": str(self._state.get("status") or "idle"),
+                "suggestions_count": len(self._state.get("suggestions") or []),
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last_ts = 0.0
+            self._ever_polled = False
+            self._state = self._offline_payload("等待连接 Local Suggest...")
+            self._seq += 1
+
+    def poll_once(self) -> dict[str, Any]:
+        with self._fetch_lock:
+            ok, raw, err = self._call("suggest.get", None, timeout_ms=5000)
+            if not ok:
+                return self._update_state(self._offline_payload(err))
+            return self._update_state(self._normalize_snapshot(raw))
+
+    def get_state(
+        self,
+        *,
+        since: str | None = None,
+        force: bool = False,
+    ) -> tuple[int, dict[str, Any] | None]:
+        now = float(self._clock_fn())
+        with self._lock:
+            is_stale = (
+                force
+                or not self._ever_polled
+                or self._last_ts <= 0.0
+                or (now - self._last_ts) >= self.ttl_sec
+            )
+        if is_stale:
+            snap = self.poll_once()
+        else:
+            snap = self.snapshot()
+
+        if not force and since is not None:
+            try:
+                if int(since) >= int(snap["seq"]):
+                    return 304, None
+            except ValueError:
+                pass
+        return 200, snap
+
+    def refresh_predictions(self) -> tuple[int, dict[str, Any]]:
+        with self._fetch_lock:
+            ok, raw, err = self._call("suggest.refresh", None, timeout_ms=20000)
+            if not ok:
+                return 503, {"ok": False, "error": err, "state": self.snapshot()}
+            snap = self._update_state(self._normalize_snapshot(raw))
+            return 200, {"ok": True, "state": snap}
+
+    def select_session(self, session_id: str) -> tuple[int, dict[str, Any]]:
+        clean = (session_id or "").strip()
+        if not clean:
+            return 400, {"ok": False, "error": "orcaSessionId is required"}
+        with self._fetch_lock:
+            ok, raw, err = self._call("suggest.selectSession", {"orcaSessionId": clean}, timeout_ms=8000)
+            if not ok:
+                return 503, {"ok": False, "error": err}
+            if isinstance(raw, dict) and raw.get("ok") is False:
+                return 400, {"ok": False, "error": str(raw.get("message") or "切换会话失败")}
+            snap = self._update_state(self._normalize_snapshot(raw))
+            return 200, {"ok": True, "state": snap}
+
+    def send_text(self, text: str) -> tuple[int, dict[str, Any]]:
+        clean = (text or "").strip()
+        if not clean:
+            return 400, {"ok": False, "error": "内容为空"}
+        snap = self.snapshot()
+        if not snap.get("available") or not snap.get("workspaceKey"):
+            snap = self.poll_once()
+        ws_key = str(snap.get("workspaceKey") or "")
+        if not ws_key:
+            return 503, {
+                "ok": False,
+                "error": snap.get("error") or "未找到当前聚焦工作区",
+            }
+        payload: dict[str, Any] = {
+            "text": clean,
+            "expectedWorkspaceKey": ws_key,
+        }
+        active_sid = str(snap.get("activeSessionId") or "")
+        if active_sid:
+            payload["expectedSessionId"] = active_sid
+        ok, raw, err = self._call("suggest.send", payload, timeout_ms=15000)
+        if not ok:
+            return 503, {"ok": False, "error": err}
+        if isinstance(raw, dict) and raw.get("ok") is False:
+            return 409, {
+                "ok": False,
+                "error": str(raw.get("message") or "发送失败"),
+                "suggest": self.poll_once(),
+            }
+        msg = str((raw or {}).get("message") or "已发送") if isinstance(raw, dict) else "已发送"
+        return 200, {
+            "ok": True,
+            "via": "suggest",
+            "message": msg,
+            "suggest": self.poll_once(),
+        }
+
+    def trigger_context_action(self, command: str | None = None) -> tuple[int, dict[str, Any]]:
+        snap = self.snapshot()
+        if not snap.get("available") or not snap.get("workspaceKey"):
+            snap = self.poll_once()
+        ws_key = str(snap.get("workspaceKey") or "")
+        if not ws_key:
+            return 503, {
+                "ok": False,
+                "error": snap.get("error") or "未找到当前聚焦工作区",
+            }
+        action = snap.get("contextAction") if isinstance(snap.get("contextAction"), dict) else {}
+        cmd = str(command or action.get("command") or "/compact").strip() or "/compact"
+        payload: dict[str, Any] = {
+            "command": cmd,
+            "expectedWorkspaceKey": ws_key,
+        }
+        active_sid = str(snap.get("activeSessionId") or "")
+        if active_sid:
+            payload["expectedSessionId"] = active_sid
+        ok, raw, err = self._call("suggest.contextAction", payload, timeout_ms=15000)
+        if not ok:
+            return 503, {"ok": False, "error": err}
+        if isinstance(raw, dict) and raw.get("ok") is False:
+            return 409, {
+                "ok": False,
+                "error": str(raw.get("message") or "压缩失败"),
+                "suggest": self.poll_once(),
+            }
+        msg = str((raw or {}).get("message") or f"已触发 {cmd}") if isinstance(raw, dict) else f"已触发 {cmd}"
+        return 200, {
+            "ok": True,
+            "via": "suggest_context_action",
+            "command": cmd,
+            "message": msg,
+            "suggest": self.poll_once(),
+        }
+
+
+class DeskOrcaHub:
+    """On-demand Orca conversation manager synced with Local Suggest."""
+
+    _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{6,80}$")
+    _AGENT_BADGES: dict[str, str] = {
+        "antigravity": "AGY",
+        "codex": "Codex",
+        "pi": "Pi",
+        "claude": "Claude",
+        "dsh": "DSH",
+    }
+    _EFFORT_LABELS: dict[str, str] = {
+        "low": "低",
+        "medium": "中",
+        "high": "高",
+        "xhigh": "极高",
+        "max": "Max",
+        "ultra": "Ultra",
+        "persistent": "持续",
+        "default": "默认",
+        "": "默认",
+    }
+    _KNOWN_MODEL_LABELS: dict[str, str] = {
+        "gemini-pro-orchestrator-neon": "Orchestrator (Neon)",
+        "gemini-pro-orchestrator-carbon": "Orchestrator (Carbon)",
+        "gemini-helium": "Helium",
+        "gemini-4-hydrogen": "Hydrogen",
+        "claude-sonnet-5-5": "Claude Sonnet 5.5",
+        "claude-opus-4-6": "Claude Opus 4.6",
+    }
+    _ORCA_DOMAIN_DB = os.path.expanduser("~/Library/Application Support/orca/agent-session-domain.db")
+
+    def __init__(
+        self,
+        cfg: DeskConsoleConfig,
+        *,
+        suggest: LocalSuggestClient | None = None,
+        agent_runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
+        session_options_fn: Callable[[list[str]], dict[str, dict[str, str]]] | None = None,
+        clock_fn: Callable[[], float] = time.time,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self._clock_fn = clock_fn
+        self._logger = logger or _LOGGER
+        self.suggest = suggest or LocalSuggestClient(
+            plugin_key=cfg.orca_suggest_plugin_key,
+            ttl_sec=cfg.orca_suggest_poll_sec,
+            clock_fn=clock_fn,
+            logger=self._logger,
+        )
+        self._agent_runner = agent_runner or LocalSuggestClient._default_runner
+        self._custom_options_fn = session_options_fn is not None
+        self._session_options_fn = session_options_fn or self._read_orca_session_options
+        self._model_catalog_lock = threading.Lock()
+        self._model_catalog_ts = 0.0
+        self._model_catalog: dict[str, str] = {}
+        self._conv_lock = threading.Lock()
+        self._conv_cache_ts = 0.0
+        self._conv_seq = 0
+        self._conv_cache: list[dict[str, Any]] = []
+
+    def is_enabled(self) -> bool:
+        return bool(self.cfg.orca_enabled)
+
+    def start(self) -> None:
+        """No-op: Orca hub fetches strictly on demand with zero background threads."""
+        return None
+
+    def stop(self) -> None:
+        self.suggest.reset()
+
+    def set_enabled(self, enabled: bool, *, active: bool | None = None) -> None:
+        self.cfg.orca_enabled = bool(enabled)
+        is_active = self.cfg.orca_enabled if active is None else bool(active)
+        if not is_active:
+            self.suggest.reset()
+            with self._conv_lock:
+                self._conv_cache_ts = 0.0
+
+    def get_suggest_state(
+        self,
+        *,
+        since: str | None = None,
+        refresh: bool = False,
+    ) -> tuple[int, dict[str, Any] | None]:
+        if not self.cfg.orca_suggest_enabled:
+            return 200, LocalSuggestClient._offline_payload("Suggest 未启用")
+        return self.suggest.get_state(since=since, force=refresh)
+
+    def refresh_suggest(self) -> tuple[int, dict[str, Any]]:
+        if not self.cfg.orca_suggest_enabled:
+            return 503, {"ok": False, "error": "Suggest 未启用"}
+        return self.suggest.refresh_predictions()
+
+    def select_suggest_session(self, session_id: str) -> tuple[int, dict[str, Any]]:
+        if not self.cfg.orca_suggest_enabled:
+            return 503, {"ok": False, "error": "Suggest 未启用"}
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        return self.suggest.select_session(clean_id)
+
+    @staticmethod
+    def _clean_session_id(raw: str) -> str:
+        sid = (raw or "").strip()
+        if sid.startswith("orca_session_id:"):
+            sid = sid[len("orca_session_id:"):].strip()
+        return sid
+
+    def _format_rel_time(self, updated_ms: int) -> str:
+        if not updated_ms or updated_ms <= 0:
+            return ""
+        ts = updated_ms / 1000.0 if updated_ms > 1e11 else float(updated_ms)
+        diff = max(0.0, float(self._clock_fn()) - ts)
+        if diff < 60:
+            return "刚刚"
+        if diff < 3600:
+            return f"{int(diff // 60)}m"
+        if diff < 86400:
+            return f"{int(diff // 3600)}h"
+        if diff < 172800:
+            return "昨天"
+        return time.strftime("%m-%d", time.localtime(ts))
+
+    def _run_orca_json(self, args: list[str], timeout_sec: float) -> tuple[bool, Any, str]:
+        orca_bin = os.environ.get("ORCA_CLI_COMMAND") or "orca"
+        cmd = [orca_bin] + args
+        try:
+            rc, stdout, stderr = self._agent_runner(cmd, timeout_sec)
+        except Exception as exc:
+            return False, None, f"orca CLI 调用失败: {exc}"
+        if rc != 0:
+            msg = (stderr or stdout or f"exit {rc}").strip().splitlines()[0][:160]
+            return False, None, msg
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError:
+            return False, None, "orca CLI 返回非 JSON"
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            return False, None, str((parsed or {}).get("error") or "orca CLI 请求失败")
+        return True, parsed.get("result"), ""
+
+    @classmethod
+    def _parse_model_option(cls, raw_val: Any) -> str:
+        if raw_val is None:
+            return ""
+        text = str(raw_val).strip()
+        if not text:
+            return ""
+        if text.startswith("["):
+            try:
+                arr = json.loads(text)
+                if isinstance(arr, list) and arr:
+                    parts = [str(p).strip() for p in arr if str(p).strip()]
+                    return "/".join(parts)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        return text
+
+    @classmethod
+    def _read_orca_session_options(cls, session_ids: list[str]) -> dict[str, dict[str, str]]:
+        clean_ids = [sid for sid in session_ids if sid]
+        if not clean_ids or not os.path.isfile(cls._ORCA_DOMAIN_DB):
+            return {}
+        out: dict[str, dict[str, str]] = {}
+        con: sqlite3.Connection | None = None
+        try:
+            db_uri = f"file:{quote(cls._ORCA_DOMAIN_DB)}?mode=ro"
+            con = sqlite3.connect(db_uri, uri=True, timeout=1.0)
+            placeholders = ",".join("?" for _ in clean_ids)
+            rows = con.execute(
+                f"SELECT session_id, record_json FROM agent_session_records WHERE session_id IN ({placeholders})",
+                clean_ids,
+            ).fetchall()
+            for sid, record_raw in rows:
+                if not record_raw:
+                    continue
+                try:
+                    rec = json.loads(record_raw)
+                except json.JSONDecodeError:
+                    continue
+                opts = rec.get("options") if isinstance(rec, dict) and isinstance(rec.get("options"), dict) else {}
+                model = cls._parse_model_option(opts.get("model"))
+                effort = str(
+                    opts.get("effort")
+                    or opts.get("reasoningEffort")
+                    or opts.get("thinkingLevel")
+                    or ""
+                ).strip().lower()
+                out[str(sid)] = {"model": model, "effort": effort}
+        except Exception:
+            return {}
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+        return out
+
+    def _get_model_catalog(self) -> dict[str, str]:
+        if self._custom_options_fn:
+            return {}
+        now = float(self._clock_fn())
+        with self._model_catalog_lock:
+            if self._model_catalog_ts > 0.0 and (now - self._model_catalog_ts) < 600.0:
+                return dict(self._model_catalog)
+        ok, result, _err = self._run_orca_json(["agent", "models", "--json"], timeout_sec=5.0)
+        catalog: dict[str, str] = {}
+        if ok and isinstance(result, list):
+            for entry in result:
+                if not isinstance(entry, dict):
+                    continue
+                for m in entry.get("models") or []:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("id") or "").strip()
+                    label = str(m.get("label") or "").strip()
+                    if mid and label:
+                        catalog[mid] = label
+        with self._model_catalog_lock:
+            if catalog or not self._model_catalog:
+                self._model_catalog = catalog
+            self._model_catalog_ts = float(self._clock_fn())
+            return dict(self._model_catalog)
+
+    @classmethod
+    def _format_model_label(cls, raw_model: str, catalog: dict[str, str]) -> str:
+        clean = (raw_model or "").strip()
+        if not clean:
+            return ""
+        if clean in catalog:
+            return catalog[clean]
+        if clean in cls._KNOWN_MODEL_LABELS:
+            return cls._KNOWN_MODEL_LABELS[clean]
+        if "/" in clean:
+            tail = clean.rsplit("/", 1)[-1].strip()
+            if tail in catalog:
+                return catalog[tail]
+            if tail in cls._KNOWN_MODEL_LABELS:
+                return cls._KNOWN_MODEL_LABELS[tail]
+            return tail or clean
+        return clean
+
+    @classmethod
+    def _enrich_model_fields(
+        cls,
+        raw_model: str,
+        raw_effort: str,
+        catalog: dict[str, str],
+    ) -> dict[str, str]:
+        model = (raw_model or "").strip()
+        effort = (raw_effort or "").strip().lower()
+        return {
+            "model": model,
+            "model_label": cls._format_model_label(model, catalog),
+            "effort": effort,
+            "effort_label": cls._EFFORT_LABELS.get(effort, effort),
+        }
+
+    def list_conversations(
+        self,
+        *,
+        limit: int = 8,
+        force: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        clamped = max(1, min(20, int(limit)))
+        now = float(self._clock_fn())
+        with self._conv_lock:
+            if not force and self._conv_cache_ts > 0.0 and (now - self._conv_cache_ts) < 3.0:
+                cached = list(self._conv_cache)
+                seq = self._conv_seq
+                waiting_n = sum(1 for c in cached if c["state"] == "waiting")
+                working_n = sum(1 for c in cached if c["state"] == "working")
+                return 200, {
+                    "ok": True,
+                    "seq": seq,
+                    "conversations": cached[:clamped],
+                    "waiting_count": waiting_n,
+                    "working_count": working_n,
+                }
+
+        ok, result, err = self._run_orca_json(
+            ["agent", "list", "--environment", "local", "--json"],
+            timeout_sec=6.0,
+        )
+        if not ok:
+            return 503, {"ok": False, "error": err, "conversations": []}
+
+        raw_agents = result.get("agents") if isinstance(result, dict) else []
+        sids = [
+            str(item.get("orcaSessionId") or "").strip()
+            for item in (raw_agents or [])
+            if isinstance(item, dict) and str(item.get("orcaSessionId") or "").strip()
+        ]
+        try:
+            opts_map = self._session_options_fn(sids) or {}
+        except Exception:
+            opts_map = {}
+        catalog = self._get_model_catalog()
+
+        items: list[dict[str, Any]] = []
+        for item in raw_agents or []:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("orcaSessionId") or "").strip()
+            if not sid:
+                continue
+            raw_state = str(item.get("state") or item.get("mainAgentState") or "done").lower()
+            if raw_state in ("waiting", "blocked"):
+                st_norm, st_label, rank = "waiting", "待回复", 0
+            elif raw_state == "working":
+                st_norm, st_label, rank = "working", "运行中", 1
+            else:
+                st_norm, st_label, rank = "done", "已完成", 2
+            agent_raw = str(item.get("agent") or "").strip()
+            workspace = str(item.get("workspace") or "").strip()
+            title = str(item.get("title") or "").strip() or workspace or sid[:8]
+            snippet = " ".join(str(item.get("lastAssistantMessage") or "").split())[:120]
+            updated_raw = item.get("updatedAt") or 0
+            try:
+                updated_ms = int(updated_raw)
+            except (TypeError, ValueError):
+                updated_ms = 0
+            sopt = opts_map.get(sid) or {}
+            model_fields = self._enrich_model_fields(
+                str(sopt.get("model") or ""),
+                str(sopt.get("effort") or ""),
+                catalog,
+            )
+            items.append(
+                {
+                    "_rank": rank,
+                    "id": sid,
+                    "kind": str(item.get("kind") or "chat"),
+                    "agent": self._AGENT_BADGES.get(agent_raw.lower(), agent_raw or "Agent"),
+                    "state": st_norm,
+                    "state_label": st_label,
+                    "workspace": workspace or title,
+                    "title": title,
+                    "snippet": snippet,
+                    "updated_at": updated_ms,
+                    "time_label": self._format_rel_time(updated_ms),
+                    **model_fields,
+                }
+            )
+        items.sort(key=lambda x: (x["_rank"], -x["updated_at"]))
+        for entry in items:
+            entry.pop("_rank", None)
+
+        with self._conv_lock:
+            if items != self._conv_cache or self._conv_seq == 0:
+                self._conv_seq += 1
+            self._conv_cache = items
+            self._conv_cache_ts = float(self._clock_fn())
+            seq = self._conv_seq
+
+        waiting_n = sum(1 for c in items if c["state"] == "waiting")
+        working_n = sum(1 for c in items if c["state"] == "working")
+        return 200, {
+            "ok": True,
+            "seq": seq,
+            "conversations": items[:clamped],
+            "waiting_count": waiting_n,
+            "working_count": working_n,
+        }
+
+    def read_conversation(self, session_id: str, *, limit: int = 16) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        clamped = max(1, min(100, int(limit)))
+        ok, result, err = self._run_orca_json(
+            [
+                "agent",
+                "read",
+                f"orca_session_id:{clean_id}",
+                "--environment",
+                "local",
+                "--limit",
+                str(clamped),
+                "--json",
+            ],
+            timeout_sec=8.0,
+        )
+        if not ok:
+            return 503, {"ok": False, "error": err, "messages": []}
+
+        entries = result.get("entries") if isinstance(result, dict) else []
+        messages: list[dict[str, Any]] = []
+        for entry in entries or []:
+            if not isinstance(entry, dict) or entry.get("kind") != "message":
+                continue
+            text = str(entry.get("text") or "").strip()
+            if not text:
+                continue
+            role = "user" if str(entry.get("role") or "").lower() == "user" else "assistant"
+            truncated = len(text) > 2400
+            messages.append(
+                {
+                    "role": role,
+                    "text": text[:2400] + ("…" if truncated else ""),
+                    "truncated": truncated,
+                }
+            )
+        messages = messages[-10:]
+        agent_raw = str((result or {}).get("agent") or "").strip() if isinstance(result, dict) else ""
+        try:
+            sopt = (self._session_options_fn([clean_id]) or {}).get(clean_id) or {}
+        except Exception:
+            sopt = {}
+        model_fields = self._enrich_model_fields(
+            str(sopt.get("model") or ""),
+            str(sopt.get("effort") or ""),
+            self._get_model_catalog(),
+        )
+        return 200, {
+            "ok": True,
+            "id": clean_id,
+            "kind": str((result or {}).get("kind") or "chat") if isinstance(result, dict) else "chat",
+            "agent": self._AGENT_BADGES.get(agent_raw.lower(), agent_raw or "Agent"),
+            "state": str((result or {}).get("state") or "") if isinstance(result, dict) else "",
+            "messages": messages,
+            **model_fields,
+        }
+
+    def compact_conversation(self, session_id: str) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        if self.cfg.orca_suggest_enabled:
+            snap = self.suggest.snapshot()
+            if str(snap.get("activeSessionId") or "") != clean_id:
+                sel_code, sel_res = self.suggest.select_session(clean_id)
+                if sel_code == 200 and isinstance(sel_res.get("state"), dict):
+                    snap = sel_res["state"]
+            ctx_action = snap.get("contextAction")
+            if (
+                snap.get("available")
+                and str(snap.get("activeSessionId") or "") == clean_id
+                and isinstance(ctx_action, dict)
+                and ctx_action.get("command")
+            ):
+                code, res = self.suggest.trigger_context_action(str(ctx_action["command"]))
+                if res.get("ok"):
+                    with self._conv_lock:
+                        self._conv_cache_ts = 0.0
+                return code, res
+        return self.send_conversation_reply(clean_id, "/compact")
+
+    def send_conversation_reply(self, session_id: str, text: str) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        clean_text = (text or "").strip()
+        if not clean_text:
+            return 400, {"ok": False, "error": "回复内容为空"}
+
+        ok, _result, err = self._run_orca_json(
+            [
+                "agent",
+                "send",
+                f"orca_session_id:{clean_id}",
+                "--text",
+                clean_text,
+                "--environment",
+                "local",
+                "--json",
+            ],
+            timeout_sec=15.0,
+        )
+        if ok:
+            with self._conv_lock:
+                self._conv_cache_ts = 0.0
+            return 200, {"ok": True, "via": "agent_send", "message": "已发送至会话", "id": clean_id}
+
+        if self.cfg.orca_suggest_enabled:
+            snap = self.suggest.snapshot()
+            if str(snap.get("activeSessionId") or "") == clean_id:
+                s_code, s_res = self.suggest.send_text(clean_text)
+                if s_res.get("ok"):
+                    with self._conv_lock:
+                        self._conv_cache_ts = 0.0
+                    return s_code, s_res
+
+        return 503, {"ok": False, "error": err or "发送失败"}

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import io
 import logging
+import os
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ from .collectors.streamdeck_recovery import (
     streamdeck_log_needs_reset,
 )
 from .collectors.system import SystemCollector
-from .desk import DeskMonitorCache, DeskOrcaPlugin
+from .desk import DeskOrcaHub, DeskRoomsStore, DeskVoiceBridge
 from .driver import TuringScreen
 from .renderer.config import AppConfig, load_config
 from .renderer.engine import PageRenderer
@@ -197,8 +198,8 @@ class DisplayRuntime:
             if self.enable_ha_voice
             else None
         )
-        self._desk_monitor: DeskMonitorCache | None = (
-            DeskMonitorCache(
+        self._desk_rooms: DeskRoomsStore | None = (
+            DeskRoomsStore(
                 self.config.ha_api,
                 self.config.desk_console,
                 fetch_states_fn=(
@@ -207,17 +208,33 @@ class DisplayRuntime:
                 fetch_camera_fn=(
                     self._ha_collector.fetch_camera_snapshot if self._ha_collector is not None else None
                 ),
+                camera_cache_dir=(
+                    os.path.expanduser("~/.cache/turing-screen/desk_cameras")
+                    if self.enable_ha_api
+                    else None
+                ),
             )
             if self.enable_desk_console
             else None
         )
-        self._desk_orca_plugin: DeskOrcaPlugin | None = (
-            DeskOrcaPlugin(
+        self._desk_orca_hub: DeskOrcaHub | None = (
+            DeskOrcaHub(self.config.desk_console)
+            if self.enable_desk_console
+            else None
+        )
+        self._desk_voice: DeskVoiceBridge | None = (
+            DeskVoiceBridge(
+                self.config.ha_api,
+                self.config.ha_voice,
                 self.config.desk_console,
-                fallback_stt_fn=(
-                    self._ha_voice_service.transcribe_wav
+                external_mic_busy_fn=lambda: bool(
+                    self._ha_voice_service is not None
+                    and self._ha_voice_service.get_status().get("recording")
+                ),
+                on_stop_external_playback=lambda: (
+                    bool(self._ha_voice_service.stop_playback().get("stopped"))
                     if self._ha_voice_service is not None
-                    else None
+                    else False
                 ),
             )
             if self.enable_desk_console
@@ -1995,8 +2012,8 @@ class DisplayRuntime:
                     self._dsh_thread.start()
         if self._sleep_watcher is not None:
             self._sleep_watcher.start()
-        if self._desk_orca_plugin is not None and self.config.desk_console.enabled:
-            self._desk_orca_plugin.start()
+        if self._desk_orca_hub is not None and self.config.desk_console.enabled:
+            self._desk_orca_hub.start()
         self._schedule_streamdeck_recovery(
             min_offset=None,
             initial_delay_sec=3.0,
@@ -2054,14 +2071,19 @@ class DisplayRuntime:
                 self._ha_voice_service.shutdown()
             except Exception:
                 pass
-        if self._desk_orca_plugin is not None:
+        if self._desk_voice is not None:
             try:
-                self._desk_orca_plugin.stop()
+                self._desk_voice.shutdown()
             except Exception:
                 pass
-        if self._desk_monitor is not None:
+        if self._desk_orca_hub is not None:
             try:
-                self._desk_monitor.close()
+                self._desk_orca_hub.stop()
+            except Exception:
+                pass
+        if self._desk_rooms is not None:
+            try:
+                self._desk_rooms.close()
             except Exception:
                 pass
         self.stop_mqtt()
@@ -2910,27 +2932,33 @@ class DisplayRuntime:
         if not enabled and self._ha_voice_service is not None:
             self._ha_voice_service.cancel()
 
-    def get_desk_monitor(self) -> DeskMonitorCache | None:
-        return self._desk_monitor
+    def get_desk_rooms(self) -> DeskRoomsStore | None:
+        return self._desk_rooms
 
-    def get_desk_orca_plugin(self) -> DeskOrcaPlugin | None:
-        return self._desk_orca_plugin
+    def get_desk_orca_hub(self) -> DeskOrcaHub | None:
+        return self._desk_orca_hub
+
+    def get_desk_voice(self) -> DeskVoiceBridge | None:
+        return self._desk_voice
 
     def set_desk_console_enabled(self, enabled: bool) -> None:
-        """Enable or disable /desk live; stops Orca plugin polling when disabled."""
-        self.config.desk_console.enabled = bool(enabled)
-        if self._desk_orca_plugin is not None:
-            if enabled and self.config.desk_console.orca_enabled:
-                self._desk_orca_plugin.set_enabled(True)
-            elif not enabled:
-                self._desk_orca_plugin.suggest.stop_polling()
+        """Enable or disable /desk live; clears Orca caches and stops desk voice when disabled."""
+        desired = bool(enabled)
+        self.config.desk_console.enabled = desired
+        if not desired and self._desk_voice is not None:
+            self._desk_voice.stop_all()
+        if self._desk_orca_hub is not None:
+            self._desk_orca_hub.set_enabled(
+                self.config.desk_console.orca_enabled,
+                active=bool(desired and self.config.desk_console.orca_enabled),
+            )
 
     def set_desk_orca_enabled(self, enabled: bool) -> None:
-        """Hot-toggle the optional Orca remote plugin for /desk."""
+        """Hot-toggle the optional Orca hub for /desk."""
         desired = bool(enabled)
         self.config.desk_console.orca_enabled = desired
-        if self._desk_orca_plugin is not None:
-            self._desk_orca_plugin.set_enabled(
+        if self._desk_orca_hub is not None:
+            self._desk_orca_hub.set_enabled(
                 desired,
                 active=bool(desired and self.config.desk_console.enabled),
             )

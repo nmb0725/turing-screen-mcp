@@ -45,5 +45,8 @@ Issues = "https://github.com/nmb0725/turing-screen-mcp/issues"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"turing_screen.desk" = ["web/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
