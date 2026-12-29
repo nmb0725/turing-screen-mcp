@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pytest
+import usb.core
 from PIL import Image
 
 from turing_screen.discovery import DetectedDevice
-from turing_screen.driver import TuringScreen
+from turing_screen.driver import TuringScreen, UsbDeviceBusyError, recover_usb_display
 from turing_screen.protocol import Command, Orientation, encode_bitmap_header, encode_command
 
 
@@ -418,3 +420,205 @@ def test_to_black_patch_mode_uses_hardware_command_and_strip():
         assert len(fake_serial.writes[0]) == 6
         assert fake_serial.writes[0][5] == Command.DISPLAY_BITMAP
         assert b"".join(fake_serial.writes[1:]) == b"\x00" * (480 * 320 * 2)
+
+
+def test_macos_auto_transport_refuses_serial_fallback_when_usb_busy():
+    fake_usb = _FakeUsbDevice()
+    busy_err = usb.core.USBError("Access denied", errno=13)
+
+    with (
+        patch("turing_screen.driver.sys.platform", "darwin"),
+        patch("turing_screen.driver._get_libusb_backend", return_value=object()),
+        patch("usb.core.find", return_value=fake_usb),
+        patch("usb.util.claim_interface", side_effect=busy_err),
+        patch("usb.util.release_interface") as mock_release,
+        patch("usb.util.dispose_resources") as mock_dispose,
+        patch.object(fake_usb, "attach_kernel_driver") as mock_attach,
+        patch("turing_screen.driver.serial.Serial") as mock_serial,
+    ):
+        screen = TuringScreen(port="auto", transport="auto")
+        with pytest.raises(UsbDeviceBusyError) as exc_info:
+            screen.connect()
+
+    assert isinstance(exc_info.value, RuntimeError)
+    assert "http://127.0.0.1:8765" in str(exc_info.value)
+    mock_serial.assert_not_called()
+    mock_release.assert_not_called()
+    mock_attach.assert_not_called()
+    mock_dispose.assert_called_once_with(fake_usb)
+
+
+def test_macos_auto_transport_falls_back_to_serial_when_pyusb_unavailable():
+    fake_dev = DetectedDevice(
+        port="/dev/cu.usbmodemUSB35INCHIPSV21",
+        vid=0x1A86,
+        pid=0x5722,
+        serial_number="USB35INCHIPSV2",
+        description="UsbMonitor",
+        hwid="USB VID:PID=1A86:5722 SER=USB35INCHIPSV2",
+        is_v2=True,
+    )
+    fake_serial = _FakeSerial()
+
+    with (
+        patch("turing_screen.driver.sys.platform", "darwin"),
+        patch("turing_screen.driver._get_libusb_backend", side_effect=RuntimeError("no libusb")),
+        patch("turing_screen.driver.find_device", return_value=fake_dev),
+        patch("turing_screen.driver.serial.Serial", return_value=fake_serial),
+    ):
+        screen = TuringScreen(port="auto", transport="auto")
+        dev = screen.connect()
+        assert dev.port == "/dev/cu.usbmodemUSB35INCHIPSV21"
+        assert screen._active_transport == "serial"
+        screen.close()
+
+
+def test_initialize_explicitly_sends_invert_off_and_invert_on():
+    fake_dev = DetectedDevice(
+        port="COM4",
+        vid=0x1A86,
+        pid=0x5722,
+        serial_number="USB35INCHIPSV2",
+        description="USB Serial Device",
+        hwid="USB\\VID_1A86&PID_5722\\USB35INCHIPSV2",
+        is_v2=True,
+    )
+    for invert, expected_cmd in ((False, Command.INVERT_OFF), (True, Command.INVERT_ON)):
+        fake_serial = _FakeSerial()
+        with (
+            patch("turing_screen.driver.find_device", return_value=fake_dev),
+            patch("turing_screen.driver.serial.Serial", return_value=fake_serial),
+            patch("turing_screen.driver.time.sleep"),
+        ):
+            screen = TuringScreen(port="COM4", orientation=Orientation.REVERSE_LANDSCAPE)
+            screen.initialize(orientation=Orientation.REVERSE_LANDSCAPE, brightness=25, invert=invert)
+            screen.close()
+        assert encode_command(expected_cmd) in fake_serial.writes
+
+
+def test_initialize_power_on_false_skips_screen_on_and_max_brightness_flash():
+    from turing_screen.protocol import encode_brightness, encode_mirror, encode_orientation
+
+    fake_dev = DetectedDevice(
+        port="COM4",
+        vid=0x1A86,
+        pid=0x5722,
+        serial_number="USB35INCHIPSV2",
+        description="USB Serial Device",
+        hwid="USB\\VID_1A86&PID_5722\\USB35INCHIPSV2",
+        is_v2=True,
+    )
+    fake_serial = _FakeSerial()
+    with (
+        patch("turing_screen.driver.find_device", return_value=fake_dev),
+        patch("turing_screen.driver.serial.Serial", return_value=fake_serial),
+        patch("turing_screen.driver.time.sleep"),
+    ):
+        screen = TuringScreen(port="COM4", orientation=Orientation.REVERSE_LANDSCAPE)
+        screen.initialize(
+            orientation=Orientation.REVERSE_LANDSCAPE,
+            brightness=25,
+            invert=False,
+            power_on=False,
+        )
+        screen.close()
+
+    writes = fake_serial.writes
+    probe_cmd = encode_command(Command.PROBE)
+    zero_brightness = encode_brightness(0)
+    mirror_cmd = encode_mirror(False)
+    invert_off_cmd = encode_command(Command.INVERT_OFF)
+    orient_cmd = encode_orientation(Orientation.REVERSE_LANDSCAPE)
+
+    assert probe_cmd in writes
+    assert zero_brightness in writes
+    assert mirror_cmd in writes
+    assert invert_off_cmd in writes
+    assert orient_cmd in writes
+
+    assert writes.index(probe_cmd) < writes.index(zero_brightness) < writes.index(mirror_cmd)
+    assert writes.index(mirror_cmd) < writes.index(invert_off_cmd) < writes.index(orient_cmd)
+    assert writes[-1] == zero_brightness
+    assert encode_command(Command.SCREEN_ON) not in writes
+    assert encode_brightness(100) not in writes
+    assert encode_brightness(25) not in writes
+
+
+def test_recover_usb_display_resets_drains_and_clears():
+    events: list[tuple[str, object]] = []
+    fake_usb = MagicMock()
+    fake_usb.reset.side_effect = lambda: events.append(("bus_reset", None))
+
+    expected_info = DetectedDevice(
+        port="usb:1A86:5722",
+        vid=0x1A86,
+        pid=0x5722,
+        serial_number="USB35INCHIPSV2",
+        description="UsbMonitor (USB Bulk)",
+        hwid="USB VID:PID=1A86:5722 EP=0x03",
+        is_v2=True,
+    )
+
+    instances: list[MagicMock] = []
+
+    def _make_screen(**kwargs):
+        assert kwargs.get("transport") == "usb"
+        assert kwargs.get("to_black_patch") is False
+        inst = MagicMock()
+        idx = len(instances)
+        if idx == 0:
+            inst.connect.side_effect = lambda: (events.append(("connect_drain", None)), expected_info)[1]
+            inst._write_all.side_effect = lambda data: events.append(("drain_bytes", len(data)))
+            inst.reset.side_effect = lambda: events.append(("mcu_reset", Command.RESET))
+            inst.close.side_effect = lambda: events.append(("close_drain", None))
+        else:
+            inst.initialize.side_effect = lambda **ikw: (events.append(("initialize", ikw)), expected_info)[1]
+            inst.to_black.side_effect = lambda: events.append(("to_black", None))
+            inst.close.side_effect = lambda: events.append(("close_init", None))
+        instances.append(inst)
+        return inst
+
+    with (
+        patch("turing_screen.driver._get_libusb_backend", return_value=object()),
+        patch("usb.core.find", return_value=fake_usb),
+        patch("usb.util.dispose_resources") as mock_dispose,
+        patch("turing_screen.driver.TuringScreen", side_effect=_make_screen),
+        patch("turing_screen.driver.time.sleep"),
+    ):
+        info = recover_usb_display(
+            orientation=Orientation.REVERSE_LANDSCAPE,
+            brightness=25,
+            invert=False,
+        )
+
+    assert info == expected_info
+    assert events == [
+        ("bus_reset", None),
+        ("connect_drain", None),
+        ("drain_bytes", 480 * 320 * 2),
+        ("mcu_reset", Command.RESET),
+        ("close_drain", None),
+        (
+            "initialize",
+            {
+                "orientation": Orientation.REVERSE_LANDSCAPE,
+                "brightness": 25,
+                "mirror": False,
+                "invert": False,
+            },
+        ),
+        ("to_black", None),
+        ("close_init", None),
+    ]
+    assert mock_dispose.call_count >= 1
+
+    busy_usb = MagicMock()
+    busy_usb.reset.side_effect = usb.core.USBError("Access denied", errno=13)
+    with (
+        patch("turing_screen.driver._get_libusb_backend", return_value=object()),
+        patch("usb.core.find", return_value=busy_usb),
+        patch("usb.util.dispose_resources") as mock_dispose_busy,
+    ):
+        with pytest.raises(UsbDeviceBusyError):
+            recover_usb_display()
+    mock_dispose_busy.assert_called_once_with(busy_usb)

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from contextlib import asynccontextmanager
+import hmac
 import io
+import ipaddress
 import json
 from pathlib import Path
 from typing import Literal
@@ -18,6 +21,27 @@ from .app import DisplayRuntime
 from .mcp_server import LocalRuntimeBackend, create_mcp_server
 from .renderer.config import DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH, update_yaml_config_file
 from .state import CardItem
+from .voice import HaVoiceService
+from .voice.ha_client import MAX_STT_AUDIO_BYTES
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+_TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_private_lan_host(host: str) -> bool:
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_link_local or ip.is_multicast:
+        return False
+    if ip.is_private:
+        return True
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT
 
 try:
     from mcp.server.transport_security import TransportSecuritySettings
@@ -105,7 +129,88 @@ class SettingsRequest(BaseModel):
     dsh_hud_auto_switch: bool | None = None
     dsh_hud_idle_return_sec: int | None = Field(default=None, ge=0, le=3600)
     dsh_hud_bot_mode: Literal["deprioritize", "ignore", "include"] | None = None
+    ha_voice_enabled: bool | None = None
+    ha_voice_mac_play: bool | None = None
+    ha_voice_auto_overlay: bool | None = None
+    ha_voice_allow_lan: bool | None = None
+    ha_voice_reply_duration_sec: int | None = Field(default=None, ge=3, le=120)
     notice_duration_sec: int | None = Field(default=None, ge=1, le=300)
+
+
+class VoiceAskRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    language: str | None = None
+    agent_id: str | None = None
+    play_audio: bool | None = None
+    show_overlay: bool | None = None
+
+
+class VoiceTtsRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    language: str | None = None
+    play_audio: bool | None = None
+    show_overlay: bool | None = None
+
+
+class VoiceStopRequest(BaseModel):
+    submit: bool = False
+
+
+def _require_voice_auth(
+    request: Request,
+    runtime: DisplayRuntime,
+    *,
+    allow_query_token: bool = False,
+) -> None:
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host in _LOOPBACK_HOSTS:
+        return
+    expected = (runtime.config.ha_voice.api_token or "").strip()
+    if expected:
+        auth_header = request.headers.get("authorization", "").strip()
+        provided = ""
+        if auth_header.lower().startswith("bearer "):
+            provided = auth_header[7:].strip()
+        elif allow_query_token:
+            provided = request.query_params.get("token", "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return
+    if runtime.config.ha_voice.allow_lan and _is_private_lan_host(client_host):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="HA voice LAN access requires ha_voice.api_token or ha_voice.allow_lan",
+    )
+
+
+def _is_voice_client_allowed(
+    request: Request,
+    runtime: DisplayRuntime,
+    *,
+    allow_query_token: bool = False,
+) -> bool:
+    try:
+        _require_voice_auth(request, runtime, allow_query_token=allow_query_token)
+        return True
+    except HTTPException:
+        return False
+
+
+def _require_voice_service(
+    runtime: DisplayRuntime,
+    *,
+    require_enabled: bool = True,
+) -> HaVoiceService:
+    svc = runtime.get_ha_voice_service()
+    if svc is None:
+        raise HTTPException(status_code=503, detail="HA voice service unavailable")
+    if require_enabled and not runtime.config.ha_voice.enabled:
+        raise HTTPException(
+            status_code=503,
+            detail="HA voice is disabled (enable ha_voice.enabled in config.yaml or /settings)",
+        )
+    return svc
 
 
 def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
@@ -132,6 +237,11 @@ def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
         "dsh_hud_auto_switch": bool(cfg.dsh_hud.auto_switch),
         "dsh_hud_idle_return_sec": int(round(float(cfg.dsh_hud.idle_return_sec))),
         "dsh_hud_bot_mode": str(cfg.dsh_hud.bot_mode or "deprioritize"),
+        "ha_voice_enabled": bool(cfg.ha_voice.enabled),
+        "ha_voice_mac_play": bool(cfg.ha_voice.mac_play),
+        "ha_voice_auto_overlay": bool(cfg.ha_voice.auto_overlay),
+        "ha_voice_allow_lan": bool(cfg.ha_voice.allow_lan),
+        "ha_voice_reply_duration_sec": int(round(float(cfg.ha_voice.reply_duration_sec))),
         "notice_duration_sec": int(round(float(cfg.notice.duration_sec))),
     }
 
@@ -256,6 +366,26 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
             updates[("dsh_hud", "bot_mode")] = val
             needs_render = True
             needs_wake = True
+    if "ha_voice_enabled" in values:
+        val = bool(values["ha_voice_enabled"])
+        cfg.ha_voice.enabled = val
+        updates[("ha_voice", "enabled")] = val
+    if "ha_voice_mac_play" in values:
+        val = bool(values["ha_voice_mac_play"])
+        cfg.ha_voice.mac_play = val
+        updates[("ha_voice", "mac_play")] = val
+    if "ha_voice_auto_overlay" in values:
+        val = bool(values["ha_voice_auto_overlay"])
+        cfg.ha_voice.auto_overlay = val
+        updates[("ha_voice", "auto_overlay")] = val
+    if "ha_voice_allow_lan" in values:
+        val = bool(values["ha_voice_allow_lan"])
+        cfg.ha_voice.allow_lan = val
+        updates[("ha_voice", "allow_lan")] = val
+    if "ha_voice_reply_duration_sec" in values:
+        val = max(3, min(120, int(values["ha_voice_reply_duration_sec"])))
+        cfg.ha_voice.reply_duration_sec = float(val)
+        updates[("ha_voice", "reply_duration_sec")] = float(val)
     if "notice_duration_sec" in values:
         val = max(1, min(300, int(values["notice_duration_sec"])))
         cfg.notice.duration_sec = float(val)
@@ -280,6 +410,8 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         runtime.set_dsh_hud_enabled(bool(values["dsh_hud_enabled"]))
     if "dsh_hud_bot_mode" in values:
         runtime.set_dsh_bot_mode(str(values["dsh_hud_bot_mode"]))
+    if "ha_voice_enabled" in values:
+        runtime.set_ha_voice_enabled(bool(values["ha_voice_enabled"]))
     if "to_black_patch" in values:
         runtime.apply_to_black_patch(bool(values["to_black_patch"]))
     if "brightness" in values:
@@ -1207,6 +1339,75 @@ _SETTINGS_HTML = """<!doctype html>
       </div>
     </div>
 
+    <div class="card accent-cyan">
+      <div class="card-title">HA 语音助手</div>
+
+      <div class="item">
+        <div class="info">
+          <div class="name"><span class="dot" style="background:#38BDF8"></span>启用 HA 语音助手</div>
+          <div class="desc">复用 ha_api 连接 HA 原生 STT/Assist/固定声线 TTS（Stream Deck：/api/sd/voice/toggle）</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-ha_voice_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name">Mac 本机播报</div>
+          <div class="desc">收到 HA TTS 音频后通过 Mac 音箱（afplay）自动播报</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-ha_voice_mac_play" data-enable-by="ha_voice_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name">小屏语音反馈卡片</div>
+          <div class="desc">聆听中、思考中及 HA 回复自动弹出到小屏</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-ha_voice_auto_overlay" data-enable-by="ha_voice_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name">允许局域网语音访问</div>
+          <div class="desc">允许内网 Android / iPad 副屏触发语音与收听播报（配置 api_token 时仍强制鉴权）</div>
+        </div>
+        <div class="controls">
+          <label class="switch">
+            <input type="checkbox" id="opt-ha_voice_allow_lan" data-enable-by="ha_voice_enabled" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="item sub-item">
+        <div class="info">
+          <div class="name">回复卡片停留时长</div>
+          <div class="desc">HA 语音回复卡片在小屏上的显示秒数</div>
+        </div>
+        <div class="controls">
+          <label class="num-field" id="field-ha_voice_reply_duration_sec">
+            <input type="number" id="opt-ha_voice_reply_duration_sec" min="3" max="120" step="1" data-enable-by="ha_voice_enabled" />
+            <span>秒</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
     <div class="action-bar">
       <span class="change-hint" id="change-hint">写入 config.yaml 并实时生效</span>
       <div class="actions">
@@ -1491,8 +1692,11 @@ _KIOSK_HTML = """<!doctype html>
   </div>
   <div id="sleep-mask"></div>
   <div id="conn-banner">连接中...</div>
+  <audio id="voice-audio-el" preload="auto"></audio>
   <div id="hud-bar">
     <div id="hud-panel">
+      <button type="button" class="hud-btn" id="btn-voice-toggle" data-action="voice" style="display:none">HA 语音</button>
+      <button type="button" class="hud-btn" id="btn-voice-audio" data-action="voice-audio" style="display:none">手机播报:关</button>
       <button type="button" class="hud-btn" data-action="camera">门前镜头</button>
       <button type="button" class="hud-btn" data-page="night_clock">极简夜钟</button>
       <button type="button" class="hud-btn" data-url="/api/sd/page/next">切页</button>
@@ -1511,6 +1715,9 @@ _KIOSK_HTML = """<!doctype html>
       var connEl = document.getElementById('conn-banner');
       var hudEl = document.getElementById('hud-bar');
       var hudButtons = hudEl.getElementsByTagName('button');
+      var audioEl = document.getElementById('voice-audio-el');
+      var voiceToggleBtn = document.getElementById('btn-voice-toggle');
+      var voiceAudioBtn = document.getElementById('btn-voice-audio');
 
       function getParam(name) {
         var search = window.location.search || '';
@@ -1544,6 +1751,13 @@ _KIOSK_HTML = """<!doctype html>
       var pollTimer = null;
       var inFlight = false;
       var failCount = 0;
+      var bannerHoldUntil = 0;
+      var voiceToken = getParam('token') || '';
+      var voiceBootstrapped = false;
+      var lastVoiceClipId = '';
+      var voiceAudioOn = false;
+      var voiceState = 'idle';
+      var SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
       function fitImage() {
         var vw = window.innerWidth || document.documentElement.clientWidth || 1024;
@@ -1574,7 +1788,64 @@ _KIOSK_HTML = """<!doctype html>
       }
 
       function hideBanner() {
+        if (Date.now() < bannerHoldUntil) return;
         connEl.style.display = 'none';
+      }
+
+      function setVoiceButtonState(state) {
+        if (!voiceToggleBtn) return;
+        voiceState = state || 'idle';
+        if (voiceState === 'recording') {
+          voiceToggleBtn.textContent = '录音中·点停';
+          voiceToggleBtn.className = 'hud-btn hud-btn-warn';
+        } else if (voiceState === 'transcribing' || voiceState === 'thinking' || voiceState === 'synthesizing') {
+          voiceToggleBtn.textContent = '思考中...';
+          voiceToggleBtn.className = 'hud-btn hud-btn-active';
+        } else if (voiceState === 'playing') {
+          voiceToggleBtn.textContent = '播报中·点停';
+          voiceToggleBtn.className = 'hud-btn hud-btn-active';
+        } else {
+          voiceToggleBtn.textContent = 'HA 语音';
+          voiceToggleBtn.className = 'hud-btn';
+        }
+      }
+
+      function updateVoiceMeta(data) {
+        var enabled = data.voice_enabled === true;
+        if (voiceToggleBtn) voiceToggleBtn.style.display = enabled ? 'inline-block' : 'none';
+        if (voiceAudioBtn) voiceAudioBtn.style.display = enabled ? 'inline-block' : 'none';
+        if (!enabled) {
+          setVoiceButtonState('idle');
+          return;
+        }
+        setVoiceButtonState(typeof data.voice_state === 'string' ? data.voice_state : 'idle');
+        var clipId = typeof data.voice_clip_id === 'string' ? data.voice_clip_id : '';
+        var clipUrl = typeof data.voice_clip_url === 'string' ? data.voice_clip_url : '';
+        if (!voiceBootstrapped) {
+          lastVoiceClipId = clipId;
+          voiceBootstrapped = true;
+          return;
+        }
+        if (!voiceAudioOn) {
+          if (clipId) lastVoiceClipId = clipId;
+          return;
+        }
+        if (clipId && clipId !== lastVoiceClipId && clipUrl && audioEl) {
+          lastVoiceClipId = clipId;
+          var finalUrl = clipUrl;
+          if (voiceToken) {
+            finalUrl += (finalUrl.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(voiceToken);
+          }
+          audioEl.src = finalUrl;
+          try { audioEl.load(); } catch (err) {}
+          var playRet;
+          try {
+            playRet = audioEl.play();
+            if (playRet && typeof playRet.catch === 'function') {
+              playRet.catch(function () {});
+            }
+          } catch (err) {}
+        }
       }
 
       function resetHudTimer() {
@@ -1634,7 +1905,14 @@ _KIOSK_HTML = """<!doctype html>
         if (inFlight) return;
         inFlight = true;
         var xhr = new XMLHttpRequest();
-        xhr.open('GET', '/api/frame/meta?t=' + Date.now(), true);
+        var metaUrl = '/api/frame/meta?t=' + Date.now();
+        if (voiceAudioOn) {
+          metaUrl += '&audio=1';
+          if (voiceToken) {
+            metaUrl += '&token=' + encodeURIComponent(voiceToken);
+          }
+        }
+        xhr.open('GET', metaUrl, true);
         xhr.timeout = 4000;
         xhr.onreadystatechange = function () {
           if (xhr.readyState !== 4) return;
@@ -1651,6 +1929,7 @@ _KIOSK_HTML = """<!doctype html>
             screenOn = data.screen_on !== false;
             sleepEl.style.display = screenOn ? 'none' : 'block';
             setButtonActive(typeof data.active_page_id === 'string' ? data.active_page_id : '');
+            updateVoiceMeta(data);
 
             if (reloadMs > 0 && (Date.now() - bootAt) >= reloadMs && screenOn && !hudVisible) {
               window.location.reload();
@@ -1678,12 +1957,31 @@ _KIOSK_HTML = """<!doctype html>
         xhr.send(null);
       }
 
-      function sendAction(url) {
+      function sendVoiceAudioHeartbeat(onFlag) {
+        var xhr = new XMLHttpRequest();
+        var url = '/api/frame/meta?audio=' + (onFlag ? '1' : '0') + '&t=' + Date.now();
+        if (voiceToken) {
+          url += '&token=' + encodeURIComponent(voiceToken);
+        }
+        xhr.open('GET', url, true);
+        xhr.timeout = 4000;
+        xhr.send(null);
+      }
+
+      function sendAction(url, opts) {
         var xhr = new XMLHttpRequest();
         xhr.open('GET', url + (url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now(), true);
         xhr.timeout = 4000;
+        if (opts && opts.useVoiceAuth && voiceToken) {
+          xhr.setRequestHeader('Authorization', 'Bearer ' + voiceToken);
+        }
         xhr.onreadystatechange = function () {
           if (xhr.readyState !== 4) return;
+          if (opts && opts.onAuthError && (xhr.status === 401 || xhr.status === 403)) {
+            bannerHoldUntil = Date.now() + 3500;
+            showBanner('请在 /settings 开启局域网语音权限');
+            return;
+          }
           if (!inFlight) {
             scheduleNext(80);
           }
@@ -1717,6 +2015,44 @@ _KIOSK_HTML = """<!doctype html>
         var actionUrl = target.getAttribute ? target.getAttribute('data-url') : null;
         var actionType = target.getAttribute ? target.getAttribute('data-action') : null;
         var actionPage = target.getAttribute ? target.getAttribute('data-page') : null;
+        if (actionType === 'voice') {
+          resetHudTimer();
+          if (audioEl && !audioEl.paused) {
+            try { audioEl.pause(); } catch (err) {}
+          }
+          sendAction('/api/sd/voice/toggle', { useVoiceAuth: true, onAuthError: true });
+          return;
+        }
+        if (actionType === 'voice-audio') {
+          resetHudTimer();
+          voiceAudioOn = !voiceAudioOn;
+          if (voiceAudioOn) {
+            if (voiceAudioBtn) {
+              voiceAudioBtn.textContent = '手机播报:开';
+              voiceAudioBtn.className = 'hud-btn hud-btn-active';
+            }
+            sendVoiceAudioHeartbeat(true);
+            if (audioEl) {
+              audioEl.src = SILENT_WAV;
+              try {
+                var unlockRet = audioEl.play();
+                if (unlockRet && typeof unlockRet.catch === 'function') {
+                  unlockRet.catch(function () {});
+                }
+              } catch (err) {}
+            }
+          } else {
+            if (voiceAudioBtn) {
+              voiceAudioBtn.textContent = '手机播报:关';
+              voiceAudioBtn.className = 'hud-btn';
+            }
+            sendVoiceAudioHeartbeat(false);
+            if (audioEl) {
+              try { audioEl.pause(); } catch (err) {}
+            }
+          }
+          return;
+        }
         if (actionType === 'camera') {
           resetHudTimer();
           sendAction('/api/sd/camera/door');
@@ -1835,7 +2171,19 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         return {"ok": True, "settings": settings}
 
     @app.get("/api/frame/meta")
-    def get_frame_meta() -> JSONResponse:
+    def get_frame_meta(request: Request, audio: int | None = None) -> JSONResponse:
+        voice_svc = runtime.get_ha_voice_service()
+        voice_enabled = bool(runtime.config.ha_voice.enabled and voice_svc is not None)
+        voice_state = "idle"
+        voice_clip_id = ""
+        voice_clip_url = ""
+        if voice_enabled and voice_svc is not None:
+            if audio in (0, 1) and _is_voice_client_allowed(request, runtime, allow_query_token=True):
+                voice_svc.note_remote_audio_heartbeat(audio == 1)
+            session = voice_svc.get_status().get("session") or {}
+            voice_state = str(session.get("state") or "idle")
+            voice_clip_id = str(session.get("clip_id") or "")
+            voice_clip_url = str(session.get("clip_url") or "")
         return JSONResponse(
             {
                 "frame_seq": runtime.get_frame_seq(),
@@ -1843,6 +2191,10 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
                 "screen_on": runtime.state.screen_on,
                 "active_page_id": runtime.state.active_page_id,
                 "overlay_active": runtime.state.get_active_overlay() is not None,
+                "voice_enabled": voice_enabled,
+                "voice_state": voice_state,
+                "voice_clip_id": voice_clip_id,
+                "voice_clip_url": voice_clip_url,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -2383,6 +2735,127 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
     @app.get("/api/sd/ai/cycle")
     def sd_ai_cycle(duration_sec: float = 30.0) -> dict[str, object]:
         return runtime.cycle_ai_view(duration_sec=duration_sec)
+
+    # --- Home Assistant Native Voice API (loopback open; LAN requires ha_voice.api_token) ---
+
+    @app.get("/api/voice/status")
+    def api_voice_status(request: Request) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=False)
+        return svc.get_status()
+
+    @app.post("/api/voice/ask")
+    def api_voice_ask(request: Request, req: VoiceAskRequest) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        return svc.ask_text(
+            req.text,
+            language=req.language,
+            agent_id=req.agent_id,
+            play_audio=req.play_audio,
+            show_overlay=req.show_overlay,
+        )
+
+    @app.post("/api/voice/audio")
+    async def api_voice_audio(
+        request: Request,
+        language: str | None = None,
+        agent_id: str | None = None,
+        play_audio: bool | None = None,
+        show_overlay: bool | None = None,
+    ) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        content_type = (request.headers.get("content-type") or "").lower()
+        cl_raw = request.headers.get("content-length")
+        if cl_raw:
+            try:
+                if int(cl_raw) > MAX_STT_AUDIO_BYTES + 65536 and "multipart/form-data" in content_type:
+                    raise HTTPException(status_code=413, detail="Audio payload exceeds size limit")
+                if int(cl_raw) > MAX_STT_AUDIO_BYTES and "multipart/form-data" not in content_type:
+                    raise HTTPException(status_code=413, detail="Audio payload exceeds size limit")
+            except ValueError:
+                pass
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            upload = form.get("file")
+            if upload is None or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Missing multipart 'file' field")
+            raw = await upload.read(MAX_STT_AUDIO_BYTES + 1)
+        else:
+            raw = await request.body()
+
+        if len(raw) > MAX_STT_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="Audio payload exceeds size limit")
+        if not raw:
+            raise HTTPException(status_code=400, detail="Audio payload is empty")
+
+        return await asyncio.to_thread(
+            svc.process_audio,
+            raw,
+            language=language,
+            agent_id=agent_id,
+            play_audio=play_audio,
+            show_overlay=show_overlay,
+        )
+
+    @app.post("/api/voice/tts")
+    def api_voice_tts(request: Request, req: VoiceTtsRequest) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        return svc.speak_text(
+            req.text,
+            language=req.language,
+            play_audio=req.play_audio,
+            show_overlay=req.show_overlay,
+        )
+
+    @app.get("/api/voice/clips/{clip_id}")
+    def api_voice_clip(request: Request, clip_id: str) -> Response:
+        _require_voice_auth(request, runtime, allow_query_token=True)
+        svc = _require_voice_service(runtime, require_enabled=False)
+        found = svc.get_clip(clip_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="Audio clip not found")
+        audio_bytes, content_type, _ext = found
+        return Response(
+            content=audio_bytes,
+            media_type=content_type,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/voice/stop")
+    def api_voice_stop(request: Request, req: VoiceStopRequest | None = None) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        if req is not None and req.submit:
+            return svc.stop_mic()
+        return svc.cancel()
+
+    @app.get("/api/sd/voice/toggle")
+    def sd_voice_toggle(request: Request) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        return svc.toggle_mic()
+
+    @app.get("/api/sd/voice/start")
+    def sd_voice_start(request: Request) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        return svc.start_mic()
+
+    @app.get("/api/sd/voice/stop")
+    def sd_voice_stop(request: Request) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        return svc.stop_mic()
+
+    @app.get("/api/sd/voice/cancel")
+    def sd_voice_cancel(request: Request) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        return svc.cancel()
 
     # Mount Streamable HTTP MCP server at /mcp (aligned with Stream Deck MCP http://127.0.0.1:29001/mcp)
     app.mount("/", mcp_subapp)

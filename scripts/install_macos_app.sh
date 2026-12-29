@@ -131,6 +131,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Turing Screen 需要访问麦克风以通过 Stream Deck 触发 Home Assistant 语音交互。</string>
   <key>TuringRepoPath</key>
   <string>${REPO_ROOT}</string>
   <key>TuringBindHost</key>

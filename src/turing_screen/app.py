@@ -51,6 +51,7 @@ from .state import (
     MediaPlaybackState,
     NoticeOverlay,
 )
+from .voice import HaVoiceService
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +71,7 @@ class DisplayRuntime:
         enable_ai_hud: bool = True,
         enable_codex_hud: bool = True,
         enable_dsh_hud: bool = True,
+        enable_ha_voice: bool = True,
         enable_sleep_sync: bool | None = None,
         reconnect_interval_sec: float = 5.0,
     ) -> None:
@@ -83,6 +85,7 @@ class DisplayRuntime:
         self.enable_ai_hud = enable_ai_hud
         self.enable_codex_hud = enable_codex_hud
         self.enable_dsh_hud = enable_dsh_hud
+        self.enable_ha_voice = enable_ha_voice
         self.enable_sleep_sync = bool(enable_hardware) if enable_sleep_sync is None else bool(enable_sleep_sync)
         self.reconnect_interval_sec = max(1.0, float(reconnect_interval_sec))
 
@@ -181,8 +184,23 @@ class DisplayRuntime:
             if (self.enable_dsh_hud and self.config.dsh_hud.enabled)
             else None
         )
+        self._ha_voice_service: HaVoiceService | None = (
+            HaVoiceService(
+                self.config.ha_api,
+                self.config.ha_voice,
+                on_overlay_update=self.show_voice_notice,
+                on_overlay_clear=self.clear_voice_notice,
+            )
+            if self.enable_ha_voice
+            else None
+        )
         self._host_sleeping: bool = False
         self._power_before_host_sleep: bool | None = None
+        self._dark_sync_deadline: float = 0.0
+        self._dark_sync_fast_until: float = 0.0
+        self.dark_sync_timeout_sec: float = 180.0
+        self.dark_sync_fast_window_sec: float = 30.0
+        self.dark_sync_fast_interval_sec: float = 1.0
         self._sd_recovery_lock = threading.Lock()
         self._sd_recovery_thread: threading.Thread | None = None
         self._sd_log_offset_before_sleep: int | None = None
@@ -231,26 +249,36 @@ class DisplayRuntime:
                     transport=target_transport,
                     to_black_patch=bool(self.config.display.to_black_patch),
                 )
+                screen_on_snapshot = bool(self.state.screen_on)
                 dev = screen.initialize(
                     orientation=self.config.display.orientation,
-                    brightness=(self.state.brightness if self.state.screen_on else 0),
+                    brightness=(self.state.brightness if screen_on_snapshot else 0),
                     mirror=self.config.display.mirror,
                     invert=self.config.display.invert,
+                    power_on=screen_on_snapshot,
                 )
                 if not self.state.screen_on:
+                    if screen_on_snapshot:
+                        screen.set_brightness(0)
                     screen.to_black()
                     screen.screen_off()
+                elif not screen_on_snapshot:
+                    screen.screen_on()
+                    screen.set_brightness(self.state.brightness)
                 self._screen = screen
                 self.state.hardware_connected = True
                 self.state.hardware_port = dev.port
+                self._clear_dark_hardware_sync()
+                state_suffix = "" if self.state.screen_on else " [screen off]"
                 if self._hw_connect_fail_count > 1:
                     _LOGGER.info(
-                        "Hardware connected on %s (after %d failed attempts)",
+                        "Hardware connected on %s (after %d failed attempts)%s",
                         dev.port,
                         self._hw_connect_fail_count,
+                        state_suffix,
                     )
                 else:
-                    _LOGGER.info("Hardware connected on %s", dev.port)
+                    _LOGGER.info("Hardware connected on %s%s", dev.port, state_suffix)
                 self._last_hw_connect_error = None
                 self._hw_connect_fail_count = 0
                 return True
@@ -1901,6 +1929,7 @@ class DisplayRuntime:
         self._entity_labels_seeded = False
         self._host_sleeping = False
         self._power_before_host_sleep = None
+        self._clear_dark_hardware_sync()
         self.connect_hardware()
         self.start_mqtt()
         self.poll_ha_once(render=False)
@@ -1989,6 +2018,11 @@ class DisplayRuntime:
                 self._ha_collector.close()
             except Exception:
                 pass
+        if self._ha_voice_service is not None:
+            try:
+                self._ha_voice_service.shutdown()
+            except Exception:
+                pass
         self.stop_mqtt()
         self.disconnect_hardware()
 
@@ -2049,13 +2083,19 @@ class DisplayRuntime:
         while not self._stop_event.is_set():
             t0 = time.monotonic()
             reconnected = False
+            dark_sync_active = self._needs_dark_hardware_sync(t0)
             if (
                 self.enable_hardware
                 and not self.state.hardware_connected
                 and not self._host_sleeping
-                and self.state.screen_on
+                and (self.state.screen_on or dark_sync_active)
             ):
-                if t0 - self._last_reconnect_attempt >= self.reconnect_interval_sec:
+                retry_interval = (
+                    max(0.05, float(self.dark_sync_fast_interval_sec))
+                    if (dark_sync_active and t0 < self._dark_sync_fast_until)
+                    else self.reconnect_interval_sec
+                )
+                if t0 - self._last_reconnect_attempt >= retry_interval:
                     self._last_reconnect_attempt = t0
                     reconnected = self.connect_hardware()
                     if reconnected:
@@ -2203,14 +2243,24 @@ class DisplayRuntime:
             rem_peek = self.state.get_peek_remaining_sec()
             if rem_peek is not None:
                 wait = min(wait, max(0.05, rem_peek + 0.05))
+            dark_sync_waiting = self._needs_dark_hardware_sync()
             if (
                 self.enable_hardware
                 and not self.state.hardware_connected
                 and not self._host_sleeping
-                and self.state.screen_on
+                and (self.state.screen_on or dark_sync_waiting)
             ):
-                wait = min(wait, max(0.2, self.reconnect_interval_sec))
-            if not self.state.screen_on:
+                if dark_sync_waiting:
+                    now_wait = time.monotonic()
+                    retry_interval = (
+                        float(self.dark_sync_fast_interval_sec)
+                        if now_wait < self._dark_sync_fast_until
+                        else float(self.reconnect_interval_sec)
+                    )
+                    wait = min(wait, max(0.05, retry_interval))
+                else:
+                    wait = min(wait, max(0.2, self.reconnect_interval_sec))
+            elif not self.state.screen_on:
                 wait = max(wait, 30.0)
             self._wake_event.wait(timeout=wait)
             self._wake_event.clear()
@@ -2466,11 +2516,46 @@ class DisplayRuntime:
         self._notify_state_listeners()
         return clamped
 
+    def _clear_dark_hardware_sync(self) -> None:
+        self._dark_sync_deadline = 0.0
+        self._dark_sync_fast_until = 0.0
+
+    def _needs_dark_hardware_sync(self, now_mono: float | None = None) -> bool:
+        if (
+            not self.enable_hardware
+            or self._host_sleeping
+            or self.state.screen_on
+            or self.state.hardware_connected
+            or self._dark_sync_deadline <= 0.0
+        ):
+            return False
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if now >= self._dark_sync_deadline:
+            self._clear_dark_hardware_sync()
+            return False
+        return True
+
+    def _request_dark_hardware_sync(self, *, try_now: bool = True) -> bool:
+        if not self.enable_hardware or self._host_sleeping or self.state.screen_on:
+            self._clear_dark_hardware_sync()
+            return False
+        now = time.monotonic()
+        self._dark_sync_deadline = now + max(1.0, float(self.dark_sync_timeout_sec))
+        self._dark_sync_fast_until = now + max(1.0, float(self.dark_sync_fast_window_sec))
+        if try_now:
+            self._last_reconnect_attempt = now
+            if self.connect_hardware():
+                self._clear_dark_hardware_sync()
+                return True
+        self.wake_loop()
+        return False
+
     def handle_host_sleep(self) -> None:
         """Power off the screen when host display/system sleeps while preserving manual intent."""
         if self._host_sleeping:
             return
         self._host_sleeping = True
+        self._clear_dark_hardware_sync()
         self._power_before_host_sleep = self.state.screen_on
         if self.enable_sleep_sync and sys.platform == "darwin":
             try:
@@ -2591,10 +2676,14 @@ class DisplayRuntime:
         )
 
     def handle_host_wake(self) -> None:
-        """Restore screen power on host wake only if it was on before sleep (or turned on manually)."""
+        """Restore screen power on host wake, or silently blank cold-booted hardware when kept off."""
         if not self._host_sleeping:
             # Daemon may have started while the host display was already asleep;
-            # still schedule Stream Deck recovery without toggling display power.
+            # still blank cold-booted hardware when kept off and schedule Stream Deck recovery.
+            if self.enable_hardware and not self.state.screen_on:
+                if self._screen is not None:
+                    self.disconnect_hardware()
+                self._request_dark_hardware_sync(try_now=True)
             self._schedule_streamdeck_recovery(
                 min_offset=None,
                 initial_delay_sec=8.0,
@@ -2611,11 +2700,15 @@ class DisplayRuntime:
             # (e.g. when it is plugged into a monitor USB hub), leaving a stale handle.
             self.disconnect_hardware()
         if should_restore and not self.state.screen_on:
+            self._clear_dark_hardware_sync()
             self.set_power(True, _from_host_sleep=True)
         elif should_restore and self.state.screen_on and self.enable_hardware and self._screen is None:
+            self._clear_dark_hardware_sync()
             if self.connect_hardware():
                 self.render_once(push_hardware=True, sample_system=False, force_full=True)
                 self.wake_loop()
+        elif not should_restore and not self.state.screen_on and self.enable_hardware:
+            self._request_dark_hardware_sync(try_now=True)
         # Give the monitor USB hub / Elgato app a moment to re-enumerate,
         # then recover Stream Deck once its USB device is actually on the bus.
         self._schedule_streamdeck_recovery(
@@ -2628,7 +2721,9 @@ class DisplayRuntime:
         if not _from_host_sleep and self._host_sleeping:
             self._power_before_host_sleep = bool(on)
         self.state.screen_on = bool(on)
-        if not self.state.screen_on:
+        if self.state.screen_on:
+            self._clear_dark_hardware_sync()
+        else:
             self._clear_pending_frame()
         with self._hw_op_lock:
             if self.state.screen_on and self.enable_hardware and self._screen is None and not self._host_sleeping:
@@ -2710,6 +2805,69 @@ class DisplayRuntime:
         )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
+
+    def get_ha_voice_service(self) -> HaVoiceService | None:
+        return self._ha_voice_service
+
+    def show_voice_notice(
+        self,
+        title: str,
+        body: str,
+        *,
+        level: str = "info",
+        duration_sec: float | None = None,
+        source_badge: str = "HA 语音",
+        sub_tag: str = "",
+        meta_text: str = "",
+        right_value: str = "",
+        right_label: str = "",
+        show_progress_bar: bool = True,
+        notice_key: str = "ha_voice:session",
+    ) -> None:
+        """Display an HA voice overlay without waking hardware when the screen is off."""
+        resolved_duration = (
+            float(self.config.ha_voice.reply_duration_sec)
+            if duration_sec is None
+            else float(duration_sec)
+        )
+        self.state.show_notice(
+            title=title,
+            body=body,
+            level=level,
+            duration_sec=max(0.0, resolved_duration),
+            source_badge=source_badge,
+            sub_tag=sub_tag,
+            meta_text=meta_text,
+            right_value=right_value,
+            right_label=right_label,
+            show_progress_bar=show_progress_bar,
+            notice_key=notice_key,
+        )
+        if self.state.screen_on:
+            self.render_once(
+                push_hardware=self.state.hardware_connected,
+                sample_system=False,
+            )
+            self.wake_loop()
+
+    def clear_voice_notice(self) -> None:
+        """Clear only active `ha_voice:` overlays, preserving unrelated notices."""
+        active = self.state.get_active_overlay()
+        if not (isinstance(active, NoticeOverlay) and (active.notice_key or "").startswith("ha_voice:")):
+            return
+        self._clear_notice_by_prefix("ha_voice:")
+        if self.state.screen_on:
+            self.render_once(
+                push_hardware=self.state.hardware_connected,
+                sample_system=False,
+            )
+            self.wake_loop()
+
+    def set_ha_voice_enabled(self, enabled: bool) -> None:
+        """Enable or disable HA voice live; cancels active session when turned off."""
+        self.config.ha_voice.enabled = bool(enabled)
+        if not enabled and self._ha_voice_service is not None:
+            self._ha_voice_service.cancel()
 
     def apply_to_black_patch(self, enabled: bool) -> None:
         self.config.display.to_black_patch = bool(enabled)

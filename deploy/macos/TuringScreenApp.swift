@@ -226,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var restartMenuItem: NSMenuItem!
     private var openPreviewMenuItem: NSMenuItem!
     private var openSettingsMenuItem: NSMenuItem!
+    private var resetScreenMenuItem: NSMenuItem!
     private var launchAtLoginMenuItem: NSMenuItem!
 
     private let launchAgentLabel = "com.turing.screen.launcher"
@@ -236,9 +237,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var childProcess: Process?
     private var childPipe: Pipe?
+    private var resetScreenProcess: Process?
     private var resetStreamDeckProcess: Process?
     private var expectedStop = false
     private var isStopping = false
+    private var isTerminating = false
     private var powerObserver: NSObjectProtocol?
 
     private func loadConfig() -> Config {
@@ -289,9 +292,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
         if let obs = powerObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             powerObserver = nil
+        }
+        if let proc = resetScreenProcess, proc.isRunning {
+            proc.terminate()
         }
         stopDaemon(waitSync: true)
         logWriter.appendLine("Turing Screen launcher exited.", sync: true)
@@ -347,6 +354,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         restartMenuItem.target = self
         menu.addItem(restartMenuItem)
+
+        resetScreenMenuItem = NSMenuItem(
+            title: "重置小屏硬件",
+            action: #selector(resetTuringScreenHardware),
+            keyEquivalent: ""
+        )
+        resetScreenMenuItem.target = self
+        menu.addItem(resetScreenMenuItem)
 
         let resetStreamDeckItem = NSMenuItem(
             title: "重置 Stream Deck USB",
@@ -577,6 +592,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleDaemon() {
+        if resetScreenProcess != nil {
+            logWriter.appendLine("Display hardware reset in progress; ignoring toggle request.")
+            return
+        }
         if let proc = childProcess, proc.isRunning {
             stopDaemon(waitSync: true)
         } else {
@@ -585,9 +604,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func restartDaemon() {
+        if resetScreenProcess != nil {
+            logWriter.appendLine("Display hardware reset in progress; ignoring restart request.")
+            return
+        }
         logWriter.appendLine("Restart requested from menu bar.")
         stopDaemon(waitSync: true)
         startDaemon()
+    }
+
+    @objc private func resetTuringScreenHardware() {
+        if resetScreenProcess != nil {
+            logWriter.appendLine("Display hardware reset already in progress; skipping duplicate request.")
+            return
+        }
+        logWriter.appendLine("Turing screen hardware reset requested from menu bar.")
+        stopDaemon(waitSync: true)
+        cleanupStaleRunPreview()
+        updateMenuState(statusText: "状态：正在复位小屏硬件…", running: false)
+        toggleMenuItem.isEnabled = false
+        restartMenuItem.isEnabled = false
+        resetScreenMenuItem.isEnabled = false
+
+        let repoURL = URL(fileURLWithPath: config.repoPath)
+        let proc = Process()
+        proc.executableURL = repoURL.appendingPathComponent(".venv/bin/python")
+        proc.arguments = [
+            repoURL.appendingPathComponent("scripts/reset_turing_screen.py").path,
+        ]
+        proc.currentDirectoryURL = repoURL
+
+        var env = ProcessInfo.processInfo.environment
+        let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        if let curPath = env["PATH"], !curPath.isEmpty {
+            env["PATH"] = "\(extraPath):\(curPath)"
+        } else {
+            env["PATH"] = extraPath
+        }
+        env["PYTHONUNBUFFERED"] = "1"
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let text = String(data: data, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    self?.logWriter.appendLine("[reset-screen] \(trimmed)")
+                }
+            }
+        }
+        proc.terminationHandler = { [weak self] finished in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.resetScreenProcess = nil
+                self.toggleMenuItem.isEnabled = true
+                self.restartMenuItem.isEnabled = true
+                self.resetScreenMenuItem.isEnabled = true
+                self.logWriter.appendLine(
+                    "Turing screen hardware reset finished (exit \(finished.terminationStatus))."
+                )
+                if !self.isTerminating {
+                    self.startDaemon()
+                }
+            }
+        }
+        resetScreenProcess = proc
+        do {
+            try proc.run()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            try? pipe.fileHandleForReading.close()
+            resetScreenProcess = nil
+            toggleMenuItem.isEnabled = true
+            restartMenuItem.isEnabled = true
+            resetScreenMenuItem.isEnabled = true
+            logWriter.appendLine("ERROR: Failed to run Turing screen reset: \(error.localizedDescription)")
+            if !isTerminating {
+                startDaemon()
+            }
+        }
     }
 
     @objc private func resetStreamDeckUSB() {

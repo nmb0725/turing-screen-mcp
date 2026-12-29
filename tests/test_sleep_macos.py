@@ -210,6 +210,7 @@ def test_manual_off_before_sleep_keeps_hardware_off_after_wake():
 
     cfg = load_config(DEFAULT_CONFIG_PATH)
     fake_screen = MagicMock()
+    fake_screen.initialize.return_value = MagicMock(port="usb:1A86:5722")
     with patch("turing_screen.app.TuringScreen", return_value=fake_screen) as screen_cls:
         rt = DisplayRuntime(
             config=cfg,
@@ -225,16 +226,149 @@ def test_manual_off_before_sleep_keeps_hardware_off_after_wake():
         assert rt.state.screen_on is False
 
         rt.handle_host_sleep()
-        rt.handle_host_wake()
-        # Handle disconnected on wake; must stay OFF and NOT re-initialize hardware until user powers ON
-        assert rt.state.screen_on is False
-        assert rt.state.hardware_connected is False
-        assert screen_cls.call_count == 0
-
+        fake_screen.reset_mock()
         fake_screen.initialize.return_value = MagicMock(port="usb:1A86:5722")
+
+        rt.handle_host_wake()
+        # Wake drops stale handle and silently re-initializes hardware in dark mode (no flash/render)
+        fake_screen.close.assert_called_once()
+        assert screen_cls.call_count == 1
+        assert fake_screen.initialize.call_args.kwargs.get("brightness") == 0
+        assert fake_screen.initialize.call_args.kwargs.get("power_on") is False
+        fake_screen.to_black.assert_called_once()
+        fake_screen.screen_off.assert_called_once()
+        fake_screen.screen_on.assert_not_called()
+        fake_screen.present.assert_not_called()
+        assert rt.state.screen_on is False
+        assert rt.state.hardware_connected is True
+        assert rt._needs_dark_hardware_sync() is False
+
+        # Manual power-on reuses the already-initialized handle without rebuilding TuringScreen
+        fake_screen.reset_mock()
         rt.set_power(True)
         assert rt.state.screen_on is True
         assert screen_cls.call_count == 1
+        fake_screen.screen_on.assert_called_once()
+        fake_screen.set_brightness.assert_called_once_with(rt.state.brightness)
+        fake_screen.present.assert_called_once()
+        assert fake_screen.present.call_args.kwargs.get("force_full") is True
+
+
+def test_manual_off_wake_retries_dark_sync_until_usb_hub_enumerates_and_expires(monkeypatch):
+    import time
+    from unittest.mock import MagicMock, patch
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    absent_screen = MagicMock()
+    absent_screen.initialize.side_effect = RuntimeError("No Turing 3.5-inch display found")
+    ready_screen = MagicMock()
+    ready_screen.initialize.return_value = MagicMock(port="usb:1A86:5722")
+    created_screens = iter([absent_screen, ready_screen])
+
+    # 1. Wake before USB hub finishes enumerating -> _run_loop retries and silently blanks without render_once
+    with patch("turing_screen.app.TuringScreen", side_effect=lambda **kw: next(created_screens)):
+        rt = DisplayRuntime(
+            config=cfg,
+            enable_hardware=True,
+            enable_mqtt=False,
+            enable_ha_api=False,
+            enable_media=False,
+            enable_sleep_sync=False,
+        )
+        rt.dark_sync_fast_interval_sec = 0.0
+        rt.dark_sync_fast_window_sec = 30.0
+        rt.dark_sync_timeout_sec = 180.0
+        rt.state.screen_on = False
+        rt.state.hardware_connected = False
+        rt._screen = None
+
+        rt.handle_host_sleep()
+        rt.handle_host_wake()
+        assert rt.state.screen_on is False
+        assert rt.state.hardware_connected is False
+        assert rt._needs_dark_hardware_sync() is True
+        absent_screen.close.assert_called_once()
+
+        render_calls: list[tuple] = []
+        orig_connect = rt.connect_hardware
+
+        def _connect_and_stop() -> bool:
+            ok = orig_connect()
+            if ok:
+                rt._stop_event.set()
+            return ok
+
+        monkeypatch.setattr(rt, "connect_hardware", _connect_and_stop)
+        monkeypatch.setattr(rt, "render_once", lambda *a, **kw: render_calls.append((a, kw)))
+        rt._run_loop()
+
+    assert rt.state.screen_on is False
+    assert rt.state.hardware_connected is True
+    assert rt._needs_dark_hardware_sync() is False
+    assert ready_screen.initialize.call_args.kwargs.get("brightness") == 0
+    assert ready_screen.initialize.call_args.kwargs.get("power_on") is False
+    ready_screen.to_black.assert_called_once()
+    ready_screen.screen_off.assert_called_once()
+    ready_screen.screen_on.assert_not_called()
+    assert render_calls == []
+
+    # 2. Timeout deadline expires pending dark sync; sleep and set_power(True) also clear it
+    rt2 = DisplayRuntime(
+        config=cfg,
+        enable_hardware=True,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_sleep_sync=False,
+    )
+    rt2.state.screen_on = False
+    rt2.state.hardware_connected = False
+    rt2._request_dark_hardware_sync(try_now=False)
+    assert rt2._needs_dark_hardware_sync() is True
+    expired_at = rt2._dark_sync_deadline + 1.0
+    assert rt2._needs_dark_hardware_sync(now_mono=expired_at) is False
+    assert rt2._dark_sync_deadline == 0.0
+
+    rt2._request_dark_hardware_sync(try_now=False)
+    assert rt2._needs_dark_hardware_sync() is True
+    rt2.handle_host_sleep()
+    assert rt2._dark_sync_deadline == 0.0
+
+    rt2._host_sleeping = False
+    rt2._request_dark_hardware_sync(try_now=False)
+    assert rt2._needs_dark_hardware_sync() is True
+    rt2.set_power(True)
+    assert rt2._dark_sync_deadline == 0.0
+
+    # 3. Daemon started while host display was already asleep (_host_sleeping=False) and screen_on=False
+    stale_screen = MagicMock()
+    fresh_screen = MagicMock()
+    fresh_screen.initialize.return_value = MagicMock(port="usb:1A86:5722")
+    with patch("turing_screen.app.TuringScreen", return_value=fresh_screen):
+        rt3 = DisplayRuntime(
+            config=cfg,
+            enable_hardware=True,
+            enable_mqtt=False,
+            enable_ha_api=False,
+            enable_media=False,
+            enable_sleep_sync=False,
+        )
+        rt3._host_sleeping = False
+        rt3.state.screen_on = False
+        rt3._screen = stale_screen
+        rt3.state.hardware_connected = True
+        rt3.handle_host_wake()
+
+    stale_screen.close.assert_called_once()
+    assert fresh_screen.initialize.call_args.kwargs.get("brightness") == 0
+    assert fresh_screen.initialize.call_args.kwargs.get("power_on") is False
+    fresh_screen.to_black.assert_called_once()
+    fresh_screen.screen_off.assert_called_once()
+    fresh_screen.screen_on.assert_not_called()
+    assert rt3.state.screen_on is False
+    assert rt3.state.hardware_connected is True
+    assert rt3._needs_dark_hardware_sync() is False
+    assert time.monotonic() > 0
 
 
 def test_connect_hardware_deduplicates_repeated_failure_warnings(caplog):

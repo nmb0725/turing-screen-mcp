@@ -114,6 +114,11 @@ def test_settings_api_persists_and_applies_live(tmp_path):
         "dsh_hud_auto_switch": True,
         "dsh_hud_idle_return_sec": 20,
         "dsh_hud_bot_mode": "deprioritize",
+        "ha_voice_enabled": False,
+        "ha_voice_mac_play": True,
+        "ha_voice_auto_overlay": True,
+        "ha_voice_allow_lan": False,
+        "ha_voice_reply_duration_sec": 15,
         "notice_duration_sec": 10,
     }
 
@@ -208,6 +213,31 @@ def test_settings_api_persists_and_applies_live(tmp_path):
     assert load_config(cfg_path).codex_hud.enabled is True
     assert load_config(cfg_path).codex_hud.bot_mode == "ignore"
     assert client.post("/api/settings", json={"codex_hud_bot_mode": "invalid"}).status_code == 422
+
+    resp_voice = client.post(
+        "/api/settings",
+        json={
+            "ha_voice_enabled": True,
+            "ha_voice_mac_play": False,
+            "ha_voice_auto_overlay": False,
+            "ha_voice_allow_lan": True,
+            "ha_voice_reply_duration_sec": 25,
+        },
+    )
+    assert resp_voice.status_code == 200
+    voice_saved = resp_voice.json()["settings"]
+    assert voice_saved["ha_voice_enabled"] is True
+    assert voice_saved["ha_voice_mac_play"] is False
+    assert voice_saved["ha_voice_auto_overlay"] is False
+    assert voice_saved["ha_voice_allow_lan"] is True
+    assert voice_saved["ha_voice_reply_duration_sec"] == 25
+    reloaded_voice = load_config(cfg_path)
+    assert reloaded_voice.ha_voice.enabled is True
+    assert reloaded_voice.ha_voice.mac_play is False
+    assert reloaded_voice.ha_voice.auto_overlay is False
+    assert reloaded_voice.ha_voice.allow_lan is True
+    assert reloaded_voice.ha_voice.reply_duration_sec == 25.0
+    assert client.post("/api/settings", json={"ha_voice_reply_duration_sec": 1}).status_code == 422
 
     # Notice default duration comes from config
     runtime.show_notice("提醒", "测试内容")

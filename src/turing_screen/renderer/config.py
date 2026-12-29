@@ -137,6 +137,28 @@ class HaApiConfig:
 
 
 @dataclass(slots=True)
+class HaVoiceConfig:
+    enabled: bool = False
+    language: str = "zh-CN"
+    assist_agent_id: str = ""
+    stt_engine_id: str = "stt.openai"
+    tts_engine_id: str = "tts.openai"
+    mac_play: bool = True
+    auto_overlay: bool = True
+    reply_duration_sec: float = 15.0
+    mic_device: str = ":default"
+    max_record_sec: float = 20.0
+    vad_enabled: bool = True
+    vad_silence_ms: int = 1400
+    vad_initial_timeout_ms: int = 8000
+    allow_lan: bool = False
+    api_token: str = ""
+    assist_timeout_sec: float = 60.0
+    stt_timeout_sec: float = 30.0
+    tts_timeout_sec: float = 30.0
+
+
+@dataclass(slots=True)
 class MediaConfig:
     enabled: bool = True
     auto_switch: bool = True
@@ -229,6 +251,7 @@ class AppConfig:
     pages: list[PageConfig] = field(default_factory=list)
     mqtt: MqttConfig = field(default_factory=MqttConfig)
     ha_api: HaApiConfig = field(default_factory=HaApiConfig)
+    ha_voice: HaVoiceConfig = field(default_factory=HaVoiceConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
     ai_hud: AiHudConfig = field(default_factory=AiHudConfig)
     codex_hud: CodexHudConfig = field(default_factory=CodexHudConfig)
@@ -568,6 +591,98 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         duration_sec=max(1.0, min(300.0, float(notice_raw.get("duration_sec", 10.0)))),
     )
 
+    voice_raw = raw_data.get("ha_voice", {}) or {}
+    ha_voice = HaVoiceConfig(
+        enabled=bool(voice_raw.get("enabled", False)),
+        language=str(voice_raw.get("language", "zh-CN") or "zh-CN").strip(),
+        assist_agent_id=str(voice_raw.get("assist_agent_id", "") or "").strip(),
+        stt_engine_id=str(voice_raw.get("stt_engine_id", "stt.openai") or "stt.openai").strip(),
+        tts_engine_id=str(voice_raw.get("tts_engine_id", "tts.openai") or "tts.openai").strip(),
+        mac_play=bool(voice_raw.get("mac_play", True)),
+        auto_overlay=bool(voice_raw.get("auto_overlay", True)),
+        reply_duration_sec=max(
+            3.0,
+            min(
+                120.0,
+                float(
+                    15.0
+                    if voice_raw.get("reply_duration_sec") is None
+                    else voice_raw.get("reply_duration_sec")
+                ),
+            ),
+        ),
+        mic_device=str(voice_raw.get("mic_device", ":default") or ":default").strip(),
+        max_record_sec=max(
+            3.0,
+            min(
+                60.0,
+                float(
+                    20.0
+                    if voice_raw.get("max_record_sec") is None
+                    else voice_raw.get("max_record_sec")
+                ),
+            ),
+        ),
+        vad_enabled=bool(voice_raw.get("vad_enabled", True)),
+        vad_silence_ms=max(
+            300,
+            min(
+                10000,
+                int(
+                    1400
+                    if voice_raw.get("vad_silence_ms") is None
+                    else voice_raw.get("vad_silence_ms")
+                ),
+            ),
+        ),
+        vad_initial_timeout_ms=max(
+            1000,
+            min(
+                30000,
+                int(
+                    8000
+                    if voice_raw.get("vad_initial_timeout_ms") is None
+                    else voice_raw.get("vad_initial_timeout_ms")
+                ),
+            ),
+        ),
+        allow_lan=bool(voice_raw.get("allow_lan", False)),
+        api_token=str(voice_raw.get("api_token", "") or "").strip(),
+        assist_timeout_sec=max(
+            5.0,
+            min(
+                180.0,
+                float(
+                    60.0
+                    if voice_raw.get("assist_timeout_sec") is None
+                    else voice_raw.get("assist_timeout_sec")
+                ),
+            ),
+        ),
+        stt_timeout_sec=max(
+            5.0,
+            min(
+                120.0,
+                float(
+                    30.0
+                    if voice_raw.get("stt_timeout_sec") is None
+                    else voice_raw.get("stt_timeout_sec")
+                ),
+            ),
+        ),
+        tts_timeout_sec=max(
+            5.0,
+            min(
+                120.0,
+                float(
+                    30.0
+                    if voice_raw.get("tts_timeout_sec") is None
+                    else voice_raw.get("tts_timeout_sec")
+                ),
+            ),
+        ),
+    )
+
     return AppConfig(
         display=display,
         theme=theme,
@@ -575,6 +690,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         pages=pages,
         mqtt=mqtt,
         ha_api=ha_api,
+        ha_voice=ha_voice,
         media=media,
         ai_hud=ai_hud,
         codex_hud=codex_hud,

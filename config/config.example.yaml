@@ -102,3 +102,23 @@ dsh_hud:
   # exclude_cwd_globs:
   #   - "*acp-tool-free-run*"
   #   - "*acp-listing-sessions*"
+
+# Optional Home Assistant voice assistant (reuses ha_api.url + ha_api.token).
+# Stream Deck toggle URL (loopback, no token required):
+#   http://127.0.0.1:8765/api/sd/voice/toggle
+ha_voice:
+  enabled: false
+  language: "zh-CN"
+  # assist_agent_id: ""   # empty / "auto" auto-prefers a custom LLM conversation.* agent; "default" forces HA built-in agent
+  stt_engine_id: "stt.openai"
+  tts_engine_id: "tts.openai"
+  mac_play: true
+  auto_overlay: true
+  reply_duration_sec: 15.0
+  mic_device: ":default"
+  max_record_sec: 20.0
+  vad_enabled: true
+  vad_silence_ms: 1400
+  vad_initial_timeout_ms: 8000
+  allow_lan: false  # true allows private LAN / Tailscale devices (e.g. Android /ipad) without api_token
+  # api_token: "replace-with-random-token"  # when set, always enforced for non-loopback LAN access

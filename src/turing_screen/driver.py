@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes.util
+import errno
 import logging
 import os
 import sys
@@ -17,6 +19,7 @@ from .discovery import TURING_PID, TURING_VID, DetectedDevice, find_device
 from .framebuffer import DirtyRect, DirtyRectTracker, merge_dirty_rects
 from .protocol import (
     DEFAULT_BAUDRATE,
+    NATIVE_HEIGHT,
     NATIVE_WIDTH,
     Command,
     Orientation,
@@ -57,6 +60,10 @@ def _get_libusb_backend():
         return ctypes.util.find_library(name)
 
     return usb.backend.libusb1.get_backend(find_library=_find_lib)
+
+
+class UsbDeviceBusyError(RuntimeError):
+    """Raised when the Turing USB device is present but busy/unclaimable (refuse serial fallback)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +132,7 @@ class TuringScreen:
         self._serial: serial.Serial | None = None
         self._usb_dev = None
         self._usb_out_ep: int = USB_BULK_OUT_ENDPOINT
+        self._usb_detached_kernel: bool = False
         self._active_transport: str | None = None
         self._device: DetectedDevice | None = None
         self._tracker = DirtyRectTracker(tile_size=tile_size)
@@ -169,20 +177,36 @@ class TuringScreen:
                 f"No Turing 3.5-inch USB display found ({TURING_VID:04X}:{TURING_PID:04X})"
             )
 
+        busy_msg = (
+            f"Turing 3.5-inch USB display ({TURING_VID:04X}:{TURING_PID:04X}) is busy or could not "
+            "claim CDC Data Interface 1; refusing fallback to macOS serial (/dev/cu.usbmodem*) to "
+            "avoid AppleUSBACMData ZLP corruption and dual-write conflicts. Stop the running "
+            "service or use the HTTP/MCP API at http://127.0.0.1:8765."
+        )
+        claimed = False
+        detached_kernel = False
         try:
             try:
                 dev.get_active_configuration()
             except usb.core.USBError:
-                dev.set_configuration()
+                try:
+                    dev.set_configuration()
+                except usb.core.USBError as exc:
+                    raise UsbDeviceBusyError(busy_msg) from exc
 
             try:
                 if dev.is_kernel_driver_active(USB_CDC_DATA_INTERFACE):
                     dev.detach_kernel_driver(USB_CDC_DATA_INTERFACE)
+                    detached_kernel = True
             except (usb.core.USBError, NotImplementedError):
                 # macOS denies detaching AppleUSBCDC without root, but claiming interface 1 works anyway.
                 pass
 
-            usb.util.claim_interface(dev, USB_CDC_DATA_INTERFACE)
+            try:
+                usb.util.claim_interface(dev, USB_CDC_DATA_INTERFACE)
+            except usb.core.USBError as exc:
+                raise UsbDeviceBusyError(busy_msg) from exc
+            claimed = True
 
             out_ep = USB_BULK_OUT_ENDPOINT
             try:
@@ -213,14 +237,16 @@ class TuringScreen:
             except Exception:
                 pass
         except Exception:
-            try:
-                usb.util.release_interface(dev, USB_CDC_DATA_INTERFACE)
-            except Exception:
-                pass
-            try:
-                dev.attach_kernel_driver(USB_CDC_DATA_INTERFACE)
-            except Exception:
-                pass
+            if claimed:
+                try:
+                    usb.util.release_interface(dev, USB_CDC_DATA_INTERFACE)
+                except Exception:
+                    pass
+            if detached_kernel:
+                try:
+                    dev.attach_kernel_driver(USB_CDC_DATA_INTERFACE)
+                except Exception:
+                    pass
             try:
                 usb.util.dispose_resources(dev)
             except Exception:
@@ -229,6 +255,7 @@ class TuringScreen:
 
         self._usb_dev = dev
         self._usb_out_ep = out_ep
+        self._usb_detached_kernel = detached_kernel
         self._active_transport = "usb"
         self._device = DetectedDevice(
             port=f"usb:{TURING_VID:04X}:{TURING_PID:04X}",
@@ -286,6 +313,8 @@ class TuringScreen:
             ):
                 try:
                     return self._connect_usb_bulk()
+                except UsbDeviceBusyError:
+                    raise
                 except Exception as exc:
                     logger.debug(
                         "USB bulk transport unavailable on macOS (%s); falling back to serial",
@@ -312,16 +341,18 @@ class TuringScreen:
                         usb.util.release_interface(self._usb_dev, USB_CDC_DATA_INTERFACE)
                     except Exception:
                         pass
-                    try:
-                        self._usb_dev.attach_kernel_driver(USB_CDC_DATA_INTERFACE)
-                    except Exception:
-                        pass
+                    if self._usb_detached_kernel:
+                        try:
+                            self._usb_dev.attach_kernel_driver(USB_CDC_DATA_INTERFACE)
+                        except Exception:
+                            pass
                     try:
                         usb.util.dispose_resources(self._usb_dev)
                     except Exception:
                         pass
                 finally:
                     self._usb_dev = None
+                    self._usb_detached_kernel = False
             self._active_transport = None
             self._tracker.reset()
 
@@ -391,6 +422,7 @@ class TuringScreen:
         mirror: bool = False,
         invert: bool = False,
         settle_delay: float = 0.35,
+        power_on: bool = True,
     ) -> DetectedDevice:
         """Run the official 255 cold-boot wakeup and configuration sequence."""
         with self._lock:
@@ -399,21 +431,27 @@ class TuringScreen:
             time.sleep(0.10)
             self.probe()
             time.sleep(0.10)
-            # Wake with max brightness (raw 0 -> 100%) and SCREEN_ON
-            self._write_all(encode_brightness(100))
-            time.sleep(0.01)
-            self._write_all(encode_command(Command.SCREEN_ON))
-            time.sleep(0.10)
+            if power_on:
+                # Wake with max brightness (raw 0 -> 100%) and SCREEN_ON
+                self._write_all(encode_brightness(100))
+                time.sleep(0.01)
+                self._write_all(encode_command(Command.SCREEN_ON))
+                time.sleep(0.10)
+            else:
+                # Keep backlight dark immediately without flashing max brightness or SCREEN_ON
+                self._write_all(encode_brightness(0))
+                time.sleep(0.01)
             self._write_all(encode_mirror(mirror))
             time.sleep(0.01)
-            if invert:
-                self._write_all(encode_command(Command.INVERT_ON))
-                time.sleep(0.01)
+            self._write_all(
+                encode_command(Command.INVERT_ON if invert else Command.INVERT_OFF)
+            )
+            time.sleep(0.01)
             self._write_all(encode_orientation(target_orientation))
             self._orientation = target_orientation
             if settle_delay > 0:
                 time.sleep(settle_delay)
-            self._write_all(encode_brightness(brightness))
+            self._write_all(encode_brightness(brightness if power_on else 0))
             time.sleep(0.01)
             self._tracker.reset()
             return dev
@@ -578,3 +616,126 @@ class TuringScreen:
                 elapsed_ms=elapsed_ms,
                 full_frame=is_full,
             )
+
+
+def recover_usb_display(
+    *,
+    orientation: Orientation = Orientation.REVERSE_LANDSCAPE,
+    brightness: int = 25,
+    mirror: bool = False,
+    invert: bool = False,
+    write_timeout: float = 5.0,
+    bus_reset_wait_sec: float = 2.5,
+    mcu_reset_wait_sec: float = 3.5,
+    reenum_timeout_sec: float = 10.0,
+    log_fn: Callable[[str], None] | None = None,
+) -> DetectedDevice:
+    """Deep-recover a wedged Turing 3.5-inch display over raw USB bulk without serial fallback."""
+    import usb.core
+    import usb.util
+
+    log = log_fn or logger.info
+    target_orientation = Orientation(orientation)
+
+    def _find_usb_dev():
+        return usb.core.find(
+            idVendor=TURING_VID,
+            idProduct=TURING_PID,
+            backend=_get_libusb_backend(),
+        )
+
+    def _wait_for_reenum(timeout_sec: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        while True:
+            found = _find_usb_dev()
+            if found is not None:
+                try:
+                    usb.util.dispose_resources(found)
+                except Exception:
+                    pass
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.5)
+
+    # Step 1: USB bus reset
+    log(f"[1/3] Resetting USB device {TURING_VID:04X}:{TURING_PID:04X}...")
+    dev = _find_usb_dev()
+    if dev is None:
+        raise RuntimeError(
+            f"No Turing 3.5-inch USB display found ({TURING_VID:04X}:{TURING_PID:04X})"
+        )
+    try:
+        try:
+            dev.reset()
+            log("[1/3] USB bus reset completed.")
+        except usb.core.USBError as exc:
+            if getattr(exc, "errno", None) in (errno.EACCES, errno.EBUSY):
+                raise UsbDeviceBusyError(
+                    f"Turing 3.5-inch USB display ({TURING_VID:04X}:{TURING_PID:04X}) is busy; "
+                    "stop the running service before running hardware recovery."
+                ) from exc
+            log(f"[1/3] USB reset triggered expected re-enumeration error: {exc}")
+    finally:
+        try:
+            usb.util.dispose_resources(dev)
+        except Exception:
+            pass
+
+    if bus_reset_wait_sec > 0:
+        time.sleep(bus_reset_wait_sec)
+    if not _wait_for_reenum(reenum_timeout_sec):
+        raise RuntimeError(
+            f"Turing 3.5-inch USB display ({TURING_VID:04X}:{TURING_PID:04X}) did not reappear "
+            f"within {reenum_timeout_sec:.1f}s after USB bus reset"
+        )
+
+    # Step 2: Drain any partial bitmap receiver state + hardware RESET (101)
+    log("[2/3] Draining bitmap state over USB bulk and sending RESET (101)...")
+    drain_bytes = NATIVE_WIDTH * NATIVE_HEIGHT * 2
+    screen = TuringScreen(
+        transport="usb",
+        orientation=target_orientation,
+        write_timeout=write_timeout,
+        to_black_patch=False,
+    )
+    try:
+        screen.connect()
+        screen._write_all(b"\x00" * drain_bytes)
+        time.sleep(0.05)
+        try:
+            screen.reset()
+            log("[2/3] Command.RESET (101) sent.")
+        except usb.core.USBError as exc:
+            log(f"[2/3] Command.RESET (101) triggered expected re-enumeration error: {exc}")
+    finally:
+        screen.close()
+
+    if mcu_reset_wait_sec > 0:
+        time.sleep(mcu_reset_wait_sec)
+    if not _wait_for_reenum(reenum_timeout_sec):
+        raise RuntimeError(
+            f"Turing 3.5-inch USB display ({TURING_VID:04X}:{TURING_PID:04X}) did not reappear "
+            f"within {reenum_timeout_sec:.1f}s after Command.RESET (101)"
+        )
+
+    # Step 3: Clean cold-boot initialize (always sends INVERT_ON/OFF) + full-frame black check
+    log("[3/3] Re-initializing display over USB bulk and clearing full black frame...")
+    screen = TuringScreen(
+        transport="usb",
+        orientation=target_orientation,
+        write_timeout=write_timeout,
+        to_black_patch=False,
+    )
+    try:
+        info = screen.initialize(
+            orientation=target_orientation,
+            brightness=brightness,
+            mirror=mirror,
+            invert=invert,
+        )
+        screen.to_black()
+        log(f"[3/3] Recovery verified on {info.port} ({target_orientation.name}, brightness={brightness}%).")
+        return info
+    finally:
+        screen.close()
