@@ -54,6 +54,7 @@ const out = {
   contextWindow: data?.contextWindow ? {
     usedTokens: data.contextWindow.usedTokens ?? 0,
     maxTokens: data.contextWindow.maxTokens ?? null,
+    reportedMaxTokens: data.contextWindow.reportedMaxTokens ?? null,
     usedPercent: data.contextWindow.usedPercent ?? null,
     categories: Array.isArray(data.contextWindow.categories)
       ? data.contextWindow.categories.map(c => ({
@@ -91,6 +92,7 @@ const extract = (data, convId) => {
     contextWindow: data?.contextWindow ? {
       usedTokens: data.contextWindow.usedTokens ?? 0,
       maxTokens: data.contextWindow.maxTokens ?? null,
+      reportedMaxTokens: data.contextWindow.reportedMaxTokens ?? null,
       usedPercent: data.contextWindow.usedPercent ?? null,
       categories: Array.isArray(data.contextWindow.categories)
         ? data.contextWindow.categories.map(c => ({
@@ -620,6 +622,8 @@ def parse_session_payload(payload: dict[str, Any], *, updated_at: float | None =
     ctx = payload.get("contextWindow") if isinstance(payload.get("contextWindow"), dict) else {}
     used_tokens = max(0, _safe_int(ctx.get("usedTokens"), 0))
     max_tokens = max(0, _safe_int(ctx.get("maxTokens"), 0))
+    if max_tokens <= 0:
+        max_tokens = max(0, _safe_int(ctx.get("reportedMaxTokens"), 0))
     if max_tokens <= 0:
         used_pct: float | None = None
     else:

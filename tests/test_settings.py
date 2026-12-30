@@ -116,6 +116,7 @@ def test_settings_api_persists_and_applies_live(tmp_path):
         "dsh_hud_bot_mode": "deprioritize",
         "ha_voice_enabled": False,
         "ha_voice_mac_play": True,
+        "ha_voice_output_mode": "mac",
         "ha_voice_auto_overlay": True,
         "ha_voice_allow_lan": False,
         "ha_voice_reply_duration_sec": 15,
@@ -234,15 +235,24 @@ def test_settings_api_persists_and_applies_live(tmp_path):
     voice_saved = resp_voice.json()["settings"]
     assert voice_saved["ha_voice_enabled"] is True
     assert voice_saved["ha_voice_mac_play"] is False
+    assert voice_saved["ha_voice_output_mode"] == "off"
     assert voice_saved["ha_voice_auto_overlay"] is False
     assert voice_saved["ha_voice_allow_lan"] is True
     assert voice_saved["ha_voice_reply_duration_sec"] == 25
     reloaded_voice = load_config(cfg_path)
     assert reloaded_voice.ha_voice.enabled is True
     assert reloaded_voice.ha_voice.mac_play is False
+    assert reloaded_voice.ha_voice.output_mode == "off"
     assert reloaded_voice.ha_voice.auto_overlay is False
     assert reloaded_voice.ha_voice.allow_lan is True
     assert reloaded_voice.ha_voice.reply_duration_sec == 25.0
+    resp_xiaoai_mode = client.post("/api/settings", json={"ha_voice_output_mode": "xiaoai"})
+    assert resp_xiaoai_mode.status_code == 200
+    assert resp_xiaoai_mode.json()["settings"]["ha_voice_output_mode"] == "xiaoai"
+    assert resp_xiaoai_mode.json()["settings"]["ha_voice_mac_play"] is False
+    assert load_config(cfg_path).ha_voice.output_mode == "xiaoai"
+    assert load_config(cfg_path).ha_voice.mac_play is False
+    assert client.post("/api/settings", json={"ha_voice_output_mode": "invalid"}).status_code == 422
     assert client.post("/api/settings", json={"ha_voice_reply_duration_sec": 1}).status_code == 422
 
     # Notice default duration comes from config

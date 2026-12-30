@@ -17,6 +17,8 @@ from PIL import Image, ImageDraw
 
 from turing_screen.app import DisplayRuntime
 from turing_screen.collectors.ai_context import (
+    _NODE_EXTRACT_SCRIPT,
+    _NODE_WORKER_SCRIPT,
     AiContextCollector,
     aggregate_context_categories,
     format_model_badge,
@@ -963,6 +965,61 @@ def test_unknown_capacity_used_percent_none_semantics():
 
     st = rt.state.snapshot_status()
     assert st["ai_used_percent"] is None
+
+    rt.state.clear_overlay()
+    assert renderer.render(rt.state, now=now).size == (480, 320)
+    cfg.display.orientation = Orientation.PORTRAIT
+    assert PageRenderer(cfg).render(rt.state, now=now).size == (320, 480)
+
+
+def test_overflow_falls_back_to_reported_max_tokens():
+    assert "reportedMaxTokens" in _NODE_EXTRACT_SCRIPT
+    assert "reportedMaxTokens" in _NODE_WORKER_SCRIPT
+
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    cfg.ai_hud.enabled = True
+    cfg.ai_hud.auto_switch = True
+    cfg.ai_hud.auto_show_trends = False
+    cfg.ai_hud.long_task_notify_sec = 30.0
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 12, 14, 12, 30, 0)
+
+    payload = _sample_payload(status="complete", used_tokens=525_059, max_tokens=512_000)
+    payload["contextWindow"]["maxTokens"] = None
+    payload["contextWindow"]["reportedMaxTokens"] = 512_000
+    payload["contextWindow"]["usedPercent"] = None
+    ctx = parse_session_payload(payload, updated_at=50.0)
+    assert ctx.max_tokens == 512_000
+    assert ctx.used_percent == 102.6
+
+    zero_max_payload = _sample_payload(status="complete", used_tokens=525_059, max_tokens=512_000)
+    zero_max_payload["contextWindow"]["maxTokens"] = 0
+    zero_max_payload["contextWindow"]["reportedMaxTokens"] = 512_000
+    zero_max_payload["contextWindow"]["usedPercent"] = None
+    zero_ctx = parse_session_payload(zero_max_payload, updated_at=50.0)
+    assert zero_ctx.max_tokens == 512_000
+    assert zero_ctx.used_percent == 102.6
+
+    rt = DisplayRuntime(config=cfg, enable_hardware=False, enable_mqtt=False, enable_media=False, enable_ai_hud=False)
+    mock_ai = MagicMock()
+    rt._ai_collector = mock_ai
+
+    p_run = _sample_payload(status="running", used_tokens=525_059, max_tokens=512_000)
+    p_run["contextWindow"]["maxTokens"] = None
+    p_run["contextWindow"]["reportedMaxTokens"] = 512_000
+    p_run["contextWindow"]["usedPercent"] = None
+    mock_ai.poll.return_value = parse_session_payload(p_run, updated_at=40.0)
+    rt.poll_ai_context_once(now_mono=40.0)
+
+    mock_ai.poll.return_value = ctx
+    rt.poll_ai_context_once(now_mono=50.0)
+    ov = rt.state.get_active_overlay()
+    assert isinstance(ov, NoticeOverlay) and ov.notice_key == "ai:task_done"
+    assert "102.6%" in ov.body
+    assert "容量未知" not in ov.body
+
+    st = rt.state.snapshot_status()
+    assert st["ai_used_percent"] == 102.6
 
     rt.state.clear_overlay()
     assert renderer.render(rt.state, now=now).size == (480, 320)

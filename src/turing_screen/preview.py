@@ -134,6 +134,7 @@ class SettingsRequest(BaseModel):
     dsh_hud_bot_mode: Literal["deprioritize", "ignore", "include"] | None = None
     ha_voice_enabled: bool | None = None
     ha_voice_mac_play: bool | None = None
+    ha_voice_output_mode: Literal["mac", "xiaoai", "off"] | None = None
     ha_voice_auto_overlay: bool | None = None
     ha_voice_allow_lan: bool | None = None
     ha_voice_reply_duration_sec: int | None = Field(default=None, ge=3, le=120)
@@ -244,6 +245,11 @@ def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
         "dsh_hud_bot_mode": str(cfg.dsh_hud.bot_mode or "deprioritize"),
         "ha_voice_enabled": bool(cfg.ha_voice.enabled),
         "ha_voice_mac_play": bool(cfg.ha_voice.mac_play),
+        "ha_voice_output_mode": (
+            str(cfg.ha_voice.output_mode).strip().lower()
+            if str(cfg.ha_voice.output_mode or "").strip().lower() in ("mac", "xiaoai", "off")
+            else ("mac" if cfg.ha_voice.mac_play else "off")
+        ),
         "ha_voice_auto_overlay": bool(cfg.ha_voice.auto_overlay),
         "ha_voice_allow_lan": bool(cfg.ha_voice.allow_lan),
         "ha_voice_reply_duration_sec": int(round(float(cfg.ha_voice.reply_duration_sec))),
@@ -377,10 +383,19 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         val = bool(values["ha_voice_enabled"])
         cfg.ha_voice.enabled = val
         updates[("ha_voice", "enabled")] = val
-    if "ha_voice_mac_play" in values:
+    if "ha_voice_output_mode" in values:
+        val = str(values["ha_voice_output_mode"] or "mac").strip().lower()
+        if val in ("mac", "xiaoai", "off"):
+            cfg.ha_voice.output_mode = val
+            cfg.ha_voice.mac_play = val == "mac"
+            updates[("ha_voice", "output_mode")] = val
+            updates[("ha_voice", "mac_play")] = val == "mac"
+    elif "ha_voice_mac_play" in values:
         val = bool(values["ha_voice_mac_play"])
         cfg.ha_voice.mac_play = val
+        cfg.ha_voice.output_mode = "mac" if val else "off"
         updates[("ha_voice", "mac_play")] = val
+        updates[("ha_voice", "output_mode")] = cfg.ha_voice.output_mode
     if "ha_voice_auto_overlay" in values:
         val = bool(values["ha_voice_auto_overlay"])
         cfg.ha_voice.auto_overlay = val
@@ -1378,13 +1393,16 @@ _SETTINGS_HTML = """<!doctype html>
 
       <div class="item sub-item">
         <div class="info">
-          <div class="name">Mac 本机播报</div>
-          <div class="desc">收到 HA TTS 音频后通过 Mac 音箱（afplay）自动播报</div>
+          <div class="name">语音播报出口</div>
+          <div class="desc">小屏/Stream Deck 收到回复后默认播报设备（小爱Pro 自动跟随 HA 自定义声线开关）</div>
         </div>
         <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-ha_voice_mac_play" data-enable-by="ha_voice_enabled" />
-            <span class="track"><span class="thumb"></span></span>
+          <label class="select-field" id="field-ha_voice_output_mode">
+            <select id="opt-ha_voice_output_mode" data-enable-by="ha_voice_enabled">
+              <option value="xiaoai">小爱音箱 Pro (HA)</option>
+              <option value="mac">Mac 音箱 (afplay)</option>
+              <option value="off">静音（仅小屏显示）</option>
+            </select>
           </label>
         </div>
       </div>
@@ -2885,16 +2903,45 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         return svc.cancel()
 
     @app.get("/api/sd/voice/toggle")
-    def sd_voice_toggle(request: Request) -> dict[str, object]:
+    def sd_voice_toggle(request: Request, output: str | None = None) -> dict[str, object]:
         _require_voice_auth(request, runtime)
         svc = _require_voice_service(runtime, require_enabled=True)
+        clean_out = str(output or "").strip().lower()
+        if clean_out in ("mac", "xiaoai", "off"):
+            return svc.toggle_mic(output_mode=clean_out)
         return svc.toggle_mic()
 
     @app.get("/api/sd/voice/start")
-    def sd_voice_start(request: Request) -> dict[str, object]:
+    def sd_voice_start(request: Request, output: str | None = None) -> dict[str, object]:
         _require_voice_auth(request, runtime)
         svc = _require_voice_service(runtime, require_enabled=True)
+        clean_out = str(output or "").strip().lower()
+        if clean_out in ("mac", "xiaoai", "off"):
+            return svc.start_mic(output_mode=clean_out)
         return svc.start_mic()
+
+    @app.get("/api/sd/voice/output/cycle")
+    def sd_voice_output_cycle(request: Request) -> dict[str, object]:
+        _require_voice_auth(request, runtime)
+        svc = _require_voice_service(runtime, require_enabled=True)
+        status = svc.get_status()
+        if not status.get("xiaoai_configured"):
+            raise HTTPException(status_code=400, detail="XiaoAi Pro output is not configured")
+        cur_mode = str(status.get("output_mode") or "mac").strip().lower()
+        next_mode = "mac" if cur_mode == "xiaoai" else "xiaoai"
+        _apply_settings(runtime, {"ha_voice_output_mode": next_mode})
+        label = str(status.get("xiaoai_label") or "小爱Pro") if next_mode == "xiaoai" else "Mac 音箱"
+        runtime.show_voice_notice(
+            "语音播报出口",
+            f"已切至：{label}",
+            level="info",
+            duration_sec=2.5,
+            source_badge="HA 语音",
+            sub_tag="出口切换",
+            show_progress_bar=False,
+            notice_key="ha_voice:output",
+        )
+        return {"ok": True, "output_mode": next_mode, "label": label}
 
     @app.get("/api/sd/voice/stop")
     def sd_voice_stop(request: Request) -> dict[str, object]:

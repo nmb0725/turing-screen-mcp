@@ -18,9 +18,11 @@ from .audio import (
     normalize_tts_audio,
 )
 from .ha_client import HaVoiceClient
+from .xiaoai import XiaoaiSpeakerConfig, speak_on_xiaoai_speaker, stop_xiaoai_speaker
 
 _LOGGER = logging.getLogger(__name__)
 _BUSY_STATES = frozenset({"recording", "transcribing", "thinking", "synthesizing"})
+_VALID_OUTPUT_MODES = frozenset({"mac", "xiaoai", "off"})
 
 
 class HaVoiceService:
@@ -35,6 +37,7 @@ class HaVoiceService:
         player: MacAudioPlayer | None = None,
         recorder: MacMicRecorder | None = None,
         cache: TTSAudioCache | None = None,
+        xiaoai_cfg: XiaoaiSpeakerConfig | None = None,
         on_overlay_update: Callable[..., None] | None = None,
         on_overlay_clear: Callable[[], None] | None = None,
         remote_audio_ttl_sec: float = 6.0,
@@ -47,12 +50,16 @@ class HaVoiceService:
         self._player = player or MacAudioPlayer(logger=self._logger)
         self._recorder = recorder or MacMicRecorder(logger=self._logger)
         self._cache = cache or TTSAudioCache()
+        self._xiaoai_cfg = xiaoai_cfg or XiaoaiSpeakerConfig()
         self._on_overlay_update = on_overlay_update
         self._on_overlay_clear = on_overlay_clear
         self._remote_audio_ttl_sec = max(1.0, float(remote_audio_ttl_sec))
 
         self._lock = threading.Lock()
         self._remote_audio_last_seen = 0.0
+        self._xiaoai_active_until = 0.0
+        self._xiaoai_mode = ""
+        self._session_output_mode: str | None = None
         self._seq = 1
         self._counter = 0
         self._state = "idle"
@@ -80,7 +87,50 @@ class HaVoiceService:
         with self._lock:
             return self._session_id == session_id
 
+    def _xiaoai_configured(self) -> bool:
+        return self._xiaoai_cfg.is_configured()
+
+    def _xiaoai_label(self) -> str:
+        return self._xiaoai_cfg.display_label()
+
+    def _is_xiaoai_active(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._xiaoai_active_until
+
+    def _set_xiaoai_active(self, est_sec: float) -> None:
+        with self._lock:
+            self._xiaoai_active_until = time.monotonic() + max(1.0, float(est_sec))
+
+    def _stop_xiaoai_quietly(self, *, force: bool = False) -> bool:
+        if not self._xiaoai_configured() or not self._client.is_configured():
+            return False
+        with self._lock:
+            active = time.monotonic() < self._xiaoai_active_until
+            if not force and not active:
+                return False
+            self._xiaoai_active_until = 0.0
+        return stop_xiaoai_speaker(self._client, self._xiaoai_cfg, logger=self._logger)
+
+    def _resolve_output_mode(
+        self,
+        output_mode: str | None = None,
+        *,
+        play_audio: bool | None = None,
+    ) -> tuple[str, bool]:
+        """Return (effective_mode, skip_local_tts_download_and_cache)."""
+        raw_out = str(output_mode or "").strip().lower()
+        if raw_out in _VALID_OUTPUT_MODES:
+            return raw_out, raw_out in ("xiaoai", "off")
+        if play_audio is not None:
+            return ("mac" if play_audio else "off"), False
+        cfg_mode = str(self.voice_cfg.output_mode or "").strip().lower()
+        if cfg_mode in _VALID_OUTPUT_MODES:
+            return cfg_mode, cfg_mode in ("xiaoai", "off")
+        fallback = "mac" if self.voice_cfg.mac_play else "off"
+        return fallback, fallback == "off"
+
     def _snapshot_session_locked(self) -> dict[str, Any]:
+        eff_mode, _ = self._resolve_output_mode(self._session_output_mode)
         return {
             "state": self._state,
             "target": self._target,
@@ -95,6 +145,8 @@ class HaVoiceService:
             "clip_id": self._clip_id,
             "clip_url": self._clip_url,
             "audio_played": self._audio_played,
+            "output_mode": eff_mode,
+            "xiaoai_mode": self._xiaoai_mode,
             "error": self._error,
             "updated_at": round(self._updated_at, 3),
         }
@@ -170,19 +222,25 @@ class HaVoiceService:
         with self._lock:
             seq = self._seq
             session = self._snapshot_session_locked()
+        xiaoai_playing = self._is_xiaoai_active()
+        eff_mode, _ = self._resolve_output_mode()
         return {
             "seq": seq,
             "enabled": bool(self.voice_cfg.enabled),
             "ha_configured": self._client.is_configured(),
             "assist_agent_id": self.voice_cfg.assist_agent_id,
             "mac_play": bool(self.voice_cfg.mac_play),
+            "output_mode": eff_mode,
+            "xiaoai_configured": self._xiaoai_configured(),
+            "xiaoai_label": self._xiaoai_label(),
+            "xiaoai_playing": xiaoai_playing,
             "remote_audio_active": self.has_active_remote_audio(),
             "auto_overlay": bool(self.voice_cfg.auto_overlay),
             "reply_duration_sec": float(self.voice_cfg.reply_duration_sec),
             "ffmpeg_available": bool(find_ffmpeg_bin()),
             "afplay_available": bool(find_afplay_bin()),
             "recording": self._recorder.is_recording(),
-            "playing": self._player.is_playing(),
+            "playing": bool(self._player.is_playing() or xiaoai_playing),
             "session": session,
         }
 
@@ -216,6 +274,7 @@ class HaVoiceService:
         language: str | None = None,
         agent_id: str | None = None,
         play_audio: bool | None = None,
+        output_mode: str | None = None,
         show_overlay: bool | None = None,
         session_id: str | None = None,
         skip_tts: bool = False,
@@ -230,6 +289,7 @@ class HaVoiceService:
                 "session": self._snapshot_session(),
             }
 
+        eff_mode, skip_local_tts = self._resolve_output_mode(output_mode, play_audio=play_audio)
         sid = session_id or self._next_session_id()
         with self._lock:
             if session_id is not None and self._session_id != session_id:
@@ -248,6 +308,8 @@ class HaVoiceService:
             self._clip_id = ""
             self._clip_url = ""
             self._audio_played = False
+            self._xiaoai_mode = ""
+            self._session_output_mode = eff_mode
             self._error = ""
             self._updated_at = time.time()
             self._seq += 1
@@ -299,7 +361,10 @@ class HaVoiceService:
                 "session": self._snapshot_session(),
             }
 
-        has_tts = (not skip_tts) and bool((self.voice_cfg.tts_engine_id or "").strip())
+        use_xiaoai = (not skip_tts) and eff_mode == "xiaoai"
+        has_tts = (not skip_tts) and (
+            use_xiaoai or ((not skip_local_tts) and bool((self.voice_cfg.tts_engine_id or "").strip()))
+        )
         with self._lock:
             if self._session_id != sid:
                 return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session_locked()}
@@ -311,11 +376,13 @@ class HaVoiceService:
             self._seq += 1
 
         # Emit the final-layout green card once immediately so font size & progress bar never jump after TTS.
+        overlay_meta = f"播报：{self._xiaoai_label()}" if use_xiaoai else ""
         self._emit_overlay(
             clean_text,
             assist_res.reply,
             level="ok",
             sub_tag="已回复",
+            meta_text=overlay_meta,
             duration_sec=float(self.voice_cfg.reply_duration_sec),
             show_progress_bar=True,
             show_overlay=show_overlay,
@@ -332,8 +399,28 @@ class HaVoiceService:
         audio_played = False
         clip_id = ""
         clip_url = ""
+        xiaoai_mode = ""
 
-        if has_tts:
+        if use_xiaoai:
+            xres = speak_on_xiaoai_speaker(
+                self._client,
+                self._xiaoai_cfg,
+                assist_res.reply,
+                tts_engine_id=self.voice_cfg.tts_engine_id,
+                tts_timeout_sec=float(self.voice_cfg.tts_timeout_sec),
+                cancel_check=lambda: not self._is_active_session(sid),
+                logger=self._logger,
+            )
+            if xres.get("cancelled") or not self._is_active_session(sid):
+                return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session()}
+            xiaoai_mode = str(xres.get("xiaoai_mode") or "")
+            tts_payload["ok"] = bool(xres.get("tts_ok"))
+            tts_payload["error"] = str(xres.get("tts_error") or "")
+            tts_payload["xiaoai_mode"] = xiaoai_mode
+            audio_played = bool(xres.get("audio_played"))
+            if audio_played:
+                self._set_xiaoai_active(float(xres.get("xiaoai_est_sec") or 5.0))
+        elif has_tts:
             tts_res = self._client.synthesize_tts(assist_res.reply, language=language)
             if not self._is_active_session(sid):
                 return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session()}
@@ -356,7 +443,7 @@ class HaVoiceService:
                 except ValueError as exc:
                     tts_payload["error"] = str(exc)
 
-                eff_play = self.voice_cfg.mac_play if play_audio is None else bool(play_audio)
+                eff_play = (eff_mode == "mac") if play_audio is None else bool(play_audio)
                 if play_audio is None and eff_play and self.has_active_remote_audio():
                     eff_play = False
                 if eff_play:
@@ -379,17 +466,19 @@ class HaVoiceService:
             self._clip_id = clip_id
             self._clip_url = clip_url
             self._audio_played = audio_played
-            self._state = "playing" if audio_played else "done"
+            self._xiaoai_mode = xiaoai_mode
+            self._state = "playing" if (audio_played and not use_xiaoai) else "done"
             self._updated_at = time.time()
             self._seq += 1
 
         if has_tts and not tts_payload["ok"] and tts_payload["error"]:
+            err_prefix = "小爱播报失败" if use_xiaoai else "TTS 失败"
             self._emit_overlay(
                 clean_text,
                 assist_res.reply,
                 level="ok",
                 sub_tag="已回复",
-                meta_text=f"TTS 失败：{tts_payload['error']}",
+                meta_text=f"{err_prefix}：{tts_payload['error']}",
                 duration_sec=float(self.voice_cfg.reply_duration_sec),
                 show_progress_bar=True,
                 show_overlay=show_overlay,
@@ -406,6 +495,7 @@ class HaVoiceService:
                 "agent_id": assist_res.agent_id,
             },
             "tts": tts_payload,
+            "output_mode": eff_mode,
             "audio_played": audio_played,
             "session": self._snapshot_session(),
         }
@@ -417,6 +507,7 @@ class HaVoiceService:
         language: str | None = None,
         agent_id: str | None = None,
         play_audio: bool | None = None,
+        output_mode: str | None = None,
         show_overlay: bool | None = None,
         session_id: str | None = None,
     ) -> dict[str, Any]:
@@ -502,6 +593,7 @@ class HaVoiceService:
             language=language,
             agent_id=agent_id,
             play_audio=play_audio,
+            output_mode=output_mode,
             show_overlay=show_overlay,
             session_id=sid,
         )
@@ -514,6 +606,7 @@ class HaVoiceService:
         *,
         language: str | None = None,
         play_audio: bool | None = None,
+        output_mode: str | None = None,
         show_overlay: bool | None = None,
     ) -> dict[str, Any]:
         clean_text = str(text or "").strip()
@@ -526,10 +619,11 @@ class HaVoiceService:
                 "session": self._snapshot_session(),
             }
 
+        eff_mode, skip_local_tts = self._resolve_output_mode(output_mode, play_audio=play_audio)
         sid = self._next_session_id()
         with self._lock:
             self._session_id = sid
-            self._state = "synthesizing"
+            self._state = "done" if (eff_mode == "off" and skip_local_tts) else "synthesizing"
             self._target = "ha"
             self._stt_text = ""
             self._query = ""
@@ -537,9 +631,105 @@ class HaVoiceService:
             self._clip_id = ""
             self._clip_url = ""
             self._audio_played = False
+            self._xiaoai_mode = ""
+            self._session_output_mode = eff_mode
             self._error = ""
             self._updated_at = time.time()
             self._seq += 1
+
+        if eff_mode == "xiaoai":
+            xres = speak_on_xiaoai_speaker(
+                self._client,
+                self._xiaoai_cfg,
+                clean_text,
+                tts_engine_id=self.voice_cfg.tts_engine_id,
+                tts_timeout_sec=float(self.voice_cfg.tts_timeout_sec),
+                cancel_check=lambda: not self._is_active_session(sid),
+                logger=self._logger,
+            )
+            if xres.get("cancelled") or not self._is_active_session(sid):
+                return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session()}
+            ok = bool(xres.get("tts_ok"))
+            err = str(xres.get("tts_error") or "")
+            audio_played = bool(xres.get("audio_played"))
+            xiaoai_mode = str(xres.get("xiaoai_mode") or "")
+            if audio_played:
+                self._set_xiaoai_active(float(xres.get("xiaoai_est_sec") or 5.0))
+            with self._lock:
+                if self._session_id != sid:
+                    return {"ok": False, "cancelled": True, "session_id": sid, "session": self._snapshot_session_locked()}
+                self._audio_played = audio_played
+                self._xiaoai_mode = xiaoai_mode
+                self._error = "" if ok else (err or "小爱音箱播报失败")
+                self._state = "done" if ok else "error"
+                self._updated_at = time.time()
+                self._seq += 1
+            if ok:
+                self._emit_overlay(
+                    "语音播报",
+                    clean_text,
+                    level="ok",
+                    sub_tag=f"{self._xiaoai_label()} 播报",
+                    duration_sec=float(self.voice_cfg.reply_duration_sec),
+                    show_progress_bar=True,
+                    show_overlay=show_overlay,
+                )
+            else:
+                self._emit_overlay(
+                    "语音播报失败",
+                    err or "小爱音箱播报失败",
+                    level="alert",
+                    sub_tag="异常",
+                    duration_sec=6.0,
+                    show_progress_bar=True,
+                    show_overlay=show_overlay,
+                )
+            return {
+                "ok": ok,
+                "session_id": sid,
+                "text": clean_text,
+                "output_mode": eff_mode,
+                "tts": {
+                    "ok": ok,
+                    "engine_id": self.voice_cfg.tts_engine_id,
+                    "content_type": "",
+                    "clip_id": "",
+                    "clip_url": "",
+                    "xiaoai_mode": xiaoai_mode,
+                    "error": err,
+                },
+                "audio_played": audio_played,
+                "error": "" if ok else (err or "小爱音箱播报失败"),
+                "session": self._snapshot_session(),
+            }
+
+        if eff_mode == "off" and skip_local_tts:
+            self._emit_overlay(
+                "语音播报",
+                clean_text,
+                level="ok",
+                sub_tag="仅文字",
+                duration_sec=float(self.voice_cfg.reply_duration_sec),
+                show_progress_bar=True,
+                show_overlay=show_overlay,
+            )
+            return {
+                "ok": True,
+                "session_id": sid,
+                "text": clean_text,
+                "output_mode": eff_mode,
+                "tts": {
+                    "ok": False,
+                    "engine_id": self.voice_cfg.tts_engine_id,
+                    "content_type": "",
+                    "clip_id": "",
+                    "clip_url": "",
+                    "error": "",
+                },
+                "audio_played": False,
+                "error": "",
+                "session": self._snapshot_session(),
+            }
 
         tts_res = self._client.synthesize_tts(clean_text, language=language)
         if not self._is_active_session(sid):
@@ -629,7 +819,7 @@ class HaVoiceService:
             "session": self._snapshot_session(),
         }
 
-    def start_mic(self) -> dict[str, Any]:
+    def start_mic(self, *, output_mode: str | None = None) -> dict[str, Any]:
         if not self._client.is_configured():
             return {
                 "ok": False,
@@ -638,6 +828,8 @@ class HaVoiceService:
                 "session": self._snapshot_session(),
             }
 
+        clean_out = str(output_mode or "").strip().lower()
+        eff_override = clean_out if clean_out in _VALID_OUTPUT_MODES else None
         with self._lock:
             if self._state in _BUSY_STATES or self._recorder.is_recording():
                 return {
@@ -661,12 +853,15 @@ class HaVoiceService:
             self._clip_id = ""
             self._clip_url = ""
             self._audio_played = False
+            self._xiaoai_mode = ""
+            self._session_output_mode = eff_override
             self._error = ""
             self._updated_at = time.time()
             self._seq += 1
 
         # Stop any active playback before opening the mic so it won't capture speaker tail.
         self._player.stop()
+        self._stop_xiaoai_quietly(force=False)
 
         self._emit_overlay(
             "正在聆听…",
@@ -715,7 +910,7 @@ class HaVoiceService:
                     show_progress_bar=True,
                 )
                 return
-            self.process_audio(wav_bytes, session_id=target_sid)
+            self.process_audio(wav_bytes, output_mode=eff_override, session_id=target_sid)
 
         started = self._recorder.start(
             sid,
@@ -757,8 +952,9 @@ class HaVoiceService:
                 "action": "recording_stopping",
                 "session": self._snapshot_session(),
             }
-        if cur_state == "playing" or self._player.is_playing():
+        if cur_state == "playing" or self._player.is_playing() or self._is_xiaoai_active():
             self._player.stop()
+            xiaoai_stopped = self._stop_xiaoai_quietly(force=False)
             with self._lock:
                 if self._state == "playing":
                     self._state = "done"
@@ -767,6 +963,7 @@ class HaVoiceService:
             return {
                 "ok": True,
                 "action": "playback_stopped",
+                "xiaoai_stopped": bool(xiaoai_stopped),
                 "session": self._snapshot_session(),
             }
         return {
@@ -776,8 +973,9 @@ class HaVoiceService:
         }
 
     def stop_playback(self) -> dict[str, Any]:
-        """Stop active Mac TTS playback immediately while preserving reply text and replay clip."""
+        """Stop active playback immediately while preserving reply text and replay clip."""
         self._player.stop()
+        xiaoai_stopped = self._stop_xiaoai_quietly(force=False)
         with self._lock:
             was_playing = self._state == "playing"
             if was_playing:
@@ -786,16 +984,17 @@ class HaVoiceService:
                 self._seq += 1
         return {
             "ok": True,
-            "stopped": was_playing,
+            "stopped": bool(was_playing or xiaoai_stopped),
+            "xiaoai_stopped": bool(xiaoai_stopped),
             "session": self._snapshot_session(),
         }
 
-    def toggle_mic(self) -> dict[str, Any]:
+    def toggle_mic(self, *, output_mode: str | None = None) -> dict[str, Any]:
         with self._lock:
             cur_state = self._state
         if cur_state == "recording" or self._recorder.is_recording():
             return self.stop_mic()
-        if cur_state == "playing" or self._player.is_playing():
+        if cur_state == "playing" or self._player.is_playing() or self._is_xiaoai_active():
             return self.stop_mic()
         if cur_state in ("transcribing", "thinking", "synthesizing"):
             return {
@@ -803,7 +1002,7 @@ class HaVoiceService:
                 "action": "busy",
                 "session": self._snapshot_session(),
             }
-        return self.start_mic()
+        return self.start_mic(output_mode=output_mode)
 
     def cancel(self) -> dict[str, Any]:
         with self._lock:
@@ -819,6 +1018,7 @@ class HaVoiceService:
             self._seq += 1
         self._recorder.cancel()
         self._player.stop()
+        self._stop_xiaoai_quietly(force=False)
         self._clear_overlay()
         return {
             "ok": True,

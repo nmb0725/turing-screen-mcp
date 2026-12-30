@@ -43,6 +43,7 @@ from turing_screen.voice.ha_client import (
     sanitize_voice_text,
 )
 from turing_screen.voice.service import HaVoiceService
+from turing_screen.voice.xiaoai import XiaoaiSpeakerConfig
 
 
 def _make_pcm(amplitude: int, duration_ms: int, sample_rate: int = PCM_SAMPLE_RATE) -> bytes:
@@ -101,6 +102,7 @@ def test_ha_voice_config_defaults_and_yaml_parsing(tmp_path):
     assert defaults.stt_engine_id == "stt.openai"
     assert defaults.tts_engine_id == "tts.openai"
     assert defaults.mac_play is True
+    assert defaults.output_mode == "mac"
     assert defaults.auto_overlay is True
     assert defaults.reply_duration_sec == 15.0
     assert defaults.mic_device == ":default"
@@ -129,6 +131,16 @@ def test_ha_voice_config_defaults_and_yaml_parsing(tmp_path):
     assert custom.max_record_sec == 3.0
     assert custom.vad_silence_ms == 300
     assert custom.api_token == "my-lan-token"
+
+    legacy_path = tmp_path / "legacy.yaml"
+    legacy_path.write_text("ha_voice:\n  enabled: true\n  mac_play: false\n", encoding="utf-8")
+    legacy = load_config(legacy_path).ha_voice
+    assert legacy.mac_play is False and legacy.output_mode == "off"
+
+    xiaoai_path = tmp_path / "xiaoai.yaml"
+    xiaoai_path.write_text('ha_voice:\n  enabled: true\n  output_mode: "xiaoai"\n', encoding="utf-8")
+    xcfg = load_config(xiaoai_path).ha_voice
+    assert xcfg.output_mode == "xiaoai" and xcfg.mac_play is False
 
 
 def test_ha_voice_client_helpers():
@@ -920,4 +932,171 @@ def test_voice_service_stop_playback_preserves_replay(tmp_path):
     assert snap["clip_id"] == "clip_test_1"
     assert snap["clip_url"] == "/api/desk/tts/clip_test_1"
     assert svc.get_seq() == before_seq + 1
+
+
+def test_ha_voice_xiaoai_output_option_a_and_sd_routes(tmp_path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        """ha_api:
+  enabled: true
+  url: "http://127.0.0.1:8123"
+  token: "secret-token"
+
+ha_voice:
+  enabled: true
+  output_mode: "xiaoai"
+  auto_overlay: true
+  reply_duration_sec: 12.0
+
+desk_console:
+  enabled: true
+  xiaoai_enabled: true
+  xiaoai_label: "小爱Pro"
+  xiaoai_play_notify_entity_id: "notify.test_lx06_play"
+  xiaoai_stop_notify_entity_id: "notify.test_lx06_stop"
+  xiaoai_media_player_entity_id: "media_player.test_lx06_play"
+  xiaoai_use_tts_entity_id: "input_boolean.test_use_tts"
+
+pages:
+  - id: desk_home
+    title: Home
+    type: desk_home
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    runtime = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_codex_hud=False,
+        enable_dsh_hud=False,
+        enable_ha_voice=False,
+        enable_desk_console=False,
+        enable_sleep_sync=False,
+    )
+    x_cfg = runtime._build_ha_voice_xiaoai_cfg()
+    assert x_cfg.is_configured() is True and x_cfg.display_label() == "小爱Pro"
+    assert x_cfg.play_notify_entity_id == "notify.test_lx06_play"
+
+    use_tts_state = {"state": "off"}
+    svc_calls: list[tuple[str, str, dict]] = []
+    overlays: list[dict] = []
+
+    mock_client = MagicMock()
+    mock_client.is_configured.return_value = True
+    mock_client.ask_assist.return_value = MagicMock(
+        ok=True,
+        reply="**书房**\n- 温度 23 度",
+        response_type="query_answer",
+        agent_id="conversation.qw38",
+        error="",
+    )
+    mock_client.get_entity_state.side_effect = lambda eid, timeout=5.0: (
+        dict(use_tts_state),
+        "",
+    )
+    mock_client.call_service.side_effect = lambda dom, svc_name, payload, timeout=10.0: (
+        svc_calls.append((dom, svc_name, dict(payload))) or (True, "")
+    )
+    mock_player = MagicMock()
+    mock_player.is_playing.return_value = False
+    mock_rec = MagicMock()
+    mock_rec.is_recording.return_value = False
+    mock_rec.start.return_value = True
+
+    svc = HaVoiceService(
+        cfg.ha_api,
+        cfg.ha_voice,
+        client=mock_client,
+        player=mock_player,
+        recorder=mock_rec,
+        xiaoai_cfg=x_cfg,
+        on_overlay_update=lambda title, body, **kw: overlays.append({"title": title, "body": body, **kw}),
+    )
+    runtime._ha_voice_service = svc
+
+    # 1. Default output_mode="xiaoai" + native voice (input_boolean=off)
+    res_n = svc.ask_text("书房几度")
+    assert res_n["ok"] is True and res_n["output_mode"] == "xiaoai" and res_n["audio_played"] is True
+    assert res_n["tts"]["xiaoai_mode"] == "native" and res_n["tts"]["clip_url"] == ""
+    mock_client.synthesize_tts.assert_not_called()
+    mock_player.play.assert_not_called()
+    assert len(svc_calls) == 1 and svc_calls[0][0:2] == ("notify", "send_message")
+    msg_arr = json.loads(svc_calls[0][2]["message"])
+    assert "**" not in msg_arr[0] and "书房" in msg_arr[0] and "23 度" in msg_arr[0]
+    ok_cards = [o for o in overlays if o["level"] == "ok"]
+    assert len(ok_cards) == 1 and "小爱Pro" in ok_cards[0]["meta_text"]
+    assert svc.get_status()["xiaoai_playing"] is True and svc.get_status()["playing"] is True
+
+    # 2. Option A: pressing toggle while XiaoAi is playing stops XiaoAi without starting mic
+    svc_calls.clear()
+    t_stop = svc.toggle_mic()
+    assert t_stop["action"] == "playback_stopped" and t_stop["xiaoai_stopped"] is True
+    assert [(d, s) for d, s, _ in svc_calls] == [
+        ("notify", "send_message"),
+        ("media_player", "media_pause"),
+    ]
+    mock_rec.start.assert_not_called()
+    assert svc.get_status()["xiaoai_playing"] is False
+
+    # Pressing toggle again starts recording
+    t_rec = svc.toggle_mic()
+    assert t_rec["action"] == "recording_started"
+    mock_rec.start.assert_called_once()
+    svc.cancel()
+
+    # 3. Custom voice (input_boolean=on) calls tts.speak without `language` or volume calls
+    use_tts_state["state"] = "on"
+    svc_calls.clear()
+    res_t = svc.speak_text("测试自定义声线")
+    assert res_t["ok"] is True and res_t["tts"]["xiaoai_mode"] == "ha_tts"
+    assert len(svc_calls) == 1 and svc_calls[0][0:2] == ("tts", "speak")
+    assert "language" not in svc_calls[0][2]
+    assert svc_calls[0][2]["media_player_entity_id"] == "media_player.test_lx06_play"
+
+    # 4. output_mode="off" skips TTS completely
+    svc_calls.clear()
+    res_off = svc.ask_text("静音问答", output_mode="off")
+    assert res_off["ok"] is True and res_off["output_mode"] == "off" and res_off["audio_played"] is False
+    assert svc_calls == []
+    mock_client.synthesize_tts.assert_not_called()
+
+    # 5. Stream Deck ?output= override & /api/sd/voice/output/cycle
+    app = create_app(runtime, manage_lifecycle=False)
+    lb = TestClient(app, client=("127.0.0.1", 50000))
+    mock_toggle_svc = MagicMock()
+    mock_toggle_svc.get_status.return_value = {
+        "enabled": True,
+        "output_mode": "xiaoai",
+        "xiaoai_configured": True,
+        "xiaoai_label": "小爱Pro",
+        "session": {"state": "idle"},
+    }
+    mock_toggle_svc.toggle_mic.return_value = {"ok": True, "action": "recording_started"}
+    runtime._ha_voice_service = mock_toggle_svc
+
+    assert lb.get("/api/sd/voice/toggle?output=mac").status_code == 200
+    mock_toggle_svc.toggle_mic.assert_called_with(output_mode="mac")
+    assert lb.get("/api/sd/voice/toggle?output=xiaoai").status_code == 200
+    mock_toggle_svc.toggle_mic.assert_called_with(output_mode="xiaoai")
+
+    c1 = lb.get("/api/sd/voice/output/cycle")
+    assert c1.status_code == 200 and c1.json()["output_mode"] == "mac"
+    assert load_config(cfg_path).ha_voice.output_mode == "mac"
+    assert load_config(cfg_path).ha_voice.mac_play is True
+
+    mock_toggle_svc.get_status.return_value["output_mode"] = "mac"
+    c2 = lb.get("/api/sd/voice/output/cycle")
+    assert c2.status_code == 200 and c2.json()["output_mode"] == "xiaoai"
+    assert load_config(cfg_path).ha_voice.output_mode == "xiaoai"
+    assert load_config(cfg_path).ha_voice.mac_play is False
+
+    # 400 when XiaoAi is unconfigured
+    mock_toggle_svc.get_status.return_value["xiaoai_configured"] = False
+    assert lb.get("/api/sd/voice/output/cycle").status_code == 400
+    assert "opt-ha_voice_output_mode" in lb.get("/settings").text
 

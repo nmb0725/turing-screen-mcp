@@ -113,6 +113,7 @@ ha_voice:
   stt_engine_id: "stt.openai"
   tts_engine_id: "tts.openai"
   mac_play: true
+  # output_mode: "mac"  # mac | xiaoai | off (xiaoai reuses desk_console.xiaoai_* entity IDs unless overridden here)
   auto_overlay: true
   reply_duration_sec: 15.0
   mic_device: ":default"

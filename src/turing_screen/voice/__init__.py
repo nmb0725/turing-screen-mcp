@@ -3,6 +3,7 @@
 from .audio import MacAudioPlayer, MacMicRecorder, TTSAudioCache
 from .ha_client import AssistResult, HaVoiceClient, STTResult, TTSAudio
 from .service import HaVoiceService
+from .xiaoai import XiaoaiSpeakerConfig, clean_xiaoai_speech_text
 
 __all__ = [
     "AssistResult",
@@ -13,4 +14,6 @@ __all__ = [
     "STTResult",
     "TTSAudio",
     "TTSAudioCache",
+    "XiaoaiSpeakerConfig",
+    "clean_xiaoai_speech_text",
 ]

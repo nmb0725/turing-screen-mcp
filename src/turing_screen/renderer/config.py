@@ -144,6 +144,12 @@ class HaVoiceConfig:
     stt_engine_id: str = "stt.openai"
     tts_engine_id: str = "tts.openai"
     mac_play: bool = True
+    output_mode: str = "mac"  # mac | xiaoai | off
+    xiaoai_label: str = ""
+    xiaoai_play_notify_entity_id: str = ""
+    xiaoai_stop_notify_entity_id: str = ""
+    xiaoai_media_player_entity_id: str = ""
+    xiaoai_use_tts_entity_id: str = ""
     auto_overlay: bool = True
     reply_duration_sec: float = 15.0
     mic_device: str = ":default"
@@ -618,13 +624,35 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
     )
 
     voice_raw = raw_data.get("ha_voice", {}) or {}
+    raw_mac_play = bool(voice_raw.get("mac_play", True))
+    raw_output_mode = str(voice_raw.get("output_mode", "") or "").strip().lower()
+    if raw_output_mode in ("mac", "xiaoai", "off"):
+        eff_output_mode = raw_output_mode
+        eff_mac_play = eff_output_mode == "mac"
+    else:
+        eff_output_mode = "mac" if raw_mac_play else "off"
+        eff_mac_play = raw_mac_play
     ha_voice = HaVoiceConfig(
         enabled=bool(voice_raw.get("enabled", False)),
         language=str(voice_raw.get("language", "zh-CN") or "zh-CN").strip(),
         assist_agent_id=str(voice_raw.get("assist_agent_id", "") or "").strip(),
         stt_engine_id=str(voice_raw.get("stt_engine_id", "stt.openai") or "stt.openai").strip(),
         tts_engine_id=str(voice_raw.get("tts_engine_id", "tts.openai") or "tts.openai").strip(),
-        mac_play=bool(voice_raw.get("mac_play", True)),
+        mac_play=eff_mac_play,
+        output_mode=eff_output_mode,
+        xiaoai_label=str(voice_raw.get("xiaoai_label", "") or "").strip(),
+        xiaoai_play_notify_entity_id=str(
+            voice_raw.get("xiaoai_play_notify_entity_id", "") or ""
+        ).strip(),
+        xiaoai_stop_notify_entity_id=str(
+            voice_raw.get("xiaoai_stop_notify_entity_id", "") or ""
+        ).strip(),
+        xiaoai_media_player_entity_id=str(
+            voice_raw.get("xiaoai_media_player_entity_id", "") or ""
+        ).strip(),
+        xiaoai_use_tts_entity_id=str(
+            voice_raw.get("xiaoai_use_tts_entity_id", "") or ""
+        ).strip(),
         auto_overlay=bool(voice_raw.get("auto_overlay", True)),
         reply_duration_sec=max(
             3.0,

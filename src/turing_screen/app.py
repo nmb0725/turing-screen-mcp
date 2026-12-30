@@ -53,7 +53,7 @@ from .state import (
     MediaPlaybackState,
     NoticeOverlay,
 )
-from .voice import HaVoiceService
+from .voice import HaVoiceService, XiaoaiSpeakerConfig
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -192,6 +192,7 @@ class DisplayRuntime:
             HaVoiceService(
                 self.config.ha_api,
                 self.config.ha_voice,
+                xiaoai_cfg=self._build_ha_voice_xiaoai_cfg(),
                 on_overlay_update=self.show_voice_notice,
                 on_overlay_clear=self.clear_voice_notice,
             )
@@ -2868,6 +2869,27 @@ class DisplayRuntime:
         )
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self.wake_loop()
+
+    def _build_ha_voice_xiaoai_cfg(self) -> XiaoaiSpeakerConfig:
+        hv = self.config.ha_voice
+        dc = self.config.desk_console
+        play_notify = (hv.xiaoai_play_notify_entity_id or dc.xiaoai_play_notify_entity_id or "").strip()
+        stop_notify = (hv.xiaoai_stop_notify_entity_id or dc.xiaoai_stop_notify_entity_id or "").strip()
+        media_player = (hv.xiaoai_media_player_entity_id or dc.xiaoai_media_player_entity_id or "").strip()
+        use_tts = (hv.xiaoai_use_tts_entity_id or dc.xiaoai_use_tts_entity_id or "").strip()
+        label = (hv.xiaoai_label or dc.xiaoai_label or "小爱Pro").strip() or "小爱Pro"
+        enabled = bool(play_notify or media_player) and (
+            bool(dc.xiaoai_enabled)
+            or bool(hv.xiaoai_play_notify_entity_id or hv.xiaoai_media_player_entity_id)
+        )
+        return XiaoaiSpeakerConfig(
+            enabled=enabled,
+            label=label,
+            play_notify_entity_id=play_notify,
+            stop_notify_entity_id=stop_notify,
+            media_player_entity_id=media_player,
+            use_tts_entity_id=use_tts,
+        )
 
     def get_ha_voice_service(self) -> HaVoiceService | None:
         return self._ha_voice_service

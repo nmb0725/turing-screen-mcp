@@ -28,6 +28,12 @@ from ..voice.audio import (
     transcode_to_wav_16k_mono,
 )
 from ..voice.ha_client import MAX_STT_AUDIO_BYTES, HaVoiceClient
+from ..voice.xiaoai import (
+    XiaoaiSpeakerConfig,
+    clean_xiaoai_speech_text,
+    speak_on_xiaoai_speaker,
+    stop_xiaoai_speaker,
+)
 from .orca_hub import transcribe_openai_wav
 
 _LOGGER = logging.getLogger(__name__)
@@ -40,32 +46,6 @@ MAX_JOBS_KEPT = 12
 MAX_MIC_REPORT_CHARS = 16384
 _CLIP_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 _JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-_MD_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
-_MD_HEADING_RE = re.compile(r"(?m)^\s*#+\s*")
-_MD_BULLET_RE = re.compile(r"(?m)^\s*[-*•]\s+")
-_NEWLINE_RE = re.compile(r"\r?\n+")
-_MULTI_COMMA_RE = re.compile(r"，{2,}")
-_MULTI_SPACE_RE = re.compile(r"\s{2,}")
-_TRIM_EDGE_RE = re.compile(r"^[\s，]+|[\s，]+$")
-
-
-def clean_xiaoai_speech_text(text: str, *, max_chars: int = 500) -> str:
-    """Strip Markdown formatting so a speaker reads replies naturally."""
-    s = str(text or "")
-    s = _MD_LINK_RE.sub(r"\1", s)
-    s = _MD_CODE_BLOCK_RE.sub("", s)
-    s = s.replace("**", "").replace("__", "").replace("`", "")
-    s = _MD_HEADING_RE.sub("", s)
-    s = _MD_BULLET_RE.sub("", s)
-    s = s.replace("*", "")
-    s = _NEWLINE_RE.sub("，", s)
-    s = _MULTI_COMMA_RE.sub("，", s)
-    s = _MULTI_SPACE_RE.sub(" ", s)
-    s = _TRIM_EDGE_RE.sub("", s)
-    if max_chars > 0 and len(s) > max_chars:
-        s = s[:max_chars].strip()
-    return s
 
 
 def _normalize_playback(raw: str | None, *, default: str = "ipad") -> str:
@@ -121,23 +101,24 @@ class DeskVoiceBridge:
     def _tts_configured(self) -> bool:
         return bool((self.voice_cfg.tts_engine_id or "").strip())
 
+    def _xiaoai_speaker_cfg(self) -> XiaoaiSpeakerConfig:
+        return XiaoaiSpeakerConfig(
+            enabled=bool(self.desk_cfg.xiaoai_enabled),
+            label=str(self.desk_cfg.xiaoai_label or "小爱Pro").strip() or "小爱Pro",
+            play_notify_entity_id=str(self.desk_cfg.xiaoai_play_notify_entity_id or "").strip(),
+            stop_notify_entity_id=str(self.desk_cfg.xiaoai_stop_notify_entity_id or "").strip(),
+            media_player_entity_id=str(self.desk_cfg.xiaoai_media_player_entity_id or "").strip(),
+            use_tts_entity_id=str(self.desk_cfg.xiaoai_use_tts_entity_id or "").strip(),
+        )
+
     def _xiaoai_label(self) -> str:
-        return str(self.desk_cfg.xiaoai_label or "小爱Pro").strip() or "小爱Pro"
+        return self._xiaoai_speaker_cfg().display_label()
 
     def _xiaoai_configured(self) -> bool:
-        return bool(
-            self.desk_cfg.xiaoai_enabled
-            and (
-                (self.desk_cfg.xiaoai_play_notify_entity_id or "").strip()
-                or (self.desk_cfg.xiaoai_media_player_entity_id or "").strip()
-            )
-        )
+        return self._xiaoai_speaker_cfg().is_configured()
 
     def _xiaoai_use_tts_configurable(self) -> bool:
-        return bool(
-            self._xiaoai_configured()
-            and (self.desk_cfg.xiaoai_use_tts_entity_id or "").strip()
-        )
+        return self._xiaoai_speaker_cfg().use_tts_configurable()
 
     def _is_xiaoai_active(self) -> bool:
         with self._lock:
@@ -148,39 +129,15 @@ class DeskVoiceBridge:
             self._xiaoai_active_until = time.monotonic() + max(1.0, float(est_sec))
 
     def _stop_xiaoai_quietly(self, *, force: bool = False) -> bool:
-        if not self._xiaoai_configured() or not self._ha_client.is_configured():
+        speaker_cfg = self._xiaoai_speaker_cfg()
+        if not speaker_cfg.is_configured() or not self._ha_client.is_configured():
             return False
         with self._lock:
             active = time.monotonic() < self._xiaoai_active_until
             if not force and not active:
                 return False
             self._xiaoai_active_until = 0.0
-        stop_notify = (self.desk_cfg.xiaoai_stop_notify_entity_id or "").strip()
-        media_player = (self.desk_cfg.xiaoai_media_player_entity_id or "").strip()
-        stopped = False
-        if stop_notify:
-            ok, err = self._ha_client.call_service(
-                "notify",
-                "send_message",
-                {"entity_id": stop_notify, "message": '["闭嘴", true]'},
-                timeout=5.0,
-            )
-            if ok:
-                stopped = True
-            elif err:
-                self._logger.debug("XiaoAi stop notify failed: %s", err)
-        if media_player:
-            ok, err = self._ha_client.call_service(
-                "media_player",
-                "media_pause",
-                {"entity_id": media_player},
-                timeout=5.0,
-            )
-            if ok:
-                stopped = True
-            elif err:
-                self._logger.debug("XiaoAi media_pause failed: %s", err)
-        return stopped
+        return stop_xiaoai_speaker(self._ha_client, speaker_cfg, logger=self._logger)
 
     def get_xiaoai_voice_state(self) -> dict[str, Any]:
         """Read the HA custom-voice input_boolean backing the XiaoAi Pro switch."""
@@ -261,96 +218,18 @@ class DeskVoiceBridge:
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Speak reply text via HA XiaoAi Pro without changing speaker volume or mute."""
-        empty_res: dict[str, Any] = {
-            "tts_ok": False,
-            "clip_id": "",
-            "clip_url": "",
-            "content_type": "",
-            "audio_played": False,
-            "xiaoai_mode": "",
-            "xiaoai_est_sec": 0.0,
-            "tts_error": "",
-        }
-        if not self._xiaoai_configured():
-            return {**empty_res, "tts_error": "未配置小爱音箱播报"}
-        if not self._ha_client.is_configured():
-            return {**empty_res, "tts_error": "Home Assistant API 未配置"}
-        clean_text = clean_xiaoai_speech_text(reply_text)
-        if not clean_text:
-            return {**empty_res, "tts_error": "无可播报的文本"}
-        if cancel_check is not None and cancel_check():
-            return {**empty_res, "cancelled": True}
-
-        play_notify = (self.desk_cfg.xiaoai_play_notify_entity_id or "").strip()
-        media_player = (self.desk_cfg.xiaoai_media_player_entity_id or "").strip()
-        use_tts_eid = (self.desk_cfg.xiaoai_use_tts_entity_id or "").strip()
-
-        use_tts = False
-        if use_tts_eid:
-            state_obj, state_err = self._ha_client.get_entity_state(use_tts_eid, timeout=5.0)
-            if state_obj is not None:
-                use_tts = str(state_obj.get("state") or "").strip().lower() == "on"
-            elif play_notify:
-                self._logger.debug("Fallback to native XiaoAi voice (state read failed): %s", state_err)
-                use_tts = False
-            else:
-                return {**empty_res, "tts_error": state_err or "无法读取 HA 自定义声线开关"}
-        elif not play_notify and media_player:
-            use_tts = True
-
-        if cancel_check is not None and cancel_check():
-            return {**empty_res, "cancelled": True}
-
-        mode = "ha_tts" if use_tts else "native"
-        if use_tts:
-            if not media_player:
-                return {**empty_res, "xiaoai_mode": mode, "tts_error": "未配置小爱 media_player 实体"}
-            if not self._tts_configured():
-                return {**empty_res, "xiaoai_mode": mode, "tts_error": "未配置 HA TTS 引擎"}
-            # Do NOT pass `language`: wyoming-openai / tts.openai rejects extra language kwargs.
-            ok, err = self._ha_client.call_service(
-                "tts",
-                "speak",
-                {
-                    "entity_id": self.voice_cfg.tts_engine_id.strip(),
-                    "media_player_entity_id": media_player,
-                    "message": clean_text[:600],
-                    "cache": True,
-                },
-                timeout=float(self.voice_cfg.tts_timeout_sec),
-            )
-        else:
-            if not play_notify:
-                return {**empty_res, "xiaoai_mode": mode, "tts_error": "未配置小爱播报 notify 实体"}
-            ok, err = self._ha_client.call_service(
-                "notify",
-                "send_message",
-                {
-                    "entity_id": play_notify,
-                    "message": json.dumps([clean_text[:240]], ensure_ascii=False),
-                },
-                timeout=10.0,
-            )
-
-        if not ok:
-            return {
-                **empty_res,
-                "xiaoai_mode": mode,
-                "tts_error": err or "小爱音箱播报失败",
-            }
-
-        est_sec = round(min(60.0, max(5.0, len(clean_text) * 0.28 + 3.5)), 1)
-        self._set_xiaoai_active(est_sec)
-        return {
-            "tts_ok": True,
-            "clip_id": "",
-            "clip_url": "",
-            "content_type": "",
-            "audio_played": True,
-            "xiaoai_mode": mode,
-            "xiaoai_est_sec": est_sec,
-            "tts_error": "",
-        }
+        res = speak_on_xiaoai_speaker(
+            self._ha_client,
+            self._xiaoai_speaker_cfg(),
+            reply_text,
+            tts_engine_id=self.voice_cfg.tts_engine_id,
+            tts_timeout_sec=float(self.voice_cfg.tts_timeout_sec),
+            cancel_check=cancel_check,
+            logger=self._logger,
+        )
+        if res.get("tts_ok"):
+            self._set_xiaoai_active(float(res.get("xiaoai_est_sec") or 5.0))
+        return res
 
     def replay_on_xiaoai(self, text: str) -> dict[str, Any]:
         """Replay a reply text directly on the configured XiaoAi Pro speaker."""
