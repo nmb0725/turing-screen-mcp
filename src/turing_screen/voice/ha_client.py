@@ -269,6 +269,52 @@ class HaVoiceClient:
             return {}
         return resp.json()
 
+    def get_entity_state(
+        self,
+        entity_id: str,
+        *,
+        timeout: float = 5.0,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Fetch a single HA entity state dict via GET /api/states/{entity_id}."""
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return None, "实体 ID 为空"
+        if not self.is_configured():
+            return None, "Home Assistant API 未配置"
+        try:
+            data = self._request_json("GET", f"/api/states/{eid}", timeout=timeout)
+        except Exception as exc:
+            return None, self._format_error(exc, prefix=f"读取 {eid} 失败")
+        if not isinstance(data, dict):
+            return None, f"读取 {eid} 返回格式异常"
+        return data, ""
+
+    def call_service(
+        self,
+        domain: str,
+        service: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> tuple[bool, str]:
+        """Invoke a Home Assistant service via POST /api/services/{domain}/{service}."""
+        dom = str(domain or "").strip()
+        svc = str(service or "").strip()
+        if not dom or not svc:
+            return False, "HA 服务名无效"
+        if not self.is_configured():
+            return False, "Home Assistant API 未配置"
+        try:
+            self._request_json(
+                "POST",
+                f"/api/services/{dom}/{svc}",
+                payload=dict(payload or {}),
+                timeout=timeout,
+            )
+        except Exception as exc:
+            return False, self._format_error(exc, prefix=f"调用 {dom}.{svc} 失败")
+        return True, ""
+
     def resolve_assist_agent_id(self, agent_id: str | None = None) -> str:
         """Resolve configured/override agent_id, auto-detecting a custom LLM agent when empty or 'auto'."""
         eff = (self.voice_cfg.assist_agent_id if agent_id is None else agent_id).strip()

@@ -175,6 +175,12 @@ class DeskConsoleConfig:
     orca_asr_language: str = "zh"
     orca_asr_api_key: str = ""
     orca_asr_timeout_sec: float = 30.0
+    xiaoai_enabled: bool = False
+    xiaoai_label: str = "小爱Pro"
+    xiaoai_play_notify_entity_id: str = ""
+    xiaoai_stop_notify_entity_id: str = ""
+    xiaoai_media_player_entity_id: str = ""
+    xiaoai_use_tts_entity_id: str = ""
 
 
 @dataclass(slots=True)
@@ -776,6 +782,20 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
                 ),
             ),
         ),
+        xiaoai_enabled=bool(desk_raw.get("xiaoai_enabled", False)),
+        xiaoai_label=str(desk_raw.get("xiaoai_label", "小爱Pro") or "小爱Pro").strip() or "小爱Pro",
+        xiaoai_play_notify_entity_id=str(
+            desk_raw.get("xiaoai_play_notify_entity_id", "") or ""
+        ).strip(),
+        xiaoai_stop_notify_entity_id=str(
+            desk_raw.get("xiaoai_stop_notify_entity_id", "") or ""
+        ).strip(),
+        xiaoai_media_player_entity_id=str(
+            desk_raw.get("xiaoai_media_player_entity_id", "") or ""
+        ).strip(),
+        xiaoai_use_tts_entity_id=str(
+            desk_raw.get("xiaoai_use_tts_entity_id", "") or ""
+        ).strip(),
     )
 
     return AppConfig(

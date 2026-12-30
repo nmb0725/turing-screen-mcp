@@ -143,3 +143,10 @@ desk_console:
   # orca_asr_language: "zh"
   # orca_asr_api_key: ""
   # orca_asr_timeout_sec: 30.0
+  # Optional Home Assistant speaker output for /desk (e.g. XiaoAi Pro).
+  # xiaoai_enabled: false
+  # xiaoai_label: "小爱Pro"
+  # xiaoai_play_notify_entity_id: "notify.your_speaker_play_text"
+  # xiaoai_stop_notify_entity_id: "notify.your_speaker_execute_text_directive"
+  # xiaoai_media_player_entity_id: "media_player.your_speaker_play_control"
+  # xiaoai_use_tts_entity_id: "input_boolean.your_speaker_use_tts"

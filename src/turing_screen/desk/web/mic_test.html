@@ -568,7 +568,7 @@ button:active:not(:disabled) { opacity: 0.85; }
   function unlockDummy(ctx) {
     if (!ctx) return;
     try {
-      if (ctx.state === "suspended" && typeof ctx.resume === "function") ctx.resume();
+      if (ctx.state !== "running" && ctx.state !== "closed" && typeof ctx.resume === "function") ctx.resume();
       var buf = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
       var src = ctx.createBufferSource();
       src.buffer = buf;

@@ -286,6 +286,45 @@ def test_ha_voice_client_assist_stt_and_tts():
     http_client.close()
 
 
+def test_ha_voice_client_get_state_and_call_service():
+    seen: list[tuple[str, str, dict | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen.append((request.method, request.url.path, body))
+        if request.method == "GET" and request.url.path == "/api/states/input_boolean.xiaoai_ha_use_tts":
+            return httpx.Response(200, json={"entity_id": "input_boolean.xiaoai_ha_use_tts", "state": "on"})
+        if request.method == "GET" and request.url.path == "/api/states/sensor.boom":
+            raise httpx.ConnectError("connect failed super-secret-ha-token")
+        if request.method == "POST" and request.url.path == "/api/services/notify/send_message":
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path == "/api/services/tts/speak":
+            raise httpx.ConnectError("tts failed super-secret-ha-token")
+        return httpx.Response(404)
+
+    ha_cfg = HaApiConfig(enabled=True, url="http://ha.local:8123", token="super-secret-ha-token")
+    voice_cfg = HaVoiceConfig(enabled=True)
+    http_client = httpx.Client(base_url="http://ha.local:8123", transport=httpx.MockTransport(handler))
+    client = HaVoiceClient(ha_cfg, voice_cfg, client=http_client)
+
+    st, err = client.get_entity_state("input_boolean.xiaoai_ha_use_tts")
+    assert err == "" and isinstance(st, dict) and st["state"] == "on"
+
+    st_bad, err_bad = client.get_entity_state("sensor.boom")
+    assert st_bad is None and "super-secret-ha-token" not in err_bad and "<REDACTED>" in err_bad
+
+    ok, svc_err = client.call_service("notify", "send_message", {"entity_id": "notify.demo", "message": '["hi"]'})
+    assert ok is True and svc_err == ""
+    assert seen[-1] == ("POST", "/api/services/notify/send_message", {"entity_id": "notify.demo", "message": '["hi"]'})
+
+    ok_bad, svc_err_bad = client.call_service("tts", "speak", {"entity_id": "tts.openai", "message": "hi"})
+    assert ok_bad is False and "super-secret-ha-token" not in svc_err_bad and "<REDACTED>" in svc_err_bad
+
+    assert client.get_entity_state("")[0] is None
+    assert client.call_service("", "speak")[0] is False
+    http_client.close()
+
+
 def test_audio_helpers_cache_and_player(monkeypatch):
     loud_pcm = _make_pcm(2000, 200)
     quiet_pcm = _make_pcm(10, 200)

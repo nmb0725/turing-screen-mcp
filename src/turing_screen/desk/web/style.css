@@ -232,6 +232,34 @@ button:active:not(:disabled) { opacity: 0.85; }
   border-color: var(--line);
   color: var(--muted);
 }
+.voice-hdr-right {
+  display: -webkit-inline-flex;
+  display: inline-flex;
+  -webkit-align-items: center;
+  align-items: center;
+  flex: 0 0 auto;
+  margin-left: 6px;
+}
+.voice-hdr-right .voice-badge {
+  margin-left: 6px;
+}
+.voice-tts-btn {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+  flex: 0 0 auto;
+  line-height: 1.35;
+}
+.voice-tts-btn.on {
+  background: var(--tint);
+  border-color: var(--tint-line);
+  color: var(--accent-text);
+}
 .voice-badge {
   font-size: 10.5px;
   font-weight: 700;

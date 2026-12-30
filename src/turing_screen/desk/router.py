@@ -6,7 +6,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Body, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -24,19 +24,31 @@ if TYPE_CHECKING:
 class DeskAssistRequest(BaseModel):
     text: str = Field(..., min_length=1)
     language: str = "zh-CN"
-    playback: Literal["off", "ipad", "mac"] = "off"
+    playback: Literal["off", "ipad", "mac", "xiaoai"] = "off"
 
 
 class DeskVoiceAskRequest(BaseModel):
     text: str = Field(..., min_length=1)
     language: str = "zh-CN"
-    playback: Literal["off", "ipad", "mac"] = "ipad"
+    playback: Literal["off", "ipad", "mac", "xiaoai"] = "ipad"
 
 
 class DeskMacMicStartRequest(BaseModel):
     target: Literal["ha", "orca"] = "ha"
-    playback: Literal["off", "ipad", "mac"] = "ipad"
+    playback: Literal["off", "ipad", "mac", "xiaoai"] = "ipad"
     language: str = "zh-CN"
+
+
+class DeskVoiceStopRequest(BaseModel):
+    playback: str = ""
+
+
+class DeskXiaoaiVoiceRequest(BaseModel):
+    use_tts: bool
+
+
+class DeskXiaoaiSpeakRequest(BaseModel):
+    text: str = Field(..., min_length=1)
 
 
 class DeskMacMicStopRequest(BaseModel):
@@ -111,6 +123,14 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
         html = render_desk_console_html(
             orca_enabled=bool(runtime.config.desk_console.orca_enabled),
             quick_queries=_desk_quick_queries(runtime),
+            xiaoai_enabled=bool(
+                runtime.config.desk_console.xiaoai_enabled
+                and (
+                    (runtime.config.desk_console.xiaoai_play_notify_entity_id or "").strip()
+                    or (runtime.config.desk_console.xiaoai_media_player_entity_id or "").strip()
+                )
+            ),
+            xiaoai_label=str(runtime.config.desk_console.xiaoai_label or "小爱Pro").strip() or "小爱Pro",
         )
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
@@ -321,9 +341,30 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
         )
 
     @router.post("/api/desk/voice/stop")
-    async def api_desk_voice_stop() -> JSONResponse:
+    async def api_desk_voice_stop(
+        req: DeskVoiceStopRequest | None = Body(default=None),
+    ) -> JSONResponse:
         voice = _require_desk_voice(runtime)
-        data = await asyncio.to_thread(voice.stop_playback)
+        pb = req.playback if req is not None else ""
+        data = await asyncio.to_thread(voice.stop_playback, playback=pb)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/voice/xiaoai-voice")
+    async def api_desk_voice_xiaoai_voice_get() -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        data = await asyncio.to_thread(voice.get_xiaoai_voice_state)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/voice/xiaoai-voice")
+    async def api_desk_voice_xiaoai_voice_post(req: DeskXiaoaiVoiceRequest) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        data = await asyncio.to_thread(voice.set_xiaoai_voice_mode, req.use_tts)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/voice/xiaoai-speak")
+    async def api_desk_voice_xiaoai_speak(req: DeskXiaoaiSpeakRequest) -> JSONResponse:
+        voice = _require_desk_voice(runtime)
+        data = await asyncio.to_thread(voice.replay_on_xiaoai, req.text)
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @router.post("/api/desk/voice/mac-mic/start")

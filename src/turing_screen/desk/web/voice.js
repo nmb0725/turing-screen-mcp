@@ -2,12 +2,16 @@
  * Pure Web Audio API (no media element, no silent unlock, no polling loop).
  */
 (function () {
+  var CFG = window.__DESK_CONFIG__ || {};
+  var XIAOAI_ENABLED = !!CFG.xiaoaiEnabled;
+  var XIAOAI_LABEL = trimStr(CFG.xiaoaiLabel) || "小爱Pro";
   var PLAYBACK_KEY = "desk-voice-playback";
   var MIC_KEY = "desk-voice-mic";
-  var PLAYBACK_ORDER = ["ipad", "mac", "off"];
+  var PLAYBACK_ORDER = XIAOAI_ENABLED ? ["ipad", "mac", "xiaoai", "off"] : ["ipad", "mac", "off"];
   var PLAYBACK_LABELS = {
     ipad: "播报: iPad",
     mac: "播报: Mac",
+    xiaoai: "播报: " + XIAOAI_LABEL,
     off: "播报: 静音"
   };
   var MIC_LABELS = {
@@ -57,6 +61,11 @@
   var playWatchdog = null;
   var uploadXhr = null;
   var macPlayingActive = false;
+  var xiaoaiPlayingActive = false;
+  var xiaoaiPlayTimer = null;
+  var xiaoaiUseTts = false;
+  var xiaoaiTtsLoaded = false;
+  var xiaoaiTtsBusy = false;
   var macJobId = "";
   var macPollTimer = null;
 
@@ -94,7 +103,7 @@
   function loadPrefs() {
     try {
       var savedPb = window.localStorage.getItem(PLAYBACK_KEY);
-      if (savedPb === "ipad" || savedPb === "mac" || savedPb === "off") {
+      if (savedPb === "ipad" || savedPb === "mac" || savedPb === "off" || (savedPb === "xiaoai" && XIAOAI_ENABLED)) {
         playbackMode = savedPb;
       }
     } catch (e1) {}
@@ -135,7 +144,7 @@
   function unlockAudioCtxDummy(ctx) {
     if (!ctx) return;
     try {
-      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+      if (ctx.state !== "running" && ctx.state !== "closed" && typeof ctx.resume === "function") {
         ctx.resume();
       }
       var buf = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
@@ -191,6 +200,23 @@
     if (pbBtn) {
       pbBtn.textContent = PLAYBACK_LABELS[playbackMode] || "播报: iPad";
       pbBtn.className = (playbackMode === "off") ? "tbtn voice-mode-btn muted" : "tbtn voice-mode-btn";
+      pbBtn.title = XIAOAI_ENABLED
+        ? ("切换播报出口（iPad / Mac / " + XIAOAI_LABEL + " / 静音）")
+        : "切换播报出口（iPad / Mac / 静音）";
+    }
+    var ttsBtn = byId("xiaoaiTtsBtn");
+    if (ttsBtn) {
+      var showTtsBtn = XIAOAI_ENABLED && playbackMode === "xiaoai";
+      ttsBtn.style.display = showTtsBtn ? "inline-block" : "none";
+      ttsBtn.disabled = xiaoaiTtsBusy;
+      if (xiaoaiTtsBusy) {
+        ttsBtn.textContent = "切换中…";
+      } else if (!xiaoaiTtsLoaded) {
+        ttsBtn.textContent = "声线: --";
+      } else {
+        ttsBtn.textContent = xiaoaiUseTts ? "声线: HA" : "声线: 原声";
+      }
+      ttsBtn.className = (xiaoaiTtsLoaded && xiaoaiUseTts) ? "voice-tts-btn on" : "voice-tts-btn";
     }
     var micBtn = byId("voiceMicBtn");
     if (micBtn) {
@@ -201,12 +227,13 @@
 
     var replayBtn = byId("haReplayBtn");
     if (replayBtn) {
-      replayBtn.style.display = (lastHaClipUrl && playbackMode !== "off") ? "inline-block" : "none";
+      var canReplay = (playbackMode === "xiaoai") ? !!lastHaReply : (!!lastHaClipUrl && playbackMode !== "off");
+      replayBtn.style.display = canReplay ? "inline-block" : "none";
       replayBtn.disabled = (phase === "starting_mic" || phase === "recording" || phase === "processing");
     }
     var stopBtn = byId("haStopBtn");
     if (stopBtn) {
-      stopBtn.style.display = (phase === "playing" || macPlayingActive) ? "inline-block" : "none";
+      stopBtn.style.display = (phase === "playing" || macPlayingActive || xiaoaiPlayingActive) ? "inline-block" : "none";
     }
 
     var haSend = byId("haSend");
@@ -233,7 +260,13 @@
     } else {
       setMicBtnState("haMicBtn", "idle", "说话");
       setMicBtnState("orcaMicBtn", "idle", "说话");
-      setBadge(macPlayingActive ? "Mac 播报" : "待命", macPlayingActive ? "play" : "");
+      if (macPlayingActive) {
+        setBadge("Mac 播报", "play");
+      } else if (xiaoaiPlayingActive) {
+        setBadge(XIAOAI_LABEL + " 播报", "play");
+      } else {
+        setBadge("待命", "");
+      }
     }
   }
 
@@ -256,6 +289,55 @@
       clearTimeout(playWatchdog);
       playWatchdog = null;
     }
+  }
+
+  function clearXiaoaiPlayTimer() {
+    if (xiaoaiPlayTimer) {
+      clearTimeout(xiaoaiPlayTimer);
+      xiaoaiPlayTimer = null;
+    }
+  }
+
+  function setXiaoaiPlaying(estSec) {
+    clearXiaoaiPlayTimer();
+    xiaoaiPlayingActive = true;
+    var sec = Number(estSec) || 8;
+    var ms = Math.max(4000, Math.min(65000, Math.round(sec * 1000)));
+    xiaoaiPlayTimer = setTimeout(function () {
+      xiaoaiPlayTimer = null;
+      xiaoaiPlayingActive = false;
+      renderUi();
+    }, ms);
+  }
+
+  function syncXiaoaiVoiceState() {
+    if (!XIAOAI_ENABLED || xiaoaiTtsBusy) return;
+    xhrJson("GET", "/api/desk/voice/xiaoai-voice", null, 8000, function (err, status, data) {
+      if (err || !data || data.ok === false) return;
+      xiaoaiUseTts = !!data.use_tts;
+      xiaoaiTtsLoaded = true;
+      renderUi();
+    });
+  }
+
+  function toggleXiaoaiVoice() {
+    if (!XIAOAI_ENABLED || xiaoaiTtsBusy) return;
+    var nextVal = !xiaoaiUseTts;
+    xiaoaiTtsBusy = true;
+    renderUi();
+    xhrJson("POST", "/api/desk/voice/xiaoai-voice", { use_tts: nextVal }, 10000, function (err, status, data) {
+      xiaoaiTtsBusy = false;
+      if (err || !data || data.ok === false) {
+        var msg = err || (data && data.error) || "切换失败";
+        setHaMeta("声线切换失败：" + msg);
+        renderUi();
+        return;
+      }
+      xiaoaiUseTts = !!data.use_tts;
+      xiaoaiTtsLoaded = true;
+      setHaMeta(xiaoaiUseTts ? (XIAOAI_LABEL + " 已切为 HA 自定义声线") : (XIAOAI_LABEL + " 已切为小爱原声"));
+      renderUi();
+    });
   }
 
   function releaseRecNodes() {
@@ -344,12 +426,16 @@
 
   function stopPlayback(notifyServer) {
     var hadMac = macPlayingActive;
+    var hadXiaoai = xiaoaiPlayingActive;
     macPlayingActive = false;
+    xiaoaiPlayingActive = false;
+    clearXiaoaiPlayTimer();
     stopLocalPlayback(true);
     if (notifyServer) {
-      xhrJson("POST", "/api/desk/voice/stop", {}, 8000, function () {});
+      var payload = (hadXiaoai || playbackMode === "xiaoai") ? { playback: "xiaoai" } : {};
+      xhrJson("POST", "/api/desk/voice/stop", payload, 8000, function () {});
     }
-    if (hadMac || phase === "idle") {
+    if (hadMac || hadXiaoai || phase === "idle") {
       setHaMeta(lastHaUpdatedAt ? ("已停止 · " + lastHaUpdatedAt) : "已停止");
     }
     renderUi();
@@ -565,15 +651,29 @@
     lastHaUpdatedAt = data.updated_at || "";
     lastHaClipUrl = data.clip_url || "";
 
+    if (data.xiaoai_mode === "ha_tts" || data.xiaoai_mode === "native") {
+      xiaoaiUseTts = (data.xiaoai_mode === "ha_tts");
+      xiaoaiTtsLoaded = true;
+    }
+
     var metaTxt = "已回复" + (lastHaUpdatedAt ? (" · " + lastHaUpdatedAt) : "");
     if (data.tts_error) {
       metaTxt = "已回复（TTS 异常：" + data.tts_error + "）";
     }
     if (playbackMode === "mac" && data.audio_played) {
       macPlayingActive = true;
+      xiaoaiPlayingActive = false;
+      clearXiaoaiPlayTimer();
       metaTxt = "正在 Mac 播报" + (lastHaUpdatedAt ? (" · " + lastHaUpdatedAt) : "");
+    } else if (playbackMode === "xiaoai" && data.audio_played) {
+      macPlayingActive = false;
+      setXiaoaiPlaying(data.xiaoai_est_sec);
+      var modeTxt = (data.xiaoai_mode === "ha_tts") ? "HA声线" : "原声";
+      metaTxt = "正在 " + XIAOAI_LABEL + " 播报（" + modeTxt + "）" + (lastHaUpdatedAt ? (" · " + lastHaUpdatedAt) : "");
     } else {
       macPlayingActive = false;
+      xiaoaiPlayingActive = false;
+      clearXiaoaiPlayTimer();
     }
 
     showHaQa(qTxt || null, rTxt, metaTxt);
@@ -610,13 +710,20 @@
     releaseRecNodes();
 
     var durSec = sampleRate > 0 ? (totalSamples / sampleRate) : 0;
+    var ctxState = ctxToHandle ? ctxToHandle.state : "";
     if (chunkCount === 0 || durSec < MIN_CAPTURE_SEC) {
       closeAudioCtx(ctxToHandle);
       phase = "idle";
       activeTarget = "";
       activeMicSource = "";
-      if (target === "ha") setHaMeta("录音时间太短，请说完后再停止");
-      else setOrcaStatus("录音时间太短，请说完后再停止");
+      if (chunkCount === 0 && ctxState && ctxState !== "running") {
+        var suspMsg = "话筒音频被 Safari 挂起（" + ctxState + "），请重试或强退重开 Safari";
+        if (target === "ha") setHaMeta(suspMsg);
+        else setOrcaStatus(suspMsg);
+      } else {
+        if (target === "ha") setHaMeta("录音时间太短，请说完后再停止");
+        else setOrcaStatus("录音时间太短，请说完后再停止");
+      }
       renderUi();
       return;
     }
@@ -735,6 +842,8 @@
     }
     stopLocalPlayback(true);
     macPlayingActive = false;
+    xiaoaiPlayingActive = false;
+    clearXiaoaiPlayTimer();
     opGen += 1;
     var myGen = opGen;
     phase = "starting_mic";
@@ -946,6 +1055,8 @@
           reply: job.reply || "",
           clip_url: job.clip_url || "",
           audio_played: !!job.audio_played,
+          xiaoai_mode: job.xiaoai_mode || "",
+          xiaoai_est_sec: job.xiaoai_est_sec || 0,
           tts_error: job.tts_error || "",
           updated_at: job.updated_at || ""
         }, myGen, false);
@@ -956,6 +1067,8 @@
   function startMacMic(target) {
     stopLocalPlayback(true);
     macPlayingActive = false;
+    xiaoaiPlayingActive = false;
+    clearXiaoaiPlayTimer();
     opGen += 1;
     var myGen = opGen;
     phase = "starting_mic";
@@ -1023,7 +1136,7 @@
       }
       return;
     }
-    if (phase === "playing" || macPlayingActive) {
+    if (phase === "playing" || macPlayingActive || xiaoaiPlayingActive) {
       stopPlayback(true);
     }
     if (micMode === "ipad" && canUseIpadMic()) {
@@ -1042,6 +1155,8 @@
       stopLocalPlayback(true);
     }
     macPlayingActive = false;
+    xiaoaiPlayingActive = false;
+    clearXiaoaiPlayTimer();
     opGen += 1;
     var myGen = opGen;
     phase = "processing";
@@ -1078,7 +1193,42 @@
   }
 
   function replayLast() {
-    if (!lastHaClipUrl || phase === "starting_mic" || phase === "recording" || phase === "processing") {
+    if (phase === "starting_mic" || phase === "recording" || phase === "processing") {
+      return;
+    }
+    if (playbackMode === "xiaoai") {
+      if (!lastHaReply) return;
+      stopLocalPlayback(true);
+      macPlayingActive = false;
+      xiaoaiPlayingActive = false;
+      clearXiaoaiPlayTimer();
+      opGen += 1;
+      var rGen = opGen;
+      phase = "processing";
+      activeTarget = "ha";
+      setHaMeta("正在让 " + XIAOAI_LABEL + " 重播…");
+      renderUi();
+      xhrJson("POST", "/api/desk/voice/xiaoai-speak", { text: lastHaReply }, 35000, function (err, status, data) {
+        if (rGen !== opGen) return;
+        activeTarget = "";
+        phase = "idle";
+        if (err || !data || data.ok === false) {
+          setHaMeta("重播失败：" + (err || (data && (data.error || data.tts_error)) || "未知错误"));
+          renderUi();
+          return;
+        }
+        if (data.xiaoai_mode === "ha_tts" || data.xiaoai_mode === "native") {
+          xiaoaiUseTts = (data.xiaoai_mode === "ha_tts");
+          xiaoaiTtsLoaded = true;
+        }
+        setXiaoaiPlaying(data.xiaoai_est_sec);
+        var modeTxt = (data.xiaoai_mode === "ha_tts") ? "HA声线" : "原声";
+        setHaMeta("正在 " + XIAOAI_LABEL + " 播报（" + modeTxt + "）" + (data.updated_at ? (" · " + data.updated_at) : ""));
+        renderUi();
+      });
+      return;
+    }
+    if (!lastHaClipUrl) {
       return;
     }
     stopLocalPlayback(true);
@@ -1108,10 +1258,13 @@
       xhrJson("POST", "/api/desk/voice/mac-mic/stop", { job_id: jid, cancel: true }, 8000, function () {});
     }
     var hadMacPlay = macPlayingActive;
+    var hadXiaoaiPlay = xiaoaiPlayingActive;
     macPlayingActive = false;
+    xiaoaiPlayingActive = false;
+    clearXiaoaiPlayTimer();
     stopLocalPlayback(true);
-    if (hadMacPlay) {
-      xhrJson("POST", "/api/desk/voice/stop", {}, 8000, function () {});
+    if (hadMacPlay || hadXiaoaiPlay) {
+      xhrJson("POST", "/api/desk/voice/stop", hadXiaoaiPlay ? { playback: "xiaoai" } : {}, 8000, function () {});
     }
     phase = "idle";
     activeTarget = "";
@@ -1124,8 +1277,11 @@
     var next = PLAYBACK_ORDER[(idx + 1) % PLAYBACK_ORDER.length];
     playbackMode = next;
     savePref(PLAYBACK_KEY, playbackMode);
-    if (playbackMode === "off" && (phase === "playing" || macPlayingActive)) {
+    if (playbackMode === "off" && (phase === "playing" || macPlayingActive || xiaoaiPlayingActive)) {
       stopPlayback(true);
+    }
+    if (playbackMode === "xiaoai") {
+      syncXiaoaiVoiceState();
     }
     renderUi();
   }
@@ -1150,6 +1306,8 @@
   function bindEvents() {
     var pbBtn = byId("voicePlaybackBtn");
     if (pbBtn) pbBtn.onclick = cyclePlayback;
+    var ttsBtn = byId("xiaoaiTtsBtn");
+    if (ttsBtn) ttsBtn.onclick = toggleXiaoaiVoice;
     var micBtn = byId("voiceMicBtn");
     if (micBtn) micBtn.onclick = toggleMicSource;
     var haMic = byId("haMicBtn");
@@ -1171,6 +1329,9 @@
       loadPrefs();
       bindEvents();
       renderUi();
+      if (playbackMode === "xiaoai") {
+        syncXiaoaiVoiceState();
+      }
     },
     askHaText: askHaText,
     stopAll: stopAll,
@@ -1179,6 +1340,7 @@
         phase: phase,
         playbackMode: playbackMode,
         micMode: micMode,
+        xiaoaiUseTts: xiaoaiUseTts,
         lastHaClipUrl: lastHaClipUrl,
         lastHaReply: lastHaReply
       };

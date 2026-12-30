@@ -83,17 +83,24 @@ def render_desk_console_html(
     *,
     orca_enabled: bool = False,
     quick_queries: list[dict[str, str]] | None = None,
+    xiaoai_enabled: bool = False,
+    xiaoai_label: str = "小爱Pro",
 ) -> str:
     """Render the /desk HTML page tuned for iPad mini 2 (iOS 12.5.8 Safari)."""
     html_tpl, css, voice_js, js = _load_web_assets()
     qq: list[dict[str, Any]] = list(quick_queries) if quick_queries else list(DEFAULT_QUICK_QUERIES)
     qq_json = json.dumps(qq, ensure_ascii=False).replace("</", "<\\/")
+    label_json = json.dumps(str(xiaoai_label or "小爱Pro").strip() or "小爱Pro", ensure_ascii=False).replace(
+        "</", "<\\/"
+    )
     return (
         html_tpl
         .replace("__PAGE_TITLE__", "HA + Orca 中控台" if orca_enabled else "HA 房间中控台")
         .replace("__SEG_CLASS__", "seg" if orca_enabled else "seg single")
         .replace("__ORCA_DISPLAY__", "" if orca_enabled else "display:none;")
         .replace("__ORCA_ENABLED__", "true" if orca_enabled else "false")
+        .replace("__XIAOAI_ENABLED__", "true" if xiaoai_enabled else "false")
+        .replace("__XIAOAI_LABEL__", label_json)
         .replace("__INITIAL_QUICK_QUERIES__", qq_json)
         .replace("__STYLE_CSS__", css)
         .replace("__VOICE_JS__", voice_js)

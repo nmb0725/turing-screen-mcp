@@ -61,6 +61,10 @@ class _FakeVoiceClient(HaVoiceClient):
     def __init__(self) -> None:
         self.configured = True
         self.calls: list[tuple[str, str]] = []
+        self.states: dict[str, dict[str, Any]] = {
+            "input_boolean.test_use_tts": {"entity_id": "input_boolean.test_use_tts", "state": "off"}
+        }
+        self.service_calls: list[tuple[str, str, dict[str, Any]]] = []
 
     def is_configured(self) -> bool:
         return self.configured
@@ -76,6 +80,29 @@ class _FakeVoiceClient(HaVoiceClient):
     def transcribe_stt(self, wav_bytes: bytes, *, language: str | None = None) -> STTResult:
         self.calls.append(("stt", str(len(wav_bytes))))
         return STTResult(ok=True, text="打开客厅灯", engine_id="stt.openai", language="zh")
+
+    def get_entity_state(self, entity_id: str, *, timeout: float = 5.0) -> tuple[dict[str, Any] | None, str]:
+        self.calls.append(("get_state", entity_id))
+        obj = self.states.get(entity_id)
+        if obj is None:
+            return None, f"missing {entity_id}"
+        return dict(obj), ""
+
+    def call_service(
+        self,
+        domain: str,
+        service: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float = 10.0,
+    ) -> tuple[bool, str]:
+        data = dict(payload or {})
+        self.service_calls.append((domain, service, data))
+        if domain == "input_boolean" and service in ("turn_on", "turn_off"):
+            eid = str(data.get("entity_id") or "")
+            if eid:
+                self.states[eid] = {"entity_id": eid, "state": "on" if service == "turn_on" else "off"}
+        return True, ""
 
     def close(self) -> None:
         pass
@@ -258,10 +285,20 @@ def _make_runtime(
     *,
     orca_enabled: bool = False,
     desk_enabled: bool = True,
+    xiaoai_enabled: bool = False,
     clock: _FakeClock | None = None,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     cfg_path = tmp_path / "config.yaml"
+    xiaoai_yaml = ""
+    if xiaoai_enabled:
+        xiaoai_yaml = """  xiaoai_enabled: true
+  xiaoai_label: "小爱Pro"
+  xiaoai_play_notify_entity_id: "notify.test_xiaoai_play_text"
+  xiaoai_stop_notify_entity_id: "notify.test_xiaoai_stop"
+  xiaoai_media_player_entity_id: "media_player.test_xiaoai_play_control"
+  xiaoai_use_tts_entity_id: "input_boolean.test_use_tts"
+"""
     cfg_path.write_text(
         f"""display:
   port: auto
@@ -284,7 +321,7 @@ desk_console:
   orca_enabled: {"true" if orca_enabled else "false"}
   orca_suggest_enabled: true
   orca_suggest_poll_sec: 3.0
-
+{xiaoai_yaml}
 pages:
   - id: desk_home
     title: "Home"
@@ -1332,3 +1369,162 @@ def test_ha_rooms_maintenance_items():
     assert order.index("sensor.door_sensor_battery") < order.index("sensor.toilet_sw2_battery")
     assert order.index("sensor.toilet_sw2_battery") < order.index("sensor.toilet_sw1_battery")
     assert order.index("sensor.toilet_sw1_battery") < order.index("sensor.filter_low")
+
+
+def test_desk_xiaoai_html_es5_ios12_and_playback_flows(tmp_path):
+    rt, ha_svc_client, ha_svc_player, *_ = _make_runtime(
+        tmp_path,
+        orca_enabled=True,
+        desk_enabled=True,
+        xiaoai_enabled=True,
+    )
+    voice_svc = rt.get_ha_voice_service()
+    assert voice_svc is not None
+    before_session = dict(voice_svc.get_status()["session"])
+    desk_client = rt._desk_voice._ha_client
+    desk_player = rt._desk_voice._player
+    rec = rt._desk_voice._recorder
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # 1. HTML / config / ES5 / iOS 12 checks when xiaoai_enabled=True
+    html = client.get("/desk").text
+    assert "xiaoaiEnabled: true" in html
+    assert 'xiaoaiLabel: "小爱Pro"' in html
+    assert 'id="xiaoaiTtsBtn"' in html
+    assert "voice-hdr-right" in html
+    raw_voice_js = (_WEB_DIR / "voice.js").read_text(encoding="utf-8")
+    raw_css = (_WEB_DIR / "style.css").read_text(encoding="utf-8")
+    for forbidden in (r"\bconst\b", r"\blet\b", r"=>", r"`", r"\basync\b", r"\bawait\b", r"\bfetch\("):
+        assert re.search(forbidden, raw_voice_js) is None
+    for forbidden_css in (r"\bgap\s*:", r"\brow-gap\s*:", r"\bcolumn-gap\s*:", r"\binset\s*:", r"display\s*:\s*contents"):
+        assert re.search(forbidden_css, raw_css) is None
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_path = tmp_path / "voice_xiaoai.js"
+        js_path.write_text(raw_voice_js, encoding="utf-8")
+        chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, chk.stderr
+
+    # Keep §4.3 unlock order (getUserMedia before unlockDummy) & non-running ("suspended"/"interrupted") guard
+    assert 'ctx.state !== "running" && ctx.state !== "closed"' in raw_voice_js
+    start_mic_fn = raw_voice_js.split("function startIpadMic(", 1)[1].split("function pollMacJob(", 1)[0]
+    assert start_mic_fn.index("getUserMedia(") < start_mic_fn.index("unlockAudioCtxDummy(recCtx)")
+    toggle_mic_fn = raw_voice_js.split("function toggleMic(", 1)[1].split("function askHaText(", 1)[0]
+    assert "xiaoaiPlayingActive" in toggle_mic_fn
+    assert "话筒音频被 Safari 挂起" in raw_voice_js
+
+    raw_mic_test = (_WEB_DIR / "mic_test.html").read_text(encoding="utf-8")
+    assert 'ctx.state !== "running" && ctx.state !== "closed"' in raw_mic_test
+    mt_start_fn = raw_mic_test.split("function startWebAudioMode(", 1)[1].split("function startMediaRecorderMode(", 1)[0]
+    assert mt_start_fn.index("getUserMedia(") < mt_start_fn.index("unlockDummy(recCtx)")
+
+    caps = client.get("/api/desk/health").json()["voice"]
+    assert caps["xiaoai_configured"] is True
+    assert caps["xiaoai_label"] == "小爱Pro"
+    assert caps["xiaoai_use_tts_configurable"] is True
+
+    # 2. Native voice mode (input_boolean=off): notify.send_message + Markdown clean + zero volume calls
+    r_state0 = client.get("/api/desk/voice/xiaoai-voice").json()
+    assert r_state0["ok"] is True and r_state0["use_tts"] is False
+
+    r_native = client.post(
+        "/api/desk/voice/ha-ask",
+        json={"text": "**客厅**\n- [温度](http://x) 24°C\n```code```", "playback": "xiaoai"},
+    )
+    assert r_native.status_code == 200
+    d_native = r_native.json()
+    assert d_native["ok"] is True and d_native["playback"] == "xiaoai"
+    assert d_native["tts_ok"] is True and d_native["audio_played"] is True
+    assert d_native["xiaoai_mode"] == "native" and d_native["clip_url"] == ""
+    assert not any(k == "tts" for k, _ in desk_client.calls)
+    assert len(desk_player.played) == 0
+    assert len(desk_client.service_calls) == 1
+    dom, svc, payload = desk_client.service_calls[0]
+    assert (dom, svc) == ("notify", "send_message")
+    assert payload["entity_id"] == "notify.test_xiaoai_play_text"
+    msg_arr = json.loads(payload["message"])
+    assert isinstance(msg_arr, list) and len(msg_arr) == 1
+    assert "**" not in msg_arr[0] and "```" not in msg_arr[0] and "http://x" not in msg_arr[0]
+    assert "客厅" in msg_arr[0] and "温度" in msg_arr[0] and "24°C" in msg_arr[0]
+
+    # Stop during active xiaoai window sends stop directive + media_pause, never volume calls
+    desk_client.service_calls.clear()
+    r_stop_active = client.post("/api/desk/voice/stop", json={}).json()
+    assert r_stop_active["ok"] is True and r_stop_active["xiaoai_stopped"] is True
+    assert [(d, s) for d, s, _ in desk_client.service_calls] == [
+        ("notify", "send_message"),
+        ("media_player", "media_pause"),
+    ]
+    assert desk_client.service_calls[0][2]["entity_id"] == "notify.test_xiaoai_stop"
+    assert desk_client.service_calls[0][2]["message"] == '["闭嘴", true]'
+    assert desk_client.service_calls[1][2]["entity_id"] == "media_player.test_xiaoai_play_control"
+
+    # Inactive stop (iPad/Mac mode) MUST NOT disturb XiaoAi
+    desk_client.service_calls.clear()
+    r_stop_idle = client.post("/api/desk/voice/stop", json={}).json()
+    assert r_stop_idle["ok"] is True and r_stop_idle["xiaoai_stopped"] is False
+    assert desk_client.service_calls == []
+
+    # 3. Toggle custom voice ON -> tts.speak without `language` and without volume/mute calls
+    r_on = client.post("/api/desk/voice/xiaoai-voice", json={"use_tts": True}).json()
+    assert r_on["ok"] is True and r_on["use_tts"] is True and r_on["state"] == "on"
+    assert client.get("/api/desk/voice/xiaoai-voice").json()["use_tts"] is True
+
+    desk_client.service_calls.clear()
+    r_tts = client.post("/api/desk/voice/ha-ask", json={"text": "今天几度", "playback": "xiaoai"})
+    assert r_tts.status_code == 200
+    d_tts = r_tts.json()
+    assert d_tts["ok"] is True and d_tts["xiaoai_mode"] == "ha_tts" and d_tts["audio_played"] is True
+    assert len(desk_client.service_calls) == 1
+    dom2, svc2, payload2 = desk_client.service_calls[0]
+    assert (dom2, svc2) == ("tts", "speak")
+    assert payload2["entity_id"] == "tts.openai"
+    assert payload2["media_player_entity_id"] == "media_player.test_xiaoai_play_control"
+    assert payload2["cache"] is True
+    assert "language" not in payload2
+    assert not any("volume" in s for _, s, _ in desk_client.service_calls)
+
+    # 4. Replay endpoint + ha-audio?playback=xiaoai + mac-mic playback=xiaoai
+    desk_client.service_calls.clear()
+    r_replay = client.post("/api/desk/voice/xiaoai-speak", json={"text": "重播一句"})
+    assert r_replay.status_code == 200 and r_replay.json()["ok"] is True
+    assert r_replay.json()["xiaoai_mode"] == "ha_tts"
+    assert desk_client.service_calls[-1][0:2] == ("tts", "speak")
+
+    desk_client.service_calls.clear()
+    r_audio = client.post(
+        "/api/desk/voice/ha-audio?playback=xiaoai",
+        content=_make_tone_wav(0.5),
+        headers={"Content-Type": "audio/wav"},
+    )
+    assert r_audio.status_code == 200 and r_audio.json()["ok"] is True
+    assert r_audio.json()["xiaoai_mode"] == "ha_tts" and r_audio.json()["clip_url"] == ""
+    assert desk_client.service_calls[-1][0:2] == ("tts", "speak")
+
+    # Toggle back OFF -> mac-mic job uses native mode
+    client.post("/api/desk/voice/xiaoai-voice", json={"use_tts": False})
+    desk_client.service_calls.clear()
+    s_mac = client.post("/api/desk/voice/mac-mic/start", json={"target": "ha", "playback": "xiaoai"})
+    assert s_mac.status_code == 200
+    jid = s_mac.json()["job_id"]
+    # Active xiaoai playback was stopped before opening the mic
+    assert any(s == "media_pause" for _, s, _ in desk_client.service_calls)
+    desk_client.service_calls.clear()
+    rec.finish(_make_tone_wav(0.5))
+    j_done = client.get(f"/api/desk/voice/mac-mic/jobs/{jid}").json()["job"]
+    assert j_done["state"] == "done" and j_done["xiaoai_mode"] == "native" and j_done["audio_played"] is True
+    assert [(d, s) for d, s, _ in desk_client.service_calls] == [("notify", "send_message")]
+
+    # Explicit playback="xiaoai" stop works even after active timer expires
+    desk_client.service_calls.clear()
+    rt._desk_voice._xiaoai_active_until = 0.0
+    r_force_stop = client.post("/api/desk/voice/stop", json={"playback": "xiaoai"}).json()
+    assert r_force_stop["ok"] is True and r_force_stop["xiaoai_stopped"] is True
+    assert [(d, s) for d, s, _ in desk_client.service_calls] == [
+        ("notify", "send_message"),
+        ("media_player", "media_pause"),
+    ]
+
+    # Zero mutation to HaVoiceService (Stream Deck / /ipad)
+    assert voice_svc.get_status()["session"] == before_session
+    assert ha_svc_client.calls == [] and ha_svc_player.played == []
