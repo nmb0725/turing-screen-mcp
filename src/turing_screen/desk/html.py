@@ -29,6 +29,25 @@ def _load_mic_test_html() -> str:
     return (_WEB_DIR / "mic_test.html").read_text(encoding="utf-8")
 
 
+@lru_cache(maxsize=1)
+def _load_ipad2_assets() -> tuple[str, str, str]:
+    html_tpl = (_WEB_DIR / "ipad2.html").read_text(encoding="utf-8")
+    css = (_WEB_DIR / "ipad2.css").read_text(encoding="utf-8")
+    js = (_WEB_DIR / "ipad2.js").read_text(encoding="utf-8")
+    return html_tpl, css, js
+
+
+def render_desk_ipad2_html(*, orca_enabled: bool = False) -> str:
+    """Render the standalone ultra-light /desk/ipad2 page (iOS 9.3.5 / ES5)."""
+    html_tpl, css, js = _load_ipad2_assets()
+    return (
+        html_tpl
+        .replace("__ORCA_ENABLED__", "true" if orca_enabled else "false")
+        .replace("__IPAD2_CSS__", css)
+        .replace("__IPAD2_JS__", js)
+    )
+
+
 def render_desk_mic_test_html() -> str:
     """Render the standalone /desk/mic-test diagnostic page (strict ES5 / iOS 12)."""
     return _load_mic_test_html()

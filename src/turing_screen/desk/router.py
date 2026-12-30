@@ -13,7 +13,12 @@ from pydantic import BaseModel, Field
 from ..voice.audio import find_ffmpeg_bin
 from ..voice.ha_client import MAX_STT_AUDIO_BYTES
 from .ha_rooms import DEFAULT_QUICK_QUERIES, DeskRoomsStore
-from .html import render_desk_console_html, render_desk_mic_test_html, render_desk_touch_icon_png
+from .html import (
+    render_desk_console_html,
+    render_desk_ipad2_html,
+    render_desk_mic_test_html,
+    render_desk_touch_icon_png,
+)
 from .orca_hub import DeskOrcaHub
 from .voice_bridge import DeskVoiceBridge
 
@@ -67,6 +72,11 @@ class DeskSuggestSelectRequest(BaseModel):
 
 class DeskSuggestSendRequest(BaseModel):
     text: str = ""
+
+
+class DeskIpad2PhotoRequest(BaseModel):
+    image_data_url: str = Field(..., min_length=16)
+    caption: str = Field(default="", max_length=2000)
 
 
 class DeskHaToggleRequest(BaseModel):
@@ -139,6 +149,14 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
         _require_desk_enabled(runtime)
         return HTMLResponse(
             render_desk_mic_test_html(),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.get("/desk/ipad2", response_class=HTMLResponse)
+    def desk_ipad2_page() -> HTMLResponse:
+        _require_desk_enabled(runtime)
+        return HTMLResponse(
+            render_desk_ipad2_html(orca_enabled=bool(runtime.config.desk_console.orca_enabled)),
             headers={"Cache-Control": "no-store"},
         )
 
@@ -447,6 +465,37 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
     async def api_desk_orca_conversation_compact(session_id: str) -> JSONResponse:
         hub = _require_desk_orca_hub(runtime)
         code, data = await asyncio.to_thread(hub.compact_conversation, session_id)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/ipad2/conversations/{session_id}")
+    async def api_desk_ipad2_conversation_detail(
+        session_id: str,
+        limit: int = 100,
+        before: str | None = None,
+        if_key: str | None = None,
+    ) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            hub.read_conversation_reader,
+            session_id,
+            limit=limit,
+            before=before,
+            if_key=if_key,
+        )
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/ipad2/conversations/{session_id}/photo")
+    async def api_desk_ipad2_conversation_photo(
+        session_id: str,
+        req: DeskIpad2PhotoRequest,
+    ) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            hub.save_and_send_annotation,
+            session_id,
+            req.image_data_url,
+            caption=req.caption,
+        )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/desk/suggest/state")

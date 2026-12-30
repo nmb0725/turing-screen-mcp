@@ -1,0 +1,1362 @@
+/* Strict ES5 standalone client for /desk/ipad2 (iPad 2, iOS 9.3.5 UIWebView). */
+(function () {
+  var CFG = window.__IPAD2_CONFIG__ || {};
+  var ORCA_ENABLED = !!CFG.orcaEnabled;
+  var PREF_KEY = "desk-ipad2-prefs";
+  var FONT_STEPS = [15, 17, 19, 21];
+  var WIDTH_STEPS = [3, 6, 10];
+  var WIDTH_LABELS = ["细", "中", "粗"];
+  var MAX_CANVAS_EDGE = 1024;
+  var POST_SEND_MAX_MS = 180000;
+  var POST_SEND_POLL_MS = 3000;
+  var AUTO_SYNC_IDLE_MS = 8000;
+  var AUTO_SYNC_ERR_MS = 20000;
+  var MIC_POLL_MS = 450;
+  var DEFAULT_PLACEHOLDER = "输入回复，或点 + 添加图片…";
+
+  var State = {
+    convs: [],
+    railFilter: "all",
+    activeConvId: "",
+    activeMeta: null,
+    initialDetailSent: false,
+    fontIdx: 1,
+    dark: false,
+    railOpen: true,
+    topCollapsed: false,
+    messages: [],
+    nextBefore: "",
+    hasMore: false,
+    totalMessages: 0,
+    latestKey: "",
+    syncKey: "",
+    loadedEarlier: false,
+    autoSyncTimer: null,
+    autoSyncInFlight: false,
+    sqliteCtxPct: null,
+    suggestCtxPct: null,
+    suggestCtxAction: null,
+    suggestSessionId: "",
+    suggestions: [],
+    suggIdx: 0,
+    suggestPollTimer: null,
+    suggestSyncGen: 0,
+    compactArmed: false,
+    compactBusy: false,
+    micJobId: "",
+    micPhase: "idle",
+    micSec: 0,
+    micPollTimer: null,
+    micSecTimer: null,
+    postPollTimer: null,
+    postPollStartMs: 0,
+    postBaselineKey: "",
+    postSawWorking: false,
+    showBotBtn: false,
+    statusTimer: null,
+    floatRefreshTimer: null,
+    compactArmTimer: null,
+    mkOpen: false,
+    mkImg: null,
+    mkRotation: 0,
+    mkColor: "#d93025",
+    mkWidthIdx: 1,
+    mkStrokes: [],
+    mkCurrent: null,
+    mkDrawing: false,
+    mkBusy: false
+  };
+
+  function byId(id) {
+    return document.getElementById(id);
+  }
+
+  function trim(s) {
+    return String(s || "").replace(/^\s+|\s+$/g, "");
+  }
+
+  function escHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function isPageHidden() {
+    return !!(document.hidden || document.webkitHidden);
+  }
+
+  function isNarrow() {
+    return (window.innerWidth || document.documentElement.clientWidth || 1024) <= 820;
+  }
+
+  function isNearBottom(reader, threshold) {
+    return (reader.scrollHeight - reader.scrollTop - reader.clientHeight) < (threshold || 90);
+  }
+
+  function loadPrefs() {
+    try {
+      var raw = window.localStorage.getItem(PREF_KEY);
+      if (!raw) return;
+      var p = JSON.parse(raw);
+      if (!p || typeof p !== "object") return;
+      if (typeof p.activeConvId === "string") State.activeConvId = p.activeConvId;
+      if (typeof p.fontIdx === "number" && p.fontIdx >= 0 && p.fontIdx < FONT_STEPS.length) {
+        State.fontIdx = p.fontIdx;
+      }
+      if (typeof p.dark === "boolean") State.dark = p.dark;
+      if (typeof p.railOpen === "boolean") State.railOpen = p.railOpen;
+      if (typeof p.topCollapsed === "boolean") State.topCollapsed = p.topCollapsed;
+    } catch (e) {}
+  }
+
+  function savePrefs() {
+    try {
+      window.localStorage.setItem(PREF_KEY, JSON.stringify({
+        activeConvId: State.activeConvId,
+        fontIdx: State.fontIdx,
+        dark: State.dark,
+        railOpen: State.railOpen,
+        topCollapsed: State.topCollapsed
+      }));
+    } catch (e) {}
+  }
+
+  function xhrJson(method, url, payload, timeoutMs, cb) {
+    var xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.timeout = timeoutMs || 10000;
+    if (payload !== null && payload !== undefined) {
+      xhr.setRequestHeader("Content-Type", "application/json; charset=utf-8");
+    }
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      var status = xhr.status || 0;
+      var data = null;
+      if (xhr.responseText) {
+        try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+      }
+      if (status >= 200 && status < 300) {
+        cb(null, status, data);
+      } else {
+        var msg = (data && (data.error || data.detail)) ? (data.error || data.detail) : ("HTTP " + status);
+        cb(msg, status, data);
+      }
+    };
+    xhr.ontimeout = function () { cb("请求超时", 0, null); };
+    xhr.onerror = function () { cb("网络连接失败", 0, null); };
+    xhr.send((payload !== null && payload !== undefined) ? JSON.stringify(payload) : null);
+  }
+
+  function showInlineStatus(msg, isErr) {
+    var el = byId("inlineStatus");
+    if (!el) return;
+    el.textContent = msg;
+    el.className = "inline-status show" + (isErr ? " err" : "");
+    if (State.statusTimer) clearTimeout(State.statusTimer);
+    State.statusTimer = setTimeout(function () {
+      el.className = "inline-status";
+    }, isErr ? 2600 : 1800);
+  }
+
+  function setStrip(mode, text, btnLabel, onBtn) {
+    var strip = byId("statusStrip");
+    var txtEl = byId("statusText");
+    var btnEl = byId("stripBtn");
+    if (!strip || !txtEl || !btnEl) return;
+    if (mode === "idle") {
+      strip.className = "status-strip";
+      btnEl.style.display = "none";
+      btnEl.onclick = null;
+      return;
+    }
+    strip.className = "status-strip show " + mode;
+    txtEl.textContent = text || "";
+    if (btnLabel) {
+      btnEl.textContent = btnLabel;
+      btnEl.style.display = "inline-block";
+      btnEl.onclick = onBtn || null;
+    } else {
+      btnEl.style.display = "none";
+      btnEl.onclick = null;
+    }
+  }
+
+  function syncBodyClass() {
+    var cls = [];
+    if (State.dark) cls.push("dark");
+    if (State.topCollapsed) cls.push("top-collapsed");
+    document.body.className = cls.join(" ");
+  }
+
+  function applyTheme() {
+    syncBodyClass();
+    byId("themeBtn").textContent = State.dark ? "浅色" : "暗色";
+  }
+
+  function applyFont() {
+    var sz = FONT_STEPS[State.fontIdx] || 17;
+    byId("msgStream").style.fontSize = sz + "px";
+    byId("fontDecBtn").disabled = State.fontIdx <= 0;
+    byId("fontIncBtn").disabled = State.fontIdx >= FONT_STEPS.length - 1;
+  }
+
+  function applyRail() {
+    var toggleBtn = byId("railToggleBtn");
+    byId("rail").className = "rail" + (State.railOpen ? "" : " collapsed");
+    byId("railMask").className = "rail-mask" + (State.railOpen ? " show" : "");
+    toggleBtn.className = "btn" + (State.railOpen ? " on" : "");
+    toggleBtn.textContent = State.railOpen ? "☰ 收起栏" : "☰ 侧栏";
+  }
+
+  function setRailOpen(open) {
+    State.railOpen = !!open;
+    savePrefs();
+    applyRail();
+  }
+
+  function setTopCollapsed(collapsed) {
+    State.topCollapsed = !!collapsed;
+    savePrefs();
+    syncBodyClass();
+  }
+
+  function setTag(id, text, cls) {
+    var el = byId(id);
+    if (!el) return;
+    if (text) {
+      el.textContent = text;
+      el.className = "tag " + cls;
+      el.style.display = "inline-block";
+    } else {
+      el.style.display = "none";
+    }
+  }
+
+  function effectiveCtxPct() {
+    if (State.sqliteCtxPct !== null && State.sqliteCtxPct !== undefined) return State.sqliteCtxPct;
+    if (State.suggestCtxPct !== null && State.suggestCtxPct !== undefined) return State.suggestCtxPct;
+    return null;
+  }
+
+  function renderCompactBtn() {
+    var btn = byId("compactBtn");
+    if (!btn) return;
+    if (State.compactBusy) {
+      btn.disabled = true;
+      btn.textContent = "压缩中…";
+      btn.className = "compact-btn";
+      return;
+    }
+    btn.disabled = !State.activeConvId;
+    var pct = effectiveCtxPct();
+    var high = (pct !== null && pct >= 65);
+    var label = (State.suggestCtxAction && State.suggestCtxAction.label) ? State.suggestCtxAction.label : "压缩";
+    var confirmLabel = (State.suggestCtxAction && State.suggestCtxAction.confirmLabel) ? State.suggestCtxAction.confirmLabel : "确认压缩?";
+    if (State.compactArmed) {
+      btn.textContent = confirmLabel;
+      btn.className = "compact-btn armed";
+    } else {
+      btn.textContent = high ? (label + "!") : label;
+      btn.className = high ? "compact-btn warn" : "compact-btn";
+    }
+  }
+
+  function resetCompactArm() {
+    State.compactArmed = false;
+    if (State.compactArmTimer) {
+      clearTimeout(State.compactArmTimer);
+      State.compactArmTimer = null;
+    }
+    renderCompactBtn();
+  }
+
+  function renderInfoBar() {
+    var m = State.activeMeta;
+    var floatCtx = byId("floatCtxTag");
+    if (!m) {
+      byId("topTitle").textContent = ORCA_ENABLED ? "选择左侧会话" : "Orca 远程插件未启用";
+      setTag("tagEngine", "", "engine");
+      setTag("tagModel", "", "model");
+      setTag("tagEffort", "", "effort");
+      setTag("tagCtx", "", "ctx-ok");
+      if (floatCtx) floatCtx.style.display = "none";
+      byId("msgCountTxt").textContent = "0 条";
+      byId("earlierBtn").style.display = "none";
+      renderCompactBtn();
+      return;
+    }
+    var titleText = (m.workspace && m.title && m.workspace !== m.title)
+      ? (m.workspace + " · " + m.title)
+      : (m.title || m.workspace || m.id);
+    byId("topTitle").textContent = titleText;
+    setTag("tagEngine", m.agent || "", "engine");
+    setTag("tagModel", m.model_label ? ("模型 " + m.model_label) : "", "model");
+    setTag("tagEffort", m.effort_label ? ("深度 " + m.effort_label) : "", "effort");
+    var pct = effectiveCtxPct();
+    if (pct !== null) {
+      var ctxCls = pct >= 65 ? "ctx-warn" : "ctx-ok";
+      setTag("tagCtx", "上下文 " + pct + "%", ctxCls);
+      if (floatCtx) {
+        floatCtx.textContent = "上下文 " + pct + "%";
+        floatCtx.className = "tag float-ctx " + ctxCls;
+        floatCtx.style.display = "inline-block";
+      }
+    } else {
+      setTag("tagCtx", "", "ctx-ok");
+      if (floatCtx) floatCtx.style.display = "none";
+    }
+    byId("msgCountTxt").textContent = (State.totalMessages || State.messages.length) + " 条";
+    byId("earlierBtn").style.display = State.hasMore ? "inline-block" : "none";
+    renderCompactBtn();
+  }
+
+  function findConv(sid) {
+    var i;
+    for (i = 0; i < State.convs.length; i++) {
+      if (State.convs[i].id === sid) return State.convs[i];
+    }
+    return null;
+  }
+
+  function metaFromConv(sid, data, conv) {
+    return {
+      id: sid,
+      agent: (data && data.agent) || (conv ? conv.agent : "Agent"),
+      workspace: (data && data.workspace) || (conv ? conv.workspace : ""),
+      title: (data && data.title) || (conv ? conv.title : sid),
+      model_label: (data && data.model_label) || (conv ? conv.model_label : ""),
+      effort_label: (data && data.effort_label) || (conv ? conv.effort_label : "")
+    };
+  }
+
+  function renderRail() {
+    var listEl = byId("convList");
+    var filtered = [];
+    var i;
+    for (i = 0; i < State.convs.length; i++) {
+      var c = State.convs[i];
+      if (State.railFilter === "waiting" && c.state !== "waiting") continue;
+      if (State.railFilter === "working" && c.state !== "working") continue;
+      filtered.push(c);
+    }
+    byId("railTitle").textContent = "最近会话 (" + filtered.length + ")";
+    if (!ORCA_ENABLED) {
+      listEl.innerHTML = '<div class="rail-empty">Orca 插件未启用</div>';
+      return;
+    }
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="rail-empty">暂无符合条件的会话</div>';
+      return;
+    }
+    var parts = [];
+    for (i = 0; i < filtered.length; i++) {
+      var item = filtered[i];
+      var dotCls = "dot" + (item.state === "waiting" ? " waiting" : (item.state === "working" ? " working" : ""));
+      var actCls = item.id === State.activeConvId ? " active" : "";
+      var eff = item.effort_label ? (" · " + escHtml(item.effort_label)) : "";
+      parts.push(
+        '<button type="button" class="conv-item' + actCls + '" data-sid="' + escHtml(item.id) + '">' +
+          '<div class="conv-top">' +
+            '<div class="conv-ws-wrap">' +
+              '<span class="' + dotCls + '"></span>' +
+              '<span class="conv-ws">' + escHtml(item.workspace || item.agent || "会话") + '</span>' +
+            '</div>' +
+            '<span class="conv-time">' + escHtml(item.time_label || "") + '</span>' +
+          '</div>' +
+          '<div class="conv-title">' + escHtml(item.title || item.id) + '</div>' +
+          '<div class="conv-meta">' +
+            '<span>' + escHtml(item.agent || "Agent") + eff + '</span>' +
+            '<span>' + escHtml(item.state_label || "") + '</span>' +
+          '</div>' +
+        '</button>'
+      );
+    }
+    listEl.innerHTML = parts.join("");
+
+    var nodes = listEl.querySelectorAll("[data-sid]");
+    for (i = 0; i < nodes.length; i++) {
+      nodes[i].onclick = function () {
+        selectConv(this.getAttribute("data-sid"));
+      };
+    }
+  }
+
+  function renderMessages() {
+    var stream = byId("msgStream");
+    if (!State.messages.length) {
+      stream.innerHTML = '<div class="empty-note">该会话暂无纯文本对话记录</div>';
+      return;
+    }
+    var aiName = (State.activeMeta && State.activeMeta.agent) ? State.activeMeta.agent : "Agent";
+    var parts = [];
+    var i;
+    for (i = 0; i < State.messages.length; i++) {
+      var m = State.messages[i];
+      var isUser = (m.role === "user");
+      var who = isUser ? "你" : aiName;
+      var timeTxt = m.time_label ? ('<span>' + escHtml(m.time_label) + '</span>') : '<span></span>';
+      parts.push(
+        '<div class="msg ' + (isUser ? "user" : "ai") + '">' +
+          '<div class="msg-meta">' +
+            '<span class="msg-who">' + escHtml(who) + '</span>' +
+            timeTxt +
+          '</div>' +
+          '<div class="msg-body">' + (m.html || "") + '</div>' +
+        '</div>'
+      );
+    }
+    stream.innerHTML = parts.join("");
+  }
+
+  function stopPostPoll() {
+    if (State.postPollTimer) {
+      clearTimeout(State.postPollTimer);
+      State.postPollTimer = null;
+    }
+  }
+
+  function stopAutoSync() {
+    if (State.autoSyncTimer) {
+      clearTimeout(State.autoSyncTimer);
+      State.autoSyncTimer = null;
+    }
+  }
+
+  function updateBotBtn() {
+    var reader = byId("readerScroll");
+    var btn = byId("floatBotBtn");
+    if (!reader || !btn) return;
+    var shouldShow = !isNearBottom(reader, 90);
+    if (shouldShow === State.showBotBtn) return;
+    State.showBotBtn = shouldShow;
+    btn.className = shouldShow ? "btn float-bot-btn show" : "btn float-bot-btn";
+  }
+
+  function scrollToTop() {
+    byId("readerScroll").scrollTop = 0;
+    updateBotBtn();
+  }
+
+  function scrollToBottom() {
+    var reader = byId("readerScroll");
+    reader.scrollTop = reader.scrollHeight;
+    updateBotBtn();
+  }
+
+  function scrollToLastAiStart() {
+    var reader = byId("readerScroll");
+    var stream = byId("msgStream");
+    var aiNodes = stream.querySelectorAll(".msg.ai");
+    var targetEl = aiNodes.length ? aiNodes[aiNodes.length - 1] : null;
+    if (!targetEl) {
+      var allNodes = stream.querySelectorAll(".msg");
+      targetEl = allNodes.length ? allNodes[allNodes.length - 1] : null;
+    }
+    if (!targetEl) {
+      scrollToTop();
+      return;
+    }
+    var offset = State.topCollapsed ? 38 : 10;
+    var topPos = targetEl.getBoundingClientRect().top - reader.getBoundingClientRect().top + reader.scrollTop - offset;
+    reader.scrollTop = topPos < 0 ? 0 : topPos;
+    updateBotBtn();
+  }
+
+  function smartScrollAfterLoad() {
+    var reader = byId("readerScroll");
+    var allNodes = byId("msgStream").querySelectorAll(".msg");
+    if (!allNodes.length) {
+      scrollToBottom();
+      return;
+    }
+    var lastEl = allNodes[allNodes.length - 1];
+    var isAi = (" " + lastEl.className + " ").indexOf(" ai ") !== -1;
+    if (isAi && lastEl.offsetHeight > Math.floor((reader.clientHeight || 400) * 0.75)) {
+      scrollToLastAiStart();
+    } else {
+      scrollToBottom();
+    }
+  }
+
+  function currentSuggestion() {
+    if (State.suggestSessionId !== State.activeConvId) return "";
+    if (!State.suggestions || !State.suggestions.length) return "";
+    var idx = State.suggIdx;
+    if (idx < 0 || idx >= State.suggestions.length) idx = 0;
+    return State.suggestions[idx] || "";
+  }
+
+  function clearSuggestPoll() {
+    if (State.suggestPollTimer) {
+      clearTimeout(State.suggestPollTimer);
+      State.suggestPollTimer = null;
+    }
+  }
+
+  function applySuggestState(sid, st) {
+    if (!st || !st.available) return;
+    if (st.activeSessionId && st.activeSessionId !== sid) return;
+    State.suggestCtxPct = (st.contextPercent !== undefined && st.contextPercent !== null)
+      ? st.contextPercent
+      : null;
+    State.suggestCtxAction = st.contextAction || null;
+    State.suggestSessionId = sid;
+    var clean = [];
+    var raw = st.suggestions || [];
+    var i;
+    for (i = 0; i < raw.length && clean.length < 3; i++) {
+      var s = trim(raw[i]);
+      if (s) clean.push(s);
+    }
+    State.suggestions = clean;
+    State.suggIdx = 0;
+    renderInfoBar();
+    syncReplyControls();
+  }
+
+  function fetchSuggestAfterReply(sid, attempt) {
+    clearSuggestPoll();
+    if (!ORCA_ENABLED || sid !== State.activeConvId) return;
+    State.suggestPollTimer = setTimeout(function () {
+      State.suggestPollTimer = null;
+      if (sid !== State.activeConvId) return;
+      xhrJson("GET", "/api/desk/suggest/state", null, 8000, function (err, status, data) {
+        if (sid !== State.activeConvId) return;
+        if (!err && data && data.available) {
+          applySuggestState(sid, data);
+          if (data.status === "loading" && attempt < 1) {
+            State.suggestPollTimer = setTimeout(function () {
+              fetchSuggestAfterReply(sid, attempt + 1);
+            }, 3000);
+          }
+        }
+      });
+    }, attempt === 0 ? 2500 : 3000);
+  }
+
+  function syncSuggestContext(sid) {
+    State.suggestSyncGen += 1;
+    var myGen = State.suggestSyncGen;
+    xhrJson("POST", "/api/desk/suggest/select", { orcaSessionId: sid }, 8000, function (err, status, data) {
+      if (myGen !== State.suggestSyncGen || sid !== State.activeConvId) return;
+      if (!err && data && data.state && data.state.available) {
+        applySuggestState(sid, data.state);
+      }
+    });
+  }
+
+  function scheduleAutoSync(delayMs) {
+    stopAutoSync();
+    if (!ORCA_ENABLED || !State.activeConvId || State.postPollTimer) return;
+    State.autoSyncTimer = setTimeout(function () {
+      State.autoSyncTimer = null;
+      if (!ORCA_ENABLED || !State.activeConvId || State.postPollTimer) return;
+      if (isPageHidden() || State.mkOpen || State.micPhase === "recording" || State.micPhase === "processing" || State.autoSyncInFlight) {
+        scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+        return;
+      }
+      fetchConversation(State.activeConvId, "auto", null);
+    }, delayMs || AUTO_SYNC_IDLE_MS);
+  }
+
+  function schedulePostPoll(sid, baselineKey, isWorkingWatch) {
+    stopPostPoll();
+    stopAutoSync();
+    State.postBaselineKey = baselineKey || "";
+    State.postSawWorking = !!isWorkingWatch;
+    State.postPollStartMs = new Date().getTime();
+    var msg = isWorkingWatch
+      ? "AI 正在运行，低频自动追更中（完成后自动停止）…"
+      : "已发送，低频等待回复中（完成后自动停止）…";
+    setStrip("waiting", msg, isWorkingWatch ? "停止追更" : "停止等待", function () {
+      stopPostPoll();
+      setStrip("idle", "");
+      scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+    });
+    function tick() {
+      if (sid !== State.activeConvId) {
+        stopPostPoll();
+        return;
+      }
+      if ((new Date().getTime() - State.postPollStartMs) > POST_SEND_MAX_MS) {
+        stopPostPoll();
+        setStrip("idle", "");
+        showInlineStatus("暂未收到新回复", false);
+        scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+        return;
+      }
+      fetchConversation(sid, "post", function (gotNewAssistant, isWorking, nearBottom) {
+        if (isWorking) {
+          State.postSawWorking = true;
+          if (sid === State.activeConvId) {
+            State.postPollTimer = setTimeout(tick, POST_SEND_POLL_MS);
+          }
+          return;
+        }
+        if (gotNewAssistant || State.postSawWorking) {
+          stopPostPoll();
+          setStrip("idle", "");
+          if (!isWorkingWatch || nearBottom) {
+            smartScrollAfterLoad();
+          } else {
+            updateBotBtn();
+          }
+          showInlineStatus("已收到回复", false);
+          fetchSuggestAfterReply(sid, 0);
+          scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+        } else if (sid === State.activeConvId) {
+          State.postPollTimer = setTimeout(tick, POST_SEND_POLL_MS);
+        }
+      });
+    }
+    State.postPollTimer = setTimeout(tick, isWorkingWatch ? POST_SEND_POLL_MS : 900);
+  }
+
+  function applyConvMeta(sid, data, conv) {
+    State.activeMeta = metaFromConv(sid, data, conv);
+    if (data.context_percent !== undefined && data.context_percent !== null) {
+      State.sqliteCtxPct = data.context_percent;
+    }
+    State.totalMessages = data.total_messages || 0;
+  }
+
+  /* Unified conversation loader: mode = "initial" | "earlier" | "post" | "auto" */
+  function fetchConversation(sid, mode, doneCb) {
+    if (!ORCA_ENABLED || !sid) return;
+    var isEarlier = (mode === "earlier");
+    var isPost = (mode === "post");
+    var isAuto = (mode === "auto");
+    var isInitial = (mode === "initial");
+    var reqLimit = (isAuto && State.loadedEarlier) ? Math.min(200, State.messages.length + 10) : 100;
+    var url = "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "?limit=" + reqLimit;
+    if (isEarlier && State.nextBefore) {
+      url += "&before=" + encodeURIComponent(State.nextBefore);
+    } else if ((isPost || isAuto) && State.syncKey) {
+      url += "&if_key=" + encodeURIComponent(State.syncKey);
+    }
+
+    var earlierBtn = byId("earlierBtn");
+    if (isEarlier && earlierBtn) earlierBtn.disabled = true;
+    if (isAuto) State.autoSyncInFlight = true;
+
+    xhrJson("GET", url, null, isAuto ? 10000 : 12000, function (err, status, data) {
+      if (isEarlier && earlierBtn) earlierBtn.disabled = false;
+      if (isAuto) State.autoSyncInFlight = false;
+      if (sid !== State.activeConvId) return;
+
+      if (err || !data || !data.ok) {
+        if (isInitial || isEarlier) {
+          byId("msgStream").innerHTML = '<div class="empty-note">读取失败：' + escHtml(err || (data && data.error) || "离线") + '</div>';
+          showInlineStatus("读取失败", true);
+        }
+        if (isAuto) {
+          scheduleAutoSync(AUTO_SYNC_ERR_MS);
+        } else if (doneCb) {
+          doneCb(false, false, false);
+        }
+        return;
+      }
+
+      if (data.sync_key !== undefined && data.sync_key !== null && !isEarlier) {
+        State.syncKey = data.sync_key;
+      }
+      var workingNow = !!data.is_working;
+      var reader = byId("readerScroll");
+      var nearBottom = isNearBottom(reader, 90);
+
+      if (data.unchanged) {
+        if (isPost && doneCb) {
+          doneCb(false, workingNow, nearBottom);
+        } else if (workingNow && !State.postPollTimer) {
+          schedulePostPoll(sid, State.latestKey, true);
+        } else if (!State.postPollTimer) {
+          scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+        }
+        return;
+      }
+
+      var conv = findConv(sid);
+      applyConvMeta(sid, data, conv);
+      var incoming = data.messages || [];
+      var prevLatestKey = State.latestKey;
+      var newLatestKey = data.latest_key || "";
+
+      if (isEarlier) {
+        var oldScrollH = reader.scrollHeight;
+        var oldScrollT = reader.scrollTop;
+        State.loadedEarlier = true;
+        State.messages = incoming.concat(State.messages);
+        State.hasMore = !!data.has_more;
+        State.nextBefore = data.next_before || "";
+        renderInfoBar();
+        renderMessages();
+        reader.scrollTop = oldScrollT + (reader.scrollHeight - oldScrollH);
+        updateBotBtn();
+        showInlineStatus("已加载 " + incoming.length + " 条", false);
+        return;
+      }
+
+      if (isAuto && State.loadedEarlier && !nearBottom && incoming.length < State.messages.length) {
+        renderInfoBar();
+        showInlineStatus("有新内容，点 ↻ 同步", false);
+      } else {
+        var changed = (newLatestKey !== prevLatestKey) || (incoming.length !== State.messages.length);
+        State.messages = incoming;
+        State.hasMore = !!data.has_more;
+        State.nextBefore = data.next_before || "";
+        State.latestKey = newLatestKey;
+        renderInfoBar();
+        if (isInitial || changed) {
+          renderMessages();
+          if (isInitial || nearBottom) {
+            smartScrollAfterLoad();
+          } else {
+            updateBotBtn();
+            if (isAuto) showInlineStatus("有新回复", false);
+          }
+        }
+      }
+
+      var lastMsg = incoming.length ? incoming[incoming.length - 1] : null;
+      var gotNewAssistant = !!(lastMsg && lastMsg.role === "assistant" && newLatestKey && newLatestKey !== prevLatestKey);
+      if (isPost && doneCb) {
+        var gotReply = !!(lastMsg && lastMsg.role === "assistant" && newLatestKey && newLatestKey !== State.postBaselineKey);
+        doneCb(gotReply, workingNow, nearBottom);
+        return;
+      }
+      if (!State.postPollTimer && (workingNow || (isInitial && conv && conv.state === "working"))) {
+        schedulePostPoll(sid, State.latestKey, true);
+      } else if (!State.postPollTimer) {
+        if (isAuto && gotNewAssistant) fetchSuggestAfterReply(sid, 0);
+        scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+      }
+    });
+  }
+
+  function selectConv(sid) {
+    if (!sid) return;
+    stopPostPoll();
+    stopAutoSync();
+    clearSuggestPoll();
+    resetCompactArm();
+    State.activeConvId = sid;
+    State.initialDetailSent = true;
+    State.sqliteCtxPct = null;
+    State.suggestCtxPct = null;
+    State.suggestCtxAction = null;
+    State.suggestSessionId = "";
+    State.suggestions = [];
+    State.suggIdx = 0;
+    State.nextBefore = "";
+    State.hasMore = false;
+    State.latestKey = "";
+    State.syncKey = "";
+    State.loadedEarlier = false;
+    State.messages = [];
+    State.activeMeta = metaFromConv(sid, null, findConv(sid));
+    savePrefs();
+    renderRail();
+    renderInfoBar();
+    byId("msgStream").innerHTML = '<div class="empty-note">正在读取对话…</div>';
+    if (isNarrow()) setRailOpen(false);
+    fetchConversation(sid, "initial", null);
+    syncSuggestContext(sid);
+  }
+
+  function loadConvs(force) {
+    if (!ORCA_ENABLED) {
+      renderRail();
+      renderInfoBar();
+      byId("msgStream").innerHTML = '<div class="empty-note">请先在 /settings 启用 Orca 远程插件</div>';
+      return;
+    }
+    var url = "/api/desk/orca/conversations?limit=15" + (force ? "&refresh=1" : "");
+    xhrJson("GET", url, null, 10000, function (err, status, data) {
+      if (err || !data || !data.ok) {
+        byId("convList").innerHTML = '<div class="rail-empty">读取失败：' + escHtml(err || "离线") + '</div>';
+        return;
+      }
+      State.convs = data.conversations || [];
+      renderRail();
+      if (!State.convs.length) {
+        State.activeConvId = "";
+        State.activeMeta = null;
+        renderInfoBar();
+        byId("msgStream").innerHTML = '<div class="empty-note">暂无 Orca 会话</div>';
+        return;
+      }
+      var cur = State.activeConvId ? findConv(State.activeConvId) : null;
+      if (!cur) {
+        selectConv(State.convs[0].id);
+      } else if (!State.initialDetailSent) {
+        selectConv(State.activeConvId);
+      } else if (!State.activeMeta) {
+        State.activeMeta = metaFromConv(State.activeConvId, null, cur);
+        renderInfoBar();
+      }
+    });
+  }
+
+  function handleCompact() {
+    if (!State.activeConvId || State.compactBusy) return;
+    if (!State.compactArmed) {
+      State.compactArmed = true;
+      renderCompactBtn();
+      if (State.compactArmTimer) clearTimeout(State.compactArmTimer);
+      State.compactArmTimer = setTimeout(resetCompactArm, 4000);
+      return;
+    }
+    var sid = State.activeConvId;
+    resetCompactArm();
+    State.compactBusy = true;
+    renderCompactBtn();
+    setStrip("busy", "正在发送压缩指令…", "");
+    xhrJson("POST", "/api/desk/orca/conversations/" + encodeURIComponent(sid) + "/compact", {}, 15000, function (err, status, data) {
+      State.compactBusy = false;
+      renderCompactBtn();
+      if (err || (data && data.ok === false)) {
+        setStrip("error", "压缩失败：" + (err || (data && data.error) || ""), "关闭", function () { setStrip("idle", ""); });
+        return;
+      }
+      setStrip("idle", "");
+      showInlineStatus("已发起压缩", false);
+      setTimeout(function () {
+        if (sid === State.activeConvId) {
+          fetchConversation(sid, "initial", null);
+          syncSuggestContext(sid);
+        }
+      }, 900);
+    });
+  }
+
+  function syncReplyControls() {
+    var input = byId("replyInput");
+    var sendBtn = byId("sendBtn");
+    var cycleBtn = byId("suggCycleBtn");
+    var val = trim(input.value);
+    var busy = (State.micPhase === "recording" || State.micPhase === "processing");
+    var curSugg = currentSuggestion();
+    var hasDefaultSugg = (!val && !busy && !!State.activeConvId && !!curSugg);
+    input.placeholder = curSugg ? curSugg : DEFAULT_PLACEHOLDER;
+    sendBtn.disabled = ((!val && !hasDefaultSugg) || busy || !State.activeConvId);
+    sendBtn.textContent = hasDefaultSugg ? "发预测" : "发送";
+    if (cycleBtn) {
+      if (!val && !busy && State.suggestSessionId === State.activeConvId && State.suggestions.length > 1) {
+        cycleBtn.textContent = (State.suggIdx + 1) + "/" + State.suggestions.length;
+        cycleBtn.style.display = "inline-block";
+      } else {
+        cycleBtn.style.display = "none";
+      }
+    }
+    input.className = "reply-input" + (State.micPhase === "review" && val ? " ready" : "");
+    var micBtn = byId("micBtn");
+    if (State.micPhase === "recording") {
+      micBtn.className = "act-btn recording";
+      micBtn.disabled = false;
+      micBtn.textContent = "停止 " + (State.micSec < 10 ? "0" : "") + State.micSec + "s";
+    } else if (State.micPhase === "processing") {
+      micBtn.className = "act-btn";
+      micBtn.disabled = true;
+      micBtn.textContent = "识别中…";
+    } else {
+      micBtn.className = "act-btn";
+      micBtn.disabled = false;
+      micBtn.textContent = (State.micPhase === "review") ? "重录" : "Mac 录音";
+    }
+  }
+
+  function sendTextReply() {
+    var input = byId("replyInput");
+    var text = trim(input.value);
+    var usedSugg = false;
+    var curSugg = currentSuggestion();
+    if (!text && curSugg) {
+      text = curSugg;
+      usedSugg = true;
+    }
+    if (!text || !State.activeConvId) return;
+    if (State.micPhase === "recording" || State.micPhase === "processing") return;
+    var sid = State.activeConvId;
+    var baseKey = State.latestKey;
+    clearSuggestPoll();
+    State.suggestions = [];
+    State.suggIdx = 0;
+    byId("sendBtn").disabled = true;
+    setStrip("busy", usedSugg ? "正在发送预测…" : "正在发送…", "");
+    xhrJson("POST", "/api/desk/orca/conversations/" + encodeURIComponent(sid) + "/send", { text: text }, 15000, function (err, status, data) {
+      if (err || (data && data.ok === false)) {
+        setStrip("error", "发送失败：" + (err || (data && data.error) || ""), "关闭", function () { setStrip("idle", ""); });
+        syncReplyControls();
+        return;
+      }
+      input.value = "";
+      State.micPhase = "idle";
+      syncReplyControls();
+      showInlineStatus(usedSugg ? "已发预测" : "已发送", false);
+      schedulePostPoll(sid, baseKey, false);
+    });
+  }
+
+  /* Mac remote mic (never uses iPad 2 mic; text fills input for review first) */
+  function clearMicTimers() {
+    if (State.micPollTimer) { clearTimeout(State.micPollTimer); State.micPollTimer = null; }
+    if (State.micSecTimer) { clearInterval(State.micSecTimer); State.micSecTimer = null; }
+  }
+
+  function renderMicRecordingStrip() {
+    var s = State.micSec < 10 ? ("0" + State.micSec) : String(State.micSec);
+    setStrip("recording", "● Mac 话筒录音中 00:" + s + "（说完自动停，或点左下停止）", "取消", cancelMic);
+  }
+
+  function resetMicIdle() {
+    clearMicTimers();
+    State.micJobId = "";
+    State.micPhase = "idle";
+    syncReplyControls();
+    if (!State.postPollTimer) scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+  }
+
+  function cancelMic() {
+    var jid = State.micJobId;
+    setStrip("idle", "");
+    resetMicIdle();
+    if (jid) {
+      xhrJson("POST", "/api/desk/voice/mac-mic/stop", { job_id: jid, cancel: true }, 8000, function () {});
+    }
+  }
+
+  function pollMicJob(jobId) {
+    if (!jobId || jobId !== State.micJobId) return;
+    xhrJson("GET", "/api/desk/voice/mac-mic/jobs/" + encodeURIComponent(jobId), null, 8000, function (err, status, data) {
+      if (jobId !== State.micJobId) return;
+      if (err || !data || !data.job) {
+        setStrip("error", "Mac 录音状态查询失败：" + (err || "未知错误"), "关闭", function () { setStrip("idle", ""); });
+        resetMicIdle();
+        return;
+      }
+      var job = data.job;
+      if (job.state === "recording") {
+        State.micPhase = "recording";
+        renderMicRecordingStrip();
+        syncReplyControls();
+        State.micPollTimer = setTimeout(function () { pollMicJob(jobId); }, MIC_POLL_MS);
+      } else if (job.state === "processing") {
+        State.micPhase = "processing";
+        if (State.micSecTimer) { clearInterval(State.micSecTimer); State.micSecTimer = null; }
+        setStrip("busy", "Mac 正在识别语音…", "取消", cancelMic);
+        syncReplyControls();
+        State.micPollTimer = setTimeout(function () { pollMicJob(jobId); }, MIC_POLL_MS);
+      } else if (job.state === "done") {
+        clearMicTimers();
+        State.micJobId = "";
+        var text = trim(job.text || "");
+        if (text) {
+          byId("replyInput").value = text;
+          State.micPhase = "review";
+          setStrip("review", "已填入识别文字，请核对或编辑后再点「发送」", "清空", function () {
+            byId("replyInput").value = "";
+            State.micPhase = "idle";
+            setStrip("idle", "");
+            syncReplyControls();
+          });
+        } else {
+          State.micPhase = "idle";
+          setStrip("error", "未识别到有效文字", "关闭", function () { setStrip("idle", ""); });
+        }
+        syncReplyControls();
+        if (!State.postPollTimer) scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+      } else if (job.state === "cancelled") {
+        setStrip("idle", "");
+        resetMicIdle();
+      } else {
+        setStrip("error", "Mac 录音失败：" + (job.error || "未知错误"), "关闭", function () { setStrip("idle", ""); });
+        resetMicIdle();
+      }
+    });
+  }
+
+  function toggleMic() {
+    if (State.micPhase === "recording") {
+      var jid = State.micJobId;
+      State.micPhase = "processing";
+      if (State.micSecTimer) { clearInterval(State.micSecTimer); State.micSecTimer = null; }
+      setStrip("busy", "正在结束录音并识别…", "取消", cancelMic);
+      syncReplyControls();
+      if (jid) {
+        xhrJson("POST", "/api/desk/voice/mac-mic/stop", { job_id: jid, cancel: false }, 8000, function () {});
+      }
+      return;
+    }
+    if (State.micPhase === "processing") return;
+    stopPostPoll();
+    stopAutoSync();
+    State.micPhase = "processing";
+    setStrip("busy", "正在启动 Mac 话筒…", "取消", cancelMic);
+    syncReplyControls();
+    xhrJson("POST", "/api/desk/voice/mac-mic/start", {
+      target: "orca",
+      playback: "off",
+      language: "zh-CN"
+    }, 10000, function (err, status, data) {
+      if (err || !data || !data.ok || !data.job_id) {
+        setStrip("error", "启动 Mac 录音失败：" + (err || (data && data.error) || "设备忙"), "关闭", function () { setStrip("idle", ""); });
+        resetMicIdle();
+        return;
+      }
+      State.micJobId = data.job_id;
+      State.micPhase = "recording";
+      State.micSec = 0;
+      renderMicRecordingStrip();
+      syncReplyControls();
+      State.micSecTimer = setInterval(function () {
+        State.micSec += 1;
+        if (State.micPhase === "recording") {
+          renderMicRecordingStrip();
+          syncReplyControls();
+        }
+      }, 1000);
+      State.micPollTimer = setTimeout(function () { pollMicJob(State.micJobId); }, MIC_POLL_MS);
+    });
+  }
+
+  /* Single-canvas photo capture and incremental stroke markup */
+  var mkCanvas = byId("markupCanvas");
+  var mkCtx = mkCanvas.getContext("2d");
+
+  function strokePath(pts, color, width) {
+    if (!pts || pts.length < 2) return;
+    var j;
+    mkCtx.save();
+    mkCtx.strokeStyle = color;
+    mkCtx.lineWidth = width;
+    mkCtx.lineCap = "round";
+    mkCtx.lineJoin = "round";
+    mkCtx.beginPath();
+    mkCtx.moveTo(pts[0].x, pts[0].y);
+    for (j = 1; j < pts.length; j++) {
+      mkCtx.lineTo(pts[j].x, pts[j].y);
+    }
+    mkCtx.stroke();
+    mkCtx.restore();
+  }
+
+  function drawMarkupScene() {
+    if (!State.mkImg) {
+      mkCanvas.style.display = "none";
+      byId("markupHint").style.display = "block";
+      byId("markupMeta").textContent = "未选图";
+      byId("markupSendBtn").disabled = true;
+      return;
+    }
+    var img = State.mkImg;
+    var srcW = img.naturalWidth || img.width || 640;
+    var srcH = img.naturalHeight || img.height || 480;
+    var rotated = (State.mkRotation % 180) !== 0;
+    var effW = rotated ? srcH : srcW;
+    var effH = rotated ? srcW : srcH;
+    var maxDim = Math.max(effW, effH);
+    var scale = maxDim > MAX_CANVAS_EDGE ? (MAX_CANVAS_EDGE / maxDim) : 1;
+    var cw = Math.max(1, Math.round(effW * scale));
+    var ch = Math.max(1, Math.round(effH * scale));
+    mkCanvas.width = cw;
+    mkCanvas.height = ch;
+
+    mkCtx.save();
+    mkCtx.fillStyle = "#ffffff";
+    mkCtx.fillRect(0, 0, cw, ch);
+    mkCtx.translate(cw / 2, ch / 2);
+    mkCtx.rotate((State.mkRotation * Math.PI) / 180);
+    var drawW = Math.round(srcW * scale);
+    var drawH = Math.round(srcH * scale);
+    mkCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    mkCtx.restore();
+
+    var i;
+    for (i = 0; i < State.mkStrokes.length; i++) {
+      var st = State.mkStrokes[i];
+      strokePath(st.pts, st.color, st.width);
+    }
+
+    mkCanvas.style.display = "block";
+    byId("markupHint").style.display = "none";
+    byId("markupMeta").textContent = cw + "×" + ch;
+    byId("markupSendBtn").disabled = State.mkBusy;
+  }
+
+  function releaseMarkupMemory() {
+    State.mkImg = null;
+    State.mkRotation = 0;
+    State.mkStrokes = [];
+    State.mkCurrent = null;
+    State.mkDrawing = false;
+    mkCanvas.width = 0;
+    mkCanvas.height = 0;
+    mkCanvas.style.display = "none";
+    byId("markupHint").style.display = "block";
+    byId("markupMeta").textContent = "未选图";
+    byId("markupCaption").value = "";
+    byId("photoFileInput").value = "";
+    byId("markupSendBtn").disabled = true;
+  }
+
+  function openMarkup() {
+    State.mkOpen = true;
+    byId("markupOverlay").className = "mk-overlay show";
+    drawMarkupScene();
+  }
+
+  function closeMarkup() {
+    State.mkOpen = false;
+    byId("markupOverlay").className = "mk-overlay";
+    releaseMarkupMemory();
+  }
+
+  function canvasCoords(ev) {
+    var rect = mkCanvas.getBoundingClientRect();
+    var src = (ev.touches && ev.touches.length) ? ev.touches[0] : ev;
+    return {
+      x: (src.clientX - rect.left) * (mkCanvas.width / (rect.width || 1)),
+      y: (src.clientY - rect.top) * (mkCanvas.height / (rect.height || 1))
+    };
+  }
+
+  function mkStart(ev) {
+    if (!State.mkImg || State.mkBusy) return;
+    if (ev.preventDefault) ev.preventDefault();
+    var pt = canvasCoords(ev);
+    State.mkDrawing = true;
+    State.mkCurrent = {
+      color: State.mkColor,
+      width: WIDTH_STEPS[State.mkWidthIdx],
+      pts: [pt]
+    };
+    State.mkStrokes.push(State.mkCurrent);
+    mkCtx.save();
+    mkCtx.fillStyle = State.mkCurrent.color;
+    mkCtx.beginPath();
+    mkCtx.arc(pt.x, pt.y, State.mkCurrent.width / 2, 0, Math.PI * 2, false);
+    mkCtx.fill();
+    mkCtx.restore();
+  }
+
+  function mkMove(ev) {
+    if (!State.mkDrawing || !State.mkCurrent) return;
+    if (ev.preventDefault) ev.preventDefault();
+    var pt = canvasCoords(ev);
+    var pts = State.mkCurrent.pts;
+    var prev = pts[pts.length - 1];
+    pts.push(pt);
+    strokePath([prev, pt], State.mkCurrent.color, State.mkCurrent.width);
+  }
+
+  function mkEnd() {
+    State.mkDrawing = false;
+    State.mkCurrent = null;
+  }
+
+  function handleFilePicked(ev) {
+    var input = ev.target || byId("photoFileInput");
+    if (!input.files || !input.files.length) return;
+    var reader = new FileReader();
+    reader.onload = function (loadEv) {
+      var img = new Image();
+      img.onload = function () {
+        State.mkImg = img;
+        State.mkRotation = 0;
+        State.mkStrokes = [];
+        drawMarkupScene();
+      };
+      img.onerror = function () { showInlineStatus("无法读取所选图片", true); };
+      img.src = loadEv.target.result;
+    };
+    reader.readAsDataURL(input.files[0]);
+  }
+
+  function sendAnnotatedPhoto() {
+    if (!State.mkImg || !State.activeConvId || State.mkBusy) return;
+    var sid = State.activeConvId;
+    var baseKey = State.latestKey;
+    var caption = trim(byId("markupCaption").value);
+    var dataUrl = "";
+    try {
+      dataUrl = mkCanvas.toDataURL("image/jpeg", 0.78);
+    } catch (e) {
+      showInlineStatus("导出图片失败", true);
+      return;
+    }
+    State.mkBusy = true;
+    byId("markupSendBtn").disabled = true;
+    byId("markupSendBtn").textContent = "上传中…";
+    xhrJson("POST", "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "/photo", {
+      image_data_url: dataUrl,
+      caption: caption
+    }, 30000, function (err, status, data) {
+      State.mkBusy = false;
+      byId("markupSendBtn").textContent = "发送标注图";
+      if (err || (data && data.ok === false)) {
+        byId("markupSendBtn").disabled = false;
+        showInlineStatus("上传失败：" + (err || (data && data.error) || ""), true);
+        return;
+      }
+      closeMarkup();
+      showInlineStatus("标注图已发送", false);
+      schedulePostPoll(sid, baseKey, false);
+    });
+  }
+
+  function handleRefresh() {
+    loadConvs(true);
+    if (State.activeConvId) {
+      State.loadedEarlier = false;
+      fetchConversation(State.activeConvId, "initial", null);
+      syncSuggestContext(State.activeConvId);
+      showInlineStatus("已刷新", false);
+    }
+    if (State.topCollapsed) {
+      var fr = byId("floatRefreshBtn");
+      if (fr) {
+        fr.textContent = "✓";
+        if (State.floatRefreshTimer) clearTimeout(State.floatRefreshTimer);
+        State.floatRefreshTimer = setTimeout(function () { fr.textContent = "↻"; }, 900);
+      }
+    }
+  }
+
+  function onPageWake() {
+    if (isPageHidden()) return;
+    if (!ORCA_ENABLED || !State.activeConvId || State.postPollTimer || State.autoSyncInFlight) return;
+    scheduleAutoSync(400);
+  }
+
+  /* Bind events */
+  byId("railToggleBtn").onclick = function () { setRailOpen(!State.railOpen); };
+  byId("railCollapseBtn").onclick = function () { setRailOpen(false); };
+  byId("railMask").onclick = function () { setRailOpen(false); };
+  byId("floatRailBtn").onclick = function () { setRailOpen(!State.railOpen); };
+  byId("topCollapseBtn").onclick = function () { setTopCollapsed(true); };
+  byId("floatTopBtn").onclick = function () { setTopCollapsed(false); };
+
+  var rfBtns = byId("railFilters").querySelectorAll("[data-rf]");
+  var i;
+  for (i = 0; i < rfBtns.length; i++) {
+    rfBtns[i].onclick = function () {
+      var val = this.getAttribute("data-rf");
+      var j;
+      State.railFilter = val;
+      for (j = 0; j < rfBtns.length; j++) {
+        rfBtns[j].className = "rf-btn" + (rfBtns[j].getAttribute("data-rf") === val ? " active" : "");
+      }
+      renderRail();
+    };
+  }
+
+  byId("fontDecBtn").onclick = function () {
+    if (State.fontIdx > 0) { State.fontIdx -= 1; savePrefs(); applyFont(); }
+  };
+  byId("fontIncBtn").onclick = function () {
+    if (State.fontIdx < FONT_STEPS.length - 1) { State.fontIdx += 1; savePrefs(); applyFont(); }
+  };
+  byId("themeBtn").onclick = function () { State.dark = !State.dark; savePrefs(); applyTheme(); };
+
+  byId("readerScroll").onscroll = updateBotBtn;
+  byId("topBtn").onclick = scrollToTop;
+  byId("lastAiBtn").onclick = scrollToLastAiStart;
+  byId("floatBotBtn").onclick = scrollToBottom;
+  byId("floatRefreshBtn").onclick = handleRefresh;
+  byId("floatTopJumpBtn").onclick = scrollToTop;
+  byId("floatLastAiBtn").onclick = scrollToLastAiStart;
+  byId("refreshBtn").onclick = handleRefresh;
+  byId("suggCycleBtn").onclick = function () {
+    if (State.suggestions.length > 1) {
+      State.suggIdx = (State.suggIdx + 1) % State.suggestions.length;
+      syncReplyControls();
+    }
+  };
+  byId("earlierBtn").onclick = function () {
+    if (State.activeConvId && State.hasMore) fetchConversation(State.activeConvId, "earlier", null);
+  };
+  byId("compactBtn").onclick = handleCompact;
+
+  byId("micBtn").onclick = toggleMic;
+  byId("photoBtn").onclick = openMarkup;
+  byId("replyInput").oninput = function () {
+    if (State.micPhase === "review" && !trim(this.value)) {
+      State.micPhase = "idle";
+      setStrip("idle", "");
+    }
+    syncReplyControls();
+  };
+  byId("replyInput").onkeydown = function (ev) {
+    var e = ev || window.event;
+    if (e && (e.keyCode === 13 || e.key === "Enter")) {
+      if (e.preventDefault) e.preventDefault();
+      sendTextReply();
+    }
+  };
+  byId("sendBtn").onclick = sendTextReply;
+
+  byId("photoFileInput").onchange = handleFilePicked;
+  byId("mkRedBtn").onclick = function () {
+    State.mkColor = "#d93025";
+    byId("mkRedBtn").className = "mk-tool-btn active";
+    byId("mkBlackBtn").className = "mk-tool-btn";
+  };
+  byId("mkBlackBtn").onclick = function () {
+    State.mkColor = "#1f2328";
+    byId("mkBlackBtn").className = "mk-tool-btn active";
+    byId("mkRedBtn").className = "mk-tool-btn";
+  };
+  byId("mkWidthBtn").onclick = function () {
+    State.mkWidthIdx = (State.mkWidthIdx + 1) % WIDTH_STEPS.length;
+    this.textContent = "粗细: " + WIDTH_LABELS[State.mkWidthIdx];
+  };
+  byId("mkRotateBtn").onclick = function () {
+    if (!State.mkImg) return;
+    State.mkRotation = (State.mkRotation + 90) % 360;
+    State.mkStrokes = [];
+    drawMarkupScene();
+  };
+  byId("mkUndoBtn").onclick = function () {
+    if (!State.mkImg) return;
+    State.mkStrokes.pop();
+    drawMarkupScene();
+  };
+  byId("mkClearBtn").onclick = function () {
+    if (!State.mkImg) return;
+    State.mkStrokes = [];
+    drawMarkupScene();
+  };
+  byId("mkCloseBtn").onclick = closeMarkup;
+  byId("markupSendBtn").onclick = sendAnnotatedPhoto;
+
+  mkCanvas.ontouchstart = mkStart;
+  mkCanvas.ontouchmove = mkMove;
+  mkCanvas.ontouchend = mkEnd;
+  mkCanvas.ontouchcancel = mkEnd;
+  mkCanvas.onmousedown = mkStart;
+  mkCanvas.onmousemove = mkMove;
+  window.onmouseup = mkEnd;
+
+  if (document.addEventListener) {
+    document.addEventListener("visibilitychange", onPageWake, false);
+    document.addEventListener("webkitvisibilitychange", onPageWake, false);
+  }
+  if (window.addEventListener) {
+    window.addEventListener("focus", onPageWake, false);
+  }
+
+  /* Initial boot */
+  loadPrefs();
+  applyTheme();
+  applyFont();
+  applyRail();
+  syncReplyControls();
+  loadConvs(false);
+  if (ORCA_ENABLED && State.activeConvId) {
+    State.initialDetailSent = true;
+    fetchConversation(State.activeConvId, "initial", null);
+    syncSuggestContext(State.activeConvId);
+  }
+})();

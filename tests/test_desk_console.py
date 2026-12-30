@@ -1528,3 +1528,368 @@ def test_desk_xiaoai_html_es5_ios12_and_playback_flows(tmp_path):
     # Zero mutation to HaVoiceService (Stream Deck / /ipad)
     assert voice_svc.get_status()["session"] == before_session
     assert ha_svc_client.calls == [] and ha_svc_player.played == []
+
+
+def test_reader_markdown_renderer_safe_and_structured():
+    from turing_screen.desk.reader_md import render_markdown_to_html, render_message_blocks_html
+
+    md = (
+        "# Title <script>alert(1)</script>\n\n"
+        "Use `x < y` and **bold** and [doc](https://example.com) and [file](file:///tmp/a.py)\n\n"
+        "> quoted line\n\n"
+        "- [x] done item\n"
+        "- [ ] todo item\n\n"
+        "| col1 | col2 |\n"
+        "| --- | --- |\n"
+        "| **a** | `b` |\n\n"
+        "```python\n"
+        "print('<b>raw</b>')\n"
+        "```\n"
+    )
+    rendered = render_markdown_to_html(md)
+    assert "<script>" not in rendered and "&lt;script&gt;" in rendered
+    assert "<h3>Title &lt;script&gt;alert(1)&lt;/script&gt;</h3>" in rendered
+    assert "<code>x &lt; y</code>" in rendered
+    assert "<strong>bold</strong>" in rendered
+    # Links never render clickable <a> tags that break iOS 9 standalone fullscreen
+    assert "<a " not in rendered
+    assert '<span class="md-link">doc</span>' in rendered
+    assert "<code>file</code>" in rendered
+    assert "<blockquote>quoted line</blockquote>" in rendered
+    assert 'class="chk done"' in rendered and 'class="chk"' in rendered
+    assert '<div class="tbl-wrap"><table>' in rendered
+    assert '<div class="code-box"><div class="code-hdr">python</div>' in rendered
+    assert "&lt;b&gt;raw&lt;/b&gt;" in rendered
+
+    blocks_html = render_message_blocks_html(
+        [
+            {"type": "text", "text": "Look here"},
+            {"type": "image-ref", "path": "/secret/path/shot_123.png"},
+        ]
+    )
+    assert "<p>Look here</p>" in blocks_html
+    assert "/secret/path/" not in blocks_html
+    assert "shot_123.png" in blocks_html and 'class="img-chip"' in blocks_html
+
+    interrupted = render_markdown_to_html("1. 第一步\n- 子项\n2. 第二步\n3. 第三步")
+    assert "<ol><li>第一步</li></ol>" in interrupted
+    assert "<ul><li>子项</li></ul>" in interrupted
+    assert '<ol start="2"><li>第二步</li><li>第三步</li></ol>' in interrupted
+
+
+def test_ipad2_sqlite_pagination_context_and_fallback(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "agent-session-domain.db"
+    con = sqlite3.connect(str(db_path))
+    con.executescript(
+        """
+        CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);
+        CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, epoch TEXT);
+        CREATE TABLE journal_items (
+          session_id TEXT, epoch TEXT, item_id TEXT, ordinal INTEGER, sequence INTEGER,
+          sequence_index INTEGER, hidden INTEGER, root INTEGER, kind TEXT, message_role TEXT,
+          context_window INTEGER, lifecycle_state TEXT, live_work INTEGER, payload_json TEXT
+        );
+        """
+    )
+    sid = "sess-sqlite-12345"
+    con.execute(
+        "INSERT INTO agent_session_records VALUES (?, ?)",
+        (
+            sid,
+            json.dumps(
+                {
+                    "provider": "antigravity",
+                    "conversationName": "iPad 2 Reader",
+                    "launchDirectory": "/Users/test/turing-screen-mcp",
+                    "options": {"model": "gemini-pro-orchestrator-neon", "effort": "high"},
+                }
+            ),
+        ),
+    )
+    con.execute("INSERT INTO journal_chat_state VALUES (?, ?, ?)", (sid, "ws1", "ep1"))
+
+    clk = _FakeClock()
+    now_ms = int(clk() * 1000)
+    # 15 pure messages (alternating user/assistant) + 3 tool-calls + 1 reasoning + 1 context_window
+    for idx in range(15):
+        role = "user" if idx % 2 == 0 else "assistant"
+        long_txt = f"msg-{idx} " + ("x" * 2600 if idx == 14 else "body")
+        con.execute(
+            "INSERT INTO journal_items VALUES (?, ?, ?, ?, ?, ?, 0, 1, 'message', ?, 0, NULL, 0, ?)",
+            (
+                sid,
+                "ep1",
+                f"it-{idx}",
+                idx,
+                idx + 1,
+                0,
+                role,
+                json.dumps(
+                    {
+                        "observedAt": now_ms,
+                        "body": {"blocks": [{"type": "text", "text": long_txt}]},
+                    }
+                ),
+            ),
+        )
+    for t_idx in range(3):
+        con.execute(
+            "INSERT INTO journal_items VALUES (?, ?, ?, ?, ?, ?, 0, 1, 'tool-call', NULL, 0, NULL, 0, '{}')",
+            (sid, "ep1", f"tool-{t_idx}", 100 + t_idx, 100 + t_idx, 0),
+        )
+    con.execute(
+        "INSERT INTO journal_items VALUES (?, ?, ?, 110, 110, 0, 0, 1, 'message', 'reasoning', 0, NULL, 0, '{}')",
+        (sid, "ep1", "reason-1"),
+    )
+    con.execute(
+        "INSERT INTO journal_items VALUES (?, ?, ?, 120, 120, 0, 0, 1, 'turn', NULL, 1, NULL, 0, ?)",
+        (
+            sid,
+            "ep1",
+            "cw-1",
+            json.dumps(
+                {
+                    "body": {
+                        "contextUsage": {
+                            "used": {
+                                "kind": "estimate",
+                                "usage": {"inputTokens": 420000, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "outputTokens": 0},
+                            },
+                            "window": {"tokens": 1000000},
+                        }
+                    }
+                }
+            ),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    rt, *_, hub, _ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True, clock=clk)
+    hub._domain_db_path = db_path
+    hub._custom_options_fn = True
+    hub._agent_runner = lambda cmd, _t: (
+        0,
+        json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "agent": "codex",
+                    "entries": [{"kind": "message", "role": "assistant", "text": "fallback **ok**"}],
+                },
+            }
+        ),
+        "",
+    )
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # Page 1: newest 10 of 15 pure messages; no 2400-char truncation!
+    p1 = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=10")
+    assert p1.status_code == 200
+    d1 = p1.json()
+    assert d1["ok"] is True and d1["source"] == "sqlite"
+    assert d1["unchanged"] is False and d1["sync_key"]
+    assert d1["total_messages"] == 15 and d1["filtered_count"] == 5
+    assert d1["has_more"] is True and d1["next_before"]
+    assert d1["context_percent"] == 42.0
+    assert d1["is_working"] is False
+    assert d1["model_label"] == "Orchestrator (Neon)" and d1["effort_label"] == "高"
+    assert d1["workspace"] == "turing-screen-mcp" and d1["title"] == "iPad 2 Reader"
+    assert len(d1["messages"]) == 10
+    assert "msg-5 " in d1["messages"][0]["html"]
+    assert "x" * 2600 in d1["messages"][-1]["html"]
+
+    # Conditional sync short-circuit when sync_key matches
+    psame = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=10&if_key={d1['sync_key']}")
+    assert psame.status_code == 200
+    dsame = psame.json()
+    assert dsame["ok"] is True and dsame["unchanged"] is True and dsame["is_working"] is False
+    assert "messages" not in dsame
+
+    # Page 2: older 5 pure messages via before cursor
+    p2 = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=10&before={d1['next_before']}")
+    assert p2.status_code == 200
+    d2 = p2.json()
+    assert d2["has_more"] is False and len(d2["messages"]) == 5
+    assert "msg-0 " in d2["messages"][0]["html"] and "msg-4 " in d2["messages"][-1]["html"]
+
+    # Inserting an active live_work item flips is_working to True and busts sync_key
+    con_w = sqlite3.connect(str(db_path))
+    con_w.execute(
+        "INSERT INTO journal_items VALUES (?, 'ep1', 'live-1', 130, 130, 0, 0, 1, 'tool-call', NULL, 0, 'running', 1, '{}')",
+        (sid,),
+    )
+    con_w.commit()
+    con_w.close()
+    pw = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=10&if_key={d1['sync_key']}")
+    assert pw.status_code == 200
+    dw = pw.json()
+    assert dw["unchanged"] is False and dw["is_working"] is True and dw["sync_key"] != d1["sync_key"]
+    pw_same = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=10&if_key={dw['sync_key']}")
+    assert pw_same.status_code == 200
+    assert pw_same.json()["unchanged"] is True and pw_same.json()["is_working"] is True
+
+    # Unknown session falls back cleanly to CLI read
+    pf = client.get("/api/desk/ipad2/conversations/missing-sess-999?limit=10")
+    assert pf.status_code == 200
+    df = pf.json()
+    assert df["source"] == "cli_fallback"
+    assert "<strong>ok</strong>" in df["messages"][0]["html"]
+
+
+def test_ipad2_annotation_upload_and_send(tmp_path):
+    sent_texts: list[str] = []
+    clk = _FakeClock()
+    rt, *_, hub, _ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True, clock=clk)
+    ann_dir = tmp_path / "annotations"
+    hub._annotations_dir = ann_dir
+
+    def _agent_runner(cmd: list[str], _t: float) -> tuple[int, str, str]:
+        if cmd[2] == "send":
+            sent_texts.append(cmd[cmd.index("--text") + 1])
+            return 0, json.dumps({"ok": True, "result": {"accepted": True}}), ""
+        return 1, "", "unsupported"
+
+    hub._agent_runner = _agent_runner
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # Build a valid small JPEG data URL
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), (189, 87, 53)).save(buf, format="JPEG")
+    import base64 as _b64
+
+    jpg_url = "data:image/jpeg;base64," + _b64.b64encode(buf.getvalue()).decode("ascii")
+    r_ok = client.post(
+        "/api/desk/ipad2/conversations/sess-ann-12345/photo",
+        json={"image_data_url": jpg_url, "caption": "红圈这里字再大一点"},
+    )
+    assert r_ok.status_code == 200
+    data = r_ok.json()
+    assert data["ok"] is True
+    saved_path = Path(data["image_path"])
+    assert saved_path.is_file() and saved_path.parent == ann_dir.resolve()
+    assert saved_path.suffix == ".jpg"
+    assert len(sent_texts) == 1
+    assert str(saved_path) in sent_texts[0]
+    assert "红圈这里字再大一点" in sent_texts[0]
+
+    # Invalid payload / non-image rejected
+    r_bad = client.post(
+        "/api/desk/ipad2/conversations/sess-ann-12345/photo",
+        json={"image_data_url": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", "caption": ""},
+    )
+    assert r_bad.status_code == 400
+    r_corrupt = client.post(
+        "/api/desk/ipad2/conversations/sess-ann-12345/photo",
+        json={"image_data_url": "data:image/jpeg;base64," + _b64.b64encode(b"not-a-jpeg").decode("ascii")},
+    )
+    assert r_corrupt.status_code == 400
+
+    # Pruning keeps at most max_keep images
+    code_p, _ = hub.save_and_send_annotation("sess-ann-12345", jpg_url, max_keep=1)
+    assert code_p == 200
+    remaining = [p for p in ann_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".png")]
+    assert len(remaining) == 1
+
+
+def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
+    rt_on, *_ = _make_runtime(tmp_path / "on", orca_enabled=True, desk_enabled=True)
+    client = TestClient(create_app(rt_on, manage_lifecycle=False))
+    resp = client.get("/desk/ipad2")
+    assert resp.status_code == 200
+    html_text = resp.text
+    for required in (
+        'apple-mobile-web-app-capable',
+        'id="topCollapseBtn"',
+        'id="floatTopBtn"',
+        'id="topBtn"',
+        'id="lastAiBtn"',
+        'id="floatRefreshBtn"',
+        'id="floatTopJumpBtn"',
+        'id="floatLastAiBtn"',
+        'id="floatBotBtn"',
+        'id="floatCtxTag"',
+        'id="railToggleBtn"',
+        'id="compactBtn"',
+        'id="tagModel"',
+        'id="tagEffort"',
+        'id="tagCtx"',
+        'id="micBtn"',
+        'id="photoBtn"',
+        'id="suggCycleBtn"',
+        'id="markupCanvas"',
+        'id="mkRotateBtn"',
+        "scrollToLastAiStart",
+        "updateBotBtn",
+        "AUTO_SYNC_IDLE_MS",
+        "if_key",
+        "suggIdx",
+        "orcaEnabled: true",
+    ):
+        assert required in html_text, f"Missing {required} in /desk/ipad2 HTML"
+    assert ">标注<" not in html_text
+    assert "拍照标注" not in html_text
+    assert "旋转会清笔迹" in html_text
+    assert "max-width: 960px" in html_text
+    assert "max-width: 840px" not in html_text
+    assert "margin-top: 38px" not in html_text
+    assert ".hide-narrow" not in html_text
+    assert ".msg.sys" not in html_text
+    assert 'id="latestBtn"' not in html_text
+    assert 'id="floatBotJumpBtn"' not in html_text
+
+    # Strict ES5 checks on raw ipad2.js and all rendered <script> blocks
+    raw_js = (_WEB_DIR / "ipad2.js").read_text(encoding="utf-8")
+    scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html_text, flags=re.S)
+    assert len(scripts) >= 2
+    for src in [raw_js] + scripts:
+        for forbidden in (
+            r"\bconst\b",
+            r"\blet\b",
+            r"=>",
+            r"`",
+            r"\basync\b",
+            r"\bawait\b",
+            r"\bfetch\(",
+            r"\bPromise\b",
+            r"Object\.assign",
+            r"Array\.from",
+            r"\bclass\s",
+        ):
+            assert re.search(forbidden, src) is None, f"Non-ES5 token {forbidden} found in ipad2 JS"
+
+    # Strict iOS 9 + zero-bloat CSS checks on raw ipad2.css and rendered <style> blocks
+    raw_css = (_WEB_DIR / "ipad2.css").read_text(encoding="utf-8")
+    styles = re.findall(r"<style(?:\s[^>]*)?>(.*?)</style>", html_text, flags=re.S)
+    for css in [raw_css] + styles:
+        for forbidden_css in (
+            r"var\(",
+            r"\bgap\s*:",
+            r"\brow-gap\s*:",
+            r"\bcolumn-gap\s*:",
+            r"\binset\s*:",
+            r"display\s*:\s*grid",
+            r"display\s*:\s*contents",
+            r"box-shadow",
+            r"backdrop-filter",
+            r"\btransition\s*:",
+            r"@keyframes",
+            r"\banimation\s*:",
+            r"linear-gradient",
+            r"radial-gradient",
+        ):
+            assert re.search(forbidden_css, css) is None, f"Disallowed CSS {forbidden_css} found in ipad2 CSS"
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        for idx, src in enumerate([raw_js] + scripts):
+            js_path = tmp_path / f"ipad2_{idx}.js"
+            js_path.write_text(src, encoding="utf-8")
+            chk = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, f"node --check failed #{idx}:\n{chk.stderr}"
+
+    # Disabled desk console returns 404
+    rt_dis, *_ = _make_runtime(tmp_path / "dis", desk_enabled=False)
+    assert TestClient(create_app(rt_dis, manage_lifecycle=False)).get("/desk/ipad2").status_code == 404

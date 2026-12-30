@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import io
 import json
 import logging
 import os
+from pathlib import Path
 import re
+import secrets
 import sqlite3
 import subprocess
 import threading
@@ -14,8 +19,10 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
+from PIL import Image
 
 from ..renderer.config import DeskConsoleConfig
+from .reader_md import render_markdown_to_html, render_message_blocks_html
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -452,6 +459,8 @@ class DeskOrcaHub:
         suggest: LocalSuggestClient | None = None,
         agent_runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
         session_options_fn: Callable[[list[str]], dict[str, dict[str, str]]] | None = None,
+        domain_db_path: str | Path | None = None,
+        annotations_dir: str | Path | None = None,
         clock_fn: Callable[[], float] = time.time,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -467,6 +476,12 @@ class DeskOrcaHub:
         self._agent_runner = agent_runner or LocalSuggestClient._default_runner
         self._custom_options_fn = session_options_fn is not None
         self._session_options_fn = session_options_fn or self._read_orca_session_options
+        self._domain_db_path = Path(domain_db_path) if domain_db_path is not None else Path(self._ORCA_DOMAIN_DB)
+        self._annotations_dir = (
+            Path(annotations_dir)
+            if annotations_dir is not None
+            else (Path(__file__).resolve().parent / "annotations")
+        )
         self._model_catalog_lock = threading.Lock()
         self._model_catalog_ts = 0.0
         self._model_catalog: dict[str, str] = {}
@@ -900,3 +915,439 @@ class DeskOrcaHub:
                     return s_code, s_res
 
         return 503, {"ok": False, "error": err or "发送失败"}
+
+    @staticmethod
+    def _extract_context_percent_from_usage(cu: Any) -> float | None:
+        if not isinstance(cu, dict):
+            return None
+        used = cu.get("used") if isinstance(cu.get("used"), dict) else {}
+        window = cu.get("window") if isinstance(cu.get("window"), dict) else {}
+        kind = str(used.get("kind") or "").strip().lower()
+        pct: float | None = None
+        if kind == "report":
+            raw_pct = used.get("percentage")
+            if isinstance(raw_pct, (int, float)):
+                pct = float(raw_pct)
+            else:
+                u_tok = used.get("usedTokens")
+                w_tok = used.get("windowTokens") or window.get("tokens")
+                if isinstance(u_tok, (int, float)) and isinstance(w_tok, (int, float)) and w_tok > 0:
+                    pct = (float(u_tok) / float(w_tok)) * 100.0
+        elif kind == "estimate":
+            usage = used.get("usage") if isinstance(used.get("usage"), dict) else {}
+            w_tok = window.get("tokens") or used.get("windowTokens")
+            if isinstance(w_tok, (int, float)) and w_tok > 0:
+                total_tok = 0.0
+                for key in (
+                    "inputTokens",
+                    "cacheReadInputTokens",
+                    "cacheCreationInputTokens",
+                    "outputTokens",
+                ):
+                    val = usage.get(key)
+                    if isinstance(val, (int, float)):
+                        total_tok += float(val)
+                pct = (total_tok / float(w_tok)) * 100.0
+        if pct is None:
+            return None
+        clamped = max(0.0, min(100.0, pct))
+        return round(clamped, 1)
+
+    @staticmethod
+    def _parse_before_cursor(raw_before: str | None) -> tuple[int, int, int] | None:
+        clean = str(raw_before or "").strip()
+        if not clean:
+            return None
+        parts = clean.split(":")
+        if len(parts) != 3:
+            return None
+        try:
+            return int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            return None
+
+    def _format_msg_time(self, raw_ts: Any) -> str:
+        if not isinstance(raw_ts, (int, float)) or raw_ts <= 0:
+            return ""
+        ts = float(raw_ts) / 1000.0 if raw_ts > 1e11 else float(raw_ts)
+        now_lt = time.localtime(float(self._clock_fn()))
+        msg_lt = time.localtime(ts)
+        if (now_lt.tm_year, now_lt.tm_yday) == (msg_lt.tm_year, msg_lt.tm_yday):
+            return time.strftime("%H:%M", msg_lt)
+        return time.strftime("%m-%d %H:%M", msg_lt)
+
+    def _read_sqlite_conversation(
+        self,
+        session_id: str,
+        *,
+        limit: int = 100,
+        before: str | None = None,
+        if_key: str | None = None,
+    ) -> dict[str, Any] | None:
+        db_path = self._domain_db_path
+        if not db_path or not db_path.is_file():
+            return None
+        cursor_vals = self._parse_before_cursor(before)
+        con: sqlite3.Connection | None = None
+        try:
+            db_uri = f"file:{quote(str(db_path))}?mode=ro"
+            con = sqlite3.connect(db_uri, uri=True, timeout=1.5)
+            head = con.execute(
+                "SELECT epoch FROM journal_chat_state WHERE session_id = ? AND epoch IS NOT NULL",
+                (session_id,),
+            ).fetchone()
+            if not head or not head[0]:
+                return None
+            epoch = str(head[0])
+
+            is_working = False
+            try:
+                wk_row = con.execute(
+                    "SELECT 1 FROM journal_items "
+                    "WHERE session_id = ? AND epoch = ? AND hidden = 0 "
+                    "AND (lifecycle_state IN ('running', 'pending') OR live_work = 1) "
+                    "LIMIT 1",
+                    (session_id, epoch),
+                ).fetchone()
+                is_working = wk_row is not None
+            except sqlite3.OperationalError:
+                is_working = False
+
+            tip_row = con.execute(
+                "SELECT sequence, sequence_index, ordinal, LENGTH(COALESCE(payload_json, '')) "
+                "FROM journal_items "
+                "WHERE session_id = ? AND epoch = ? AND hidden = 0 "
+                "AND kind = 'message' AND root = 1 AND message_role IN ('user', 'assistant') "
+                "ORDER BY sequence DESC, sequence_index DESC, ordinal DESC "
+                "LIMIT 1",
+                (session_id, epoch),
+            ).fetchone()
+            if tip_row:
+                tip_sig = f"{int(tip_row[0])}:{int(tip_row[1])}:{int(tip_row[2])}:{int(tip_row[3] or 0)}"
+            else:
+                tip_sig = "empty"
+            sync_key = f"{epoch}|{tip_sig}|{1 if is_working else 0}"
+            if cursor_vals is None and if_key and if_key.strip() == sync_key:
+                return {
+                    "id": session_id,
+                    "unchanged": True,
+                    "sync_key": sync_key,
+                    "is_working": is_working,
+                    "source": "sqlite",
+                }
+
+            rec_row = con.execute(
+                "SELECT record_json FROM agent_session_records WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            provider = ""
+            title = ""
+            workspace = ""
+            raw_model = ""
+            raw_effort = ""
+            if rec_row and rec_row[0]:
+                try:
+                    rec = json.loads(rec_row[0])
+                except json.JSONDecodeError:
+                    rec = {}
+                if isinstance(rec, dict):
+                    provider = str(rec.get("provider") or "").strip()
+                    title = str(rec.get("conversationName") or "").strip()
+                    launch_dir = str(rec.get("launchDirectory") or "").strip().rstrip("/\\")
+                    workspace = os.path.basename(launch_dir) if launch_dir else ""
+                    opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+                    raw_model = self._parse_model_option(opts.get("model"))
+                    raw_effort = str(
+                        opts.get("effort")
+                        or opts.get("reasoningEffort")
+                        or opts.get("thinkingLevel")
+                        or ""
+                    ).strip().lower()
+
+            ctx_pct: float | None = None
+            cw_row = con.execute(
+                "SELECT payload_json FROM journal_items "
+                "WHERE session_id = ? AND epoch = ? AND hidden = 0 AND context_window = 1 "
+                "ORDER BY sequence DESC, sequence_index DESC, ordinal DESC LIMIT 1",
+                (session_id, epoch),
+            ).fetchone()
+            if cw_row and cw_row[0]:
+                try:
+                    cw_payload = json.loads(cw_row[0])
+                    body = cw_payload.get("body") if isinstance(cw_payload, dict) else {}
+                    if isinstance(body, dict):
+                        ctx_pct = self._extract_context_percent_from_usage(body.get("contextUsage"))
+                except json.JSONDecodeError:
+                    ctx_pct = None
+
+            counts = con.execute(
+                "SELECT "
+                "SUM(CASE WHEN kind = 'message' AND root = 1 AND message_role IN ('user', 'assistant') THEN 1 ELSE 0 END), "
+                "SUM(CASE WHEN NOT (kind = 'message' AND root = 1 AND message_role IN ('user', 'assistant')) THEN 1 ELSE 0 END) "
+                "FROM journal_items WHERE session_id = ? AND epoch = ? AND hidden = 0",
+                (session_id, epoch),
+            ).fetchone()
+            total_messages = int((counts and counts[0]) or 0)
+            filtered_count = int((counts and counts[1]) or 0)
+
+            where_extra = ""
+            params: list[Any] = [session_id, epoch]
+            if cursor_vals is not None:
+                c_seq, c_idx, c_ord = cursor_vals
+                where_extra = (
+                    " AND (sequence < ? OR (sequence = ? AND (sequence_index < ? "
+                    "OR (sequence_index = ? AND ordinal < ?))))"
+                )
+                params.extend([c_seq, c_seq, c_idx, c_idx, c_ord])
+            params.append(limit + 1)
+
+            rows = con.execute(
+                "SELECT item_id, sequence, sequence_index, ordinal, message_role, payload_json "
+                "FROM journal_items "
+                "WHERE session_id = ? AND epoch = ? AND hidden = 0 "
+                "AND kind = 'message' AND root = 1 AND message_role IN ('user', 'assistant')"
+                f"{where_extra} "
+                "ORDER BY sequence DESC, sequence_index DESC, ordinal DESC "
+                "LIMIT ?",
+                params,
+            ).fetchall()
+
+            has_more = len(rows) > limit
+            sliced = rows[:limit]
+            sliced.reverse()
+
+            messages: list[dict[str, Any]] = []
+            for item_id, seq, seq_idx, ordinal, msg_role, payload_raw in sliced:
+                try:
+                    payload = json.loads(payload_raw) if payload_raw else {}
+                except json.JSONDecodeError:
+                    payload = {}
+                body = payload.get("body") if isinstance(payload, dict) and isinstance(payload.get("body"), dict) else {}
+                blocks = body.get("blocks") if isinstance(body.get("blocks"), list) else None
+                fallback_text = str(body.get("text") or "") if isinstance(body, dict) else ""
+                rendered_html = render_message_blocks_html(blocks, fallback_text=fallback_text)
+                if not rendered_html:
+                    continue
+                seq_key = f"{int(seq)}:{int(seq_idx)}:{int(ordinal)}"
+                role = "user" if str(msg_role or "").lower() == "user" else "assistant"
+                messages.append(
+                    {
+                        "id": str(item_id or seq_key),
+                        "role": role,
+                        "time_label": self._format_msg_time(payload.get("observedAt") if isinstance(payload, dict) else None),
+                        "html": rendered_html,
+                        "seq_key": seq_key,
+                    }
+                )
+
+            next_before = messages[0]["seq_key"] if (has_more and messages) else ""
+            latest_key = messages[-1]["seq_key"] if messages else ""
+            return {
+                "id": session_id,
+                "agent": self._AGENT_BADGES.get(provider.lower(), provider or "Agent"),
+                "title": title,
+                "workspace": workspace,
+                "model": raw_model,
+                "effort": raw_effort,
+                "context_percent": ctx_pct,
+                "total_messages": total_messages,
+                "filtered_count": filtered_count,
+                "has_more": has_more,
+                "next_before": next_before,
+                "latest_key": latest_key,
+                "unchanged": False,
+                "sync_key": sync_key,
+                "is_working": is_working,
+                "messages": messages,
+                "source": "sqlite",
+            }
+        except Exception:
+            self._logger.debug("SQLite reader failed for session %s", session_id, exc_info=True)
+            return None
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    def read_conversation_reader(
+        self,
+        session_id: str,
+        *,
+        limit: int = 100,
+        before: str | None = None,
+        if_key: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        clamped = max(10, min(200, int(limit)))
+
+        def _fallback_suggest_ctx_pct() -> Any:
+            if not self.cfg.orca_suggest_enabled:
+                return None
+            snap = self.suggest.snapshot()
+            if snap.get("available") and str(snap.get("activeSessionId") or "") == clean_id:
+                return snap.get("contextPercent")
+            return None
+
+        sql_res = self._read_sqlite_conversation(clean_id, limit=clamped, before=before, if_key=if_key)
+        if sql_res is not None:
+            if sql_res.get("unchanged"):
+                return 200, {"ok": True, **sql_res}
+            catalog = self._get_model_catalog()
+            model_fields = self._enrich_model_fields(
+                str(sql_res.get("model") or ""),
+                str(sql_res.get("effort") or ""),
+                catalog,
+            )
+            ctx_pct = sql_res.get("context_percent")
+            if ctx_pct is None:
+                ctx_pct = _fallback_suggest_ctx_pct()
+            sql_res.update(model_fields)
+            sql_res["context_percent"] = ctx_pct
+            return 200, {"ok": True, **sql_res}
+
+        # Graceful fallback to CLI read when SQLite DB is absent or session not indexed
+        code, cli_res = self.read_conversation(clean_id, limit=min(100, clamped))
+        if code != 200 or not cli_res.get("ok"):
+            return code, cli_res
+        fb_msgs: list[dict[str, Any]] = []
+        for idx, msg in enumerate(cli_res.get("messages") or []):
+            text = str(msg.get("text") or "")
+            rendered = render_markdown_to_html(text)
+            if not rendered:
+                continue
+            seq_key = f"0:0:{idx}"
+            fb_msgs.append(
+                {
+                    "id": f"cli_{idx}",
+                    "role": "user" if msg.get("role") == "user" else "assistant",
+                    "time_label": "",
+                    "html": rendered,
+                    "seq_key": seq_key,
+                }
+            )
+        is_working = str(cli_res.get("state") or "").lower() == "working"
+        latest_key = fb_msgs[-1]["seq_key"] if fb_msgs else ""
+        sync_key = f"cli|{latest_key}|{len(fb_msgs)}|{1 if is_working else 0}"
+        if not before and if_key and if_key.strip() == sync_key:
+            return 200, {
+                "ok": True,
+                "id": clean_id,
+                "unchanged": True,
+                "sync_key": sync_key,
+                "is_working": is_working,
+                "source": "cli_fallback",
+            }
+        ctx_pct = _fallback_suggest_ctx_pct()
+        return 200, {
+            "ok": True,
+            "id": clean_id,
+            "agent": cli_res.get("agent") or "Agent",
+            "title": "",
+            "workspace": "",
+            "model": cli_res.get("model") or "",
+            "model_label": cli_res.get("model_label") or "",
+            "effort": cli_res.get("effort") or "",
+            "effort_label": cli_res.get("effort_label") or "默认",
+            "context_percent": ctx_pct,
+            "total_messages": len(fb_msgs),
+            "filtered_count": 0,
+            "has_more": False,
+            "next_before": "",
+            "latest_key": latest_key,
+            "unchanged": False,
+            "sync_key": sync_key,
+            "is_working": is_working,
+            "messages": fb_msgs,
+            "source": "cli_fallback",
+        }
+
+    def save_and_send_annotation(
+        self,
+        session_id: str,
+        image_data_url: str,
+        *,
+        caption: str = "",
+        max_bytes: int = 4 * 1024 * 1024,
+        max_keep: int = 60,
+    ) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+
+        raw_url = str(image_data_url or "").strip()
+        if not raw_url:
+            return 400, {"ok": False, "error": "图片内容为空"}
+        if raw_url.startswith("data:"):
+            m = re.match(r"^data:image/(?:jpeg|jpg|png);base64,", raw_url, flags=re.IGNORECASE)
+            if not m:
+                return 400, {"ok": False, "error": "仅支持 JPEG / PNG 图片"}
+            b64_payload = raw_url[m.end():].strip()
+        else:
+            b64_payload = raw_url
+
+        max_b64_len = int(max_bytes * 1.45)
+        if not b64_payload or len(b64_payload) > max_b64_len:
+            return 413, {"ok": False, "error": f"图片超过 {max_bytes // (1024 * 1024)}MB 上限"}
+
+        try:
+            raw_bytes = base64.b64decode(b64_payload, validate=True)
+        except (binascii.Error, ValueError):
+            return 400, {"ok": False, "error": "图片编码无效"}
+
+        if not raw_bytes:
+            return 400, {"ok": False, "error": "图片内容为空"}
+        if len(raw_bytes) > max_bytes:
+            return 413, {"ok": False, "error": f"图片超过 {max_bytes // (1024 * 1024)}MB 上限"}
+
+        if raw_bytes.startswith(b"\xff\xd8\xff"):
+            ext = "jpg"
+        elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            ext = "png"
+        else:
+            return 400, {"ok": False, "error": "仅支持 JPEG / PNG 图片"}
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                _w, _h = img.size
+                img.verify()
+        except Exception:
+            return 400, {"ok": False, "error": "无法解析图片内容"}
+
+        out_dir = self._annotations_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(float(self._clock_fn())))
+        filename = f"{stamp}_{secrets.token_hex(3)}.{ext}"
+        saved_path = (out_dir / filename).resolve()
+        saved_path.write_bytes(raw_bytes)
+
+        # Prune oldest annotation files beyond max_keep
+        try:
+            existing = [
+                p for p in out_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in (".jpg", ".png")
+            ]
+            if len(existing) > max_keep:
+                existing.sort(key=lambda p: (p.stat().st_mtime, p.name))
+                for stale in existing[: len(existing) - max_keep]:
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+        clean_caption = str(caption or "").strip()
+        msg_text = f"请查看我用 iPad 标注的图片：{saved_path}"
+        if clean_caption:
+            msg_text += f"\n附言：{clean_caption}"
+
+        code, send_res = self.send_conversation_reply(clean_id, msg_text)
+        payload = dict(send_res)
+        payload["image_path"] = str(saved_path)
+        payload["filename"] = filename
+        payload["bytes"] = len(raw_bytes)
+        return code, payload

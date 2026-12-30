@@ -40,3 +40,6 @@ Thumbs.db
 # Local mockup render output (not committed)
 /docs/images/mockups/
 /turing-ui-mockups-*.zip
+
+# Runtime iPad 2 annotated photos (not committed)
+src/turing_screen/desk/annotations/

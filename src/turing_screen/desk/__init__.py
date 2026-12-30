@@ -6,7 +6,12 @@ from .ha_rooms import (
     build_ha_rooms_snapshot,
     fetch_ha_ws_registry,
 )
-from .html import render_desk_console_html, render_desk_mic_test_html, render_desk_touch_icon_png
+from .html import (
+    render_desk_console_html,
+    render_desk_ipad2_html,
+    render_desk_mic_test_html,
+    render_desk_touch_icon_png,
+)
 from .orca_hub import DeskOrcaHub, LocalSuggestClient
 from .router import create_desk_router
 from .voice_bridge import DeskVoiceBridge
@@ -21,6 +26,7 @@ __all__ = [
     "create_desk_router",
     "fetch_ha_ws_registry",
     "render_desk_console_html",
+    "render_desk_ipad2_html",
     "render_desk_mic_test_html",
     "render_desk_touch_icon_png",
 ]
