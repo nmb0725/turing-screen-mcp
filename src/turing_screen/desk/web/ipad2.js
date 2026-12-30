@@ -7,7 +7,7 @@
   var WIDTH_STEPS = [3, 6, 10];
   var WIDTH_LABELS = ["细", "中", "粗"];
   var MAX_CANVAS_EDGE = 1024;
-  var POST_SEND_MAX_MS = 180000;
+  var POST_IDLE_WAIT_MS = 30000;
   var POST_SEND_POLL_MS = 3000;
   var AUTO_SYNC_IDLE_MS = 8000;
   var AUTO_SYNC_ERR_MS = 20000;
@@ -52,6 +52,7 @@
     postPollStartMs: 0,
     postBaselineKey: "",
     postSawWorking: false,
+    postWatchMuted: false,
     showBotBtn: false,
     statusTimer: null,
     floatRefreshTimer: null,
@@ -564,32 +565,37 @@
   function schedulePostPoll(sid, baselineKey, isWorkingWatch) {
     stopPostPoll();
     stopAutoSync();
+    State.postWatchMuted = false;
     State.postBaselineKey = baselineKey || "";
     State.postSawWorking = !!isWorkingWatch;
     State.postPollStartMs = new Date().getTime();
+    function onStopClick() {
+      stopPostPoll();
+      State.postWatchMuted = true;
+      setStrip("idle", "");
+      scheduleAutoSync(AUTO_SYNC_IDLE_MS);
+    }
     var msg = isWorkingWatch
       ? "AI 正在运行，低频自动追更中（完成后自动停止）…"
       : "已发送，低频等待回复中（完成后自动停止）…";
-    setStrip("waiting", msg, isWorkingWatch ? "停止追更" : "停止等待", function () {
-      stopPostPoll();
-      setStrip("idle", "");
-      scheduleAutoSync(AUTO_SYNC_IDLE_MS);
-    });
+    setStrip("waiting", msg, isWorkingWatch ? "停止追更" : "停止等待", onStopClick);
     function tick() {
       if (sid !== State.activeConvId) {
         stopPostPoll();
         return;
       }
-      if ((new Date().getTime() - State.postPollStartMs) > POST_SEND_MAX_MS) {
+      if (!State.postSawWorking && (new Date().getTime() - State.postPollStartMs) > POST_IDLE_WAIT_MS) {
         stopPostPoll();
         setStrip("idle", "");
-        showInlineStatus("暂未收到新回复", false);
         scheduleAutoSync(AUTO_SYNC_IDLE_MS);
         return;
       }
       fetchConversation(sid, "post", function (gotNewAssistant, isWorking, nearBottom) {
         if (isWorking) {
-          State.postSawWorking = true;
+          if (!State.postSawWorking) {
+            State.postSawWorking = true;
+            setStrip("waiting", "AI 正在运行，低频自动追更中（完成后自动停止）…", "停止追更", onStopClick);
+          }
           if (sid === State.activeConvId) {
             State.postPollTimer = setTimeout(tick, POST_SEND_POLL_MS);
           }
@@ -663,13 +669,14 @@
         State.syncKey = data.sync_key;
       }
       var workingNow = !!data.is_working;
+      if (!workingNow) State.postWatchMuted = false;
       var reader = byId("readerScroll");
       var nearBottom = isNearBottom(reader, 90);
 
       if (data.unchanged) {
         if (isPost && doneCb) {
           doneCb(false, workingNow, nearBottom);
-        } else if (workingNow && !State.postPollTimer) {
+        } else if (workingNow && !State.postPollTimer && !State.postWatchMuted) {
           schedulePostPoll(sid, State.latestKey, true);
         } else if (!State.postPollTimer) {
           scheduleAutoSync(AUTO_SYNC_IDLE_MS);
@@ -726,7 +733,7 @@
         doneCb(gotReply, workingNow, nearBottom);
         return;
       }
-      if (!State.postPollTimer && (workingNow || (isInitial && conv && conv.state === "working"))) {
+      if (!State.postPollTimer && !State.postWatchMuted && (workingNow || (isInitial && conv && conv.state === "working"))) {
         schedulePostPoll(sid, State.latestKey, true);
       } else if (!State.postPollTimer) {
         if (isAuto && gotNewAssistant) fetchSuggestAfterReply(sid, 0);
@@ -754,6 +761,7 @@
     State.latestKey = "";
     State.syncKey = "";
     State.loadedEarlier = false;
+    State.postWatchMuted = false;
     State.messages = [];
     State.activeMeta = metaFromConv(sid, null, findConv(sid));
     savePrefs();
@@ -1210,6 +1218,7 @@
     loadConvs(true);
     if (State.activeConvId) {
       State.loadedEarlier = false;
+      State.postWatchMuted = false;
       fetchConversation(State.activeConvId, "initial", null);
       syncSuggestContext(State.activeConvId);
       showInlineStatus("已刷新", false);

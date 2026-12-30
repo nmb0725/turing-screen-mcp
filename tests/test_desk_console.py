@@ -1824,11 +1824,14 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
         "scrollToLastAiStart",
         "updateBotBtn",
         "AUTO_SYNC_IDLE_MS",
+        "POST_IDLE_WAIT_MS",
+        "postWatchMuted",
         "if_key",
         "suggIdx",
         "orcaEnabled: true",
     ):
         assert required in html_text, f"Missing {required} in /desk/ipad2 HTML"
+    assert "POST_SEND_MAX_MS" not in html_text
     assert ">标注<" not in html_text
     assert "拍照标注" not in html_text
     assert "旋转会清笔迹" in html_text
