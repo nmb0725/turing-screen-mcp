@@ -580,11 +580,19 @@ def test_voice_service_and_runtime_overlay_and_screen_off_guard(tmp_path):
     assert sess["reply"] == "今天晴，22度"
     assert svc.get_clip(sess["clip_id"]) is not None
 
-    # Toggle 3: playing -> playback_stopped
+    # Toggle 3: playing -> barge-in stops playback and starts new recording immediately
     mock_player.is_playing.return_value = True
+    prev_sid = sess["session_id"]
     t3 = svc.toggle_mic()
-    assert t3["ok"] is True and t3["action"] == "playback_stopped"
+    assert t3["ok"] is True and t3["action"] == "recording_started"
+    assert t3["interrupted_playback"] is True and t3["xiaoai_stopped"] is False
+    assert t3["session_id"] != prev_sid
+    assert mock_player.stop.call_count == 2
+    assert svc.get_status()["session"]["state"] == "recording"
+    ov_barge = runtime.state.get_active_overlay()
+    assert isinstance(ov_barge, NoticeOverlay) and ov_barge.sub_tag == "聆听中"
     mock_player.is_playing.return_value = False
+    svc.cancel()
 
     # Unrelated notice must NOT be cleared by clear_voice_notice
     runtime.show_notice("其他通知", "保持显示", duration_sec=30.0)
@@ -934,7 +942,7 @@ def test_voice_service_stop_playback_preserves_replay(tmp_path):
     assert svc.get_seq() == before_seq + 1
 
 
-def test_ha_voice_xiaoai_output_option_a_and_sd_routes(tmp_path):
+def test_ha_voice_xiaoai_output_barge_in_and_sd_routes(tmp_path):
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
         """ha_api:
@@ -1032,22 +1040,29 @@ pages:
     assert len(ok_cards) == 1 and "小爱Pro" in ok_cards[0]["meta_text"]
     assert svc.get_status()["xiaoai_playing"] is True and svc.get_status()["playing"] is True
 
-    # 2. Option A: pressing toggle while XiaoAi is playing stops XiaoAi without starting mic
+    # 2. Barge-in: pressing toggle while XiaoAi is playing stops XiaoAi AND immediately starts mic
     svc_calls.clear()
-    t_stop = svc.toggle_mic()
-    assert t_stop["action"] == "playback_stopped" and t_stop["xiaoai_stopped"] is True
+    t_barge = svc.toggle_mic()
+    assert t_barge["ok"] is True and t_barge["action"] == "recording_started"
+    assert t_barge["interrupted_playback"] is True and t_barge["xiaoai_stopped"] is True
     assert [(d, s) for d, s, _ in svc_calls] == [
         ("notify", "send_message"),
         ("media_player", "media_pause"),
     ]
+    mock_rec.start.assert_called_once()
+    assert svc.get_status()["xiaoai_playing"] is False
+    assert svc.get_status()["session"]["state"] == "recording"
+    svc.cancel()
+
+    # Explicit stop_mic while XiaoAi is playing still stops playback without starting mic
+    res_n2 = svc.ask_text("再问一次")
+    assert res_n2["ok"] is True and svc.get_status()["xiaoai_playing"] is True
+    svc_calls.clear()
+    mock_rec.reset_mock()
+    t_stop = svc.stop_mic()
+    assert t_stop["action"] == "playback_stopped" and t_stop["xiaoai_stopped"] is True
     mock_rec.start.assert_not_called()
     assert svc.get_status()["xiaoai_playing"] is False
-
-    # Pressing toggle again starts recording
-    t_rec = svc.toggle_mic()
-    assert t_rec["action"] == "recording_started"
-    mock_rec.start.assert_called_once()
-    svc.cancel()
 
     # 3. Custom voice (input_boolean=on) calls tts.speak without `language` or volume calls
     use_tts_state["state"] = "on"
@@ -1099,4 +1114,280 @@ pages:
     mock_toggle_svc.get_status.return_value["xiaoai_configured"] = False
     assert lb.get("/api/sd/voice/output/cycle").status_code == 400
     assert "opt-ha_voice_output_mode" in lb.get("/settings").text
+
+
+def test_voice_barge_in_mac_xiaoai_and_race_safety(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        """ha_api:
+  enabled: true
+  url: "http://127.0.0.1:8123"
+  token: "secret-token"
+
+ha_voice:
+  enabled: true
+  output_mode: "mac"
+  auto_overlay: true
+  reply_duration_sec: 12.0
+
+desk_console:
+  enabled: true
+  xiaoai_enabled: true
+  xiaoai_label: "小爱Pro"
+  xiaoai_play_notify_entity_id: "notify.test_lx06_play"
+  xiaoai_stop_notify_entity_id: "notify.test_lx06_stop"
+  xiaoai_media_player_entity_id: "media_player.test_lx06_play"
+  xiaoai_use_tts_entity_id: "input_boolean.test_use_tts"
+
+pages:
+  - id: desk_home
+    title: Home
+    type: desk_home
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    runtime = DisplayRuntime(
+        config=cfg,
+        enable_hardware=False,
+        enable_mqtt=False,
+        enable_ha_api=False,
+        enable_media=False,
+        enable_ai_hud=False,
+        enable_codex_hud=False,
+        enable_dsh_hud=False,
+        enable_ha_voice=False,
+        enable_desk_console=False,
+        enable_sleep_sync=False,
+    )
+
+    # Fake afplay process for real MacAudioPlayer
+    created_procs: list[object] = []
+
+    class _FakeAfplay:
+        def __init__(self, args, **_kwargs):
+            self.path = args[1]
+            self.returncode = None
+            self.terminated = False
+            self._done = threading.Event()
+            created_procs.append(self)
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = -15
+            self._done.set()
+
+        def kill(self):
+            self.terminated = True
+            self.returncode = -9
+            self._done.set()
+
+        def wait(self, timeout=None):
+            self._done.wait(timeout=timeout or 2.0)
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+    monkeypatch.setattr("turing_screen.voice.audio.find_afplay_bin", lambda: "/usr/bin/afplay")
+    monkeypatch.setattr("turing_screen.voice.audio.subprocess.Popen", _FakeAfplay)
+
+    # Wrap MacAudioPlayer.play to also capture on_finished so we can simulate a late callback race
+    real_player = MacAudioPlayer()
+    captured_on_finished: list[object] = []
+    orig_play = real_player.play
+
+    def _spy_play(audio_bytes, ext=".mp3", *, on_finished=None):
+        if on_finished is not None:
+            captured_on_finished.append(on_finished)
+        return orig_play(audio_bytes, ext, on_finished=on_finished)
+
+    real_player.play = _spy_play  # type: ignore[method-assign]
+
+    mic_runs: list[threading.Event] = []
+
+    def _mic_runner(stop_ev, on_chunk):
+        done_ev = threading.Event()
+        mic_runs.append(done_ev)
+        on_chunk(_make_pcm(1600, 300))
+        stop_ev.wait(timeout=2.0)
+        done_ev.set()
+
+    recorder = MacMicRecorder(pcm_runner=_mic_runner)
+    svc_calls: list[tuple[str, str, dict]] = []
+    mock_client = MagicMock()
+    mock_client.is_configured.return_value = True
+    mock_client.transcribe_stt.return_value = MagicMock(
+        ok=True, text="第二句提问", engine_id="stt.openai", language="zh", error=""
+    )
+    mock_client.ask_assist.side_effect = [
+        MagicMock(ok=True, reply="第一条回复很长", response_type="query_answer", agent_id="", error=""),
+        MagicMock(ok=True, reply="第二条回复", response_type="query_answer", agent_id="", error=""),
+        MagicMock(ok=True, reply="小爱播报回复", response_type="query_answer", agent_id="", error=""),
+    ]
+    mock_client.synthesize_tts.return_value = MagicMock(
+        ok=True, audio_bytes=b"ID3testaudio", content_type="audio/mpeg", ext=".mp3", engine_id="tts.openai", error=""
+    )
+    mock_client.get_entity_state.return_value = ({"state": "off"}, "")
+    mock_client.call_service.side_effect = lambda dom, name, payload, timeout=10.0: (
+        svc_calls.append((dom, name, dict(payload))) or (True, "")
+    )
+
+    svc = HaVoiceService(
+        cfg.ha_api,
+        cfg.ha_voice,
+        client=mock_client,
+        player=real_player,
+        recorder=recorder,
+        xiaoai_cfg=runtime._build_ha_voice_xiaoai_cfg(),
+        on_overlay_update=runtime.show_voice_notice,
+        on_overlay_clear=runtime.clear_voice_notice,
+    )
+    runtime._ha_voice_service = svc
+
+    app = create_app(runtime, manage_lifecycle=False)
+    lb = TestClient(app, client=("127.0.0.1", 50000))
+
+    # 1. Mac playback active -> single GET /api/sd/voice/toggle stops afplay AND starts new recording
+    r1 = svc.ask_text("第一句")
+    assert r1["ok"] is True and r1["audio_played"] is True
+    sid1 = r1["session_id"]
+    assert svc.get_status()["session"]["state"] == "playing"
+    assert real_player.is_playing() is True
+    assert len(created_procs) == 1 and len(captured_on_finished) == 1
+
+    barge_resp = lb.get("/api/sd/voice/toggle")
+    assert barge_resp.status_code == 200
+    barge = barge_resp.json()
+    assert barge["ok"] is True
+    assert barge["action"] == "recording_started"
+    assert barge["interrupted_playback"] is True
+    assert barge["xiaoai_stopped"] is False
+    sid2 = barge["session_id"]
+    assert sid2 != sid1
+    assert created_procs[0].terminated is True
+    assert real_player.is_playing() is False
+    assert recorder.is_recording() is True
+    assert svc.get_status()["session"]["state"] == "recording"
+
+    # Race check: delayed on_finished from aborted sid1 MUST NOT reset sid2 to done/idle/error
+    captured_on_finished[0]()
+    snap_after_late_cb = svc.get_status()["session"]
+    assert snap_after_late_cb["session_id"] == sid2
+    assert snap_after_late_cb["state"] == "recording"
+    assert snap_after_late_cb["error"] == ""
+    assert recorder.is_recording() is True
+
+    # Press toggle again -> stops recording & submits new voice query to playing
+    stop_resp = lb.get("/api/sd/voice/toggle")
+    assert stop_resp.status_code == 200
+    assert stop_resp.json()["action"] == "recording_stopping"
+    assert mic_runs[0].wait(timeout=2.0)
+    deadline = time.time() + 2.0
+    while time.time() < deadline and svc.get_status()["session"]["state"] != "playing":
+        time.sleep(0.02)
+    sess2 = svc.get_status()["session"]
+    assert sess2["session_id"] == sid2
+    assert sess2["state"] == "playing"
+    assert sess2["reply"] == "第二条回复"
+    real_player.stop()
+
+    # 2. XiaoAi playback active -> single GET /api/sd/voice/toggle?output=mac stops XiaoAi AND starts recording
+    svc_calls.clear()
+    rx = svc.ask_text("小爱测试", output_mode="xiaoai")
+    assert rx["ok"] is True and rx["output_mode"] == "xiaoai" and rx["audio_played"] is True
+    assert svc.get_status()["xiaoai_playing"] is True
+    assert svc.get_status()["session"]["state"] == "done"
+
+    svc_calls.clear()
+    xbarge = lb.get("/api/sd/voice/toggle?output=mac").json()
+    assert xbarge["ok"] is True
+    assert xbarge["action"] == "recording_started"
+    assert xbarge["interrupted_playback"] is True
+    assert xbarge["xiaoai_stopped"] is True
+    assert xbarge["session"]["output_mode"] == "mac"
+    assert [(d, s) for d, s, _ in svc_calls] == [
+        ("notify", "send_message"),
+        ("media_player", "media_pause"),
+    ]
+    assert svc.get_status()["xiaoai_playing"] is False
+    assert recorder.is_recording() is True
+    svc.cancel()
+    assert mic_runs[-1].wait(timeout=2.0)
+
+    # 3. Processing states (transcribing / thinking / synthesizing) return busy without aborting
+    for busy_state in ("transcribing", "thinking", "synthesizing"):
+        with svc._lock:
+            svc._state = busy_state
+        res_busy = svc.toggle_mic()
+        assert res_busy["ok"] is True and res_busy["action"] == "busy"
+        assert svc.get_status()["session"]["state"] == busy_state
+    with svc._lock:
+        svc._state = "idle"
+
+    # 4. Race check: cancel() arriving while start_mic() is stopping XiaoAi must NOT start recorder
+    svc._set_xiaoai_active(15.0)
+    entered_stop = threading.Event()
+    release_stop = threading.Event()
+
+    def _slow_call_service(dom, name, payload, timeout=10.0):
+        entered_stop.set()
+        release_stop.wait(timeout=2.0)
+        return True, ""
+
+    mock_client.call_service.side_effect = _slow_call_service
+    start_result: dict[str, object] = {}
+
+    def _bg_toggle():
+        start_result.update(svc.toggle_mic())
+
+    t = threading.Thread(target=_bg_toggle, daemon=True)
+    t.start()
+    assert entered_stop.wait(timeout=2.0)
+    svc.cancel()
+    release_stop.set()
+    t.join(timeout=2.0)
+    assert start_result.get("ok") is False and start_result.get("action") == "cancelled"
+    assert recorder.is_recording() is False
+    assert svc.get_status()["session"]["state"] == "idle"
+
+    # 5. Race check: stale ask_text finishing TTS after session was superseded must NOT touch new recording
+    mock_client.call_service.side_effect = lambda dom, name, payload, timeout=10.0: (True, "")
+    mock_client.ask_assist.side_effect = None
+    mock_client.ask_assist.return_value = MagicMock(
+        ok=True, reply="旧回复", response_type="query_answer", agent_id="", error=""
+    )
+    entered_tts = threading.Event()
+    release_tts = threading.Event()
+
+    def _slow_tts(reply_text, language=None):
+        entered_tts.set()
+        release_tts.wait(timeout=2.0)
+        return MagicMock(
+            ok=True, audio_bytes=b"ID3stale", content_type="audio/mpeg", ext=".mp3", engine_id="tts.openai", error=""
+        )
+
+    mock_client.synthesize_tts.side_effect = _slow_tts
+    stale_out: dict[str, object] = {}
+
+    def _bg_ask():
+        stale_out.update(svc.ask_text("旧问题", output_mode="mac"))
+
+    t_ask = threading.Thread(target=_bg_ask, daemon=True)
+    t_ask.start()
+    assert entered_tts.wait(timeout=2.0)
+    svc.cancel()
+    new_rec = svc.toggle_mic()
+    assert new_rec["ok"] is True and new_rec["action"] == "recording_started"
+    release_tts.set()
+    t_ask.join(timeout=2.0)
+    assert stale_out.get("cancelled") is True
+    assert svc.get_status()["session"]["session_id"] == new_rec["session_id"]
+    assert svc.get_status()["session"]["state"] == "recording"
+    assert real_player.is_playing() is False
+    svc.cancel()
+    assert mic_runs[-1].wait(timeout=2.0)
+    svc.shutdown()
 

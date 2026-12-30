@@ -1871,7 +1871,7 @@ _KIOSK_HTML = """<!doctype html>
           voiceToggleBtn.textContent = '思考中...';
           voiceToggleBtn.className = 'hud-btn hud-btn-active';
         } else if (voiceState === 'playing') {
-          voiceToggleBtn.textContent = '播报中·点停';
+          voiceToggleBtn.textContent = '播报中·再问';
           voiceToggleBtn.className = 'hud-btn hud-btn-active';
         } else {
           voiceToggleBtn.textContent = 'HA 语音';
