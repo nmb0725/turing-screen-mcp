@@ -82,6 +82,7 @@ class DeskIpad2PhotoRequest(BaseModel):
 class DeskIpad2DeepReviewRequest(BaseModel):
     agent: str = Field(default="", max_length=40)
     scope: str = Field(default="", max_length=600)
+    effort: str = Field(default="", max_length=24)
 
 
 class DeskHaToggleRequest(BaseModel):
@@ -528,6 +529,7 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
             session_id,
             agent=req.agent,
             scope=req.scope,
+            effort=req.effort,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 

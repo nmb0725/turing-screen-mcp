@@ -1200,6 +1200,75 @@ def test_desk_voice_mac_mic_isolated_jobs(tmp_path):
     assert voice_svc.get_status()["session"] == before_session
 
 
+def test_desk_mic_stop_checks_owner_and_preserves_cancel(tmp_path, monkeypatch):
+    rt, *_ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True)
+    bridge = rt._desk_voice
+    rec = bridge._recorder
+    first = bridge.start_mac_mic(target="orca")[1]["job_id"]
+    rec.finish(_make_tone_wav(0.5))
+    second = bridge.start_mac_mic(target="orca")[1]["job_id"]
+    for stale in (first, "djob_missing_000"):
+        for cancel in (False, True):
+            assert bridge.stop_mac_mic(job_id=stale, cancel=cancel)["action"] == "idle"
+    assert rec.is_recording() and bridge.get_mac_job(first)[1]["job"]["state"] == "done"
+    assert bridge.stop_mac_mic()["action"] == "stopping"
+
+    def cancel_during_asr(*args, **kwargs):
+        assert bridge.stop_mac_mic(job_id=second, cancel=True)["action"] == "cancelled"
+        return {"ok": True, "text": "late"}
+
+    monkeypatch.setattr(bridge, "transcribe_audio", cancel_during_asr)
+    rec.finish(_make_tone_wav(0.5))
+    assert bridge.get_mac_job(second)[1]["job"]["state"] == "cancelled"
+    third = bridge.start_mac_mic(target="orca")[1]["job_id"]
+    assert bridge.stop_mac_mic(job_id=second, cancel=True)["action"] == "idle"
+    assert rec.is_recording() and rec.last_sid == third
+    assert bridge.stop_mac_mic(cancel=True)["action"] == "cancelled"
+    assert not rec.is_recording()
+
+    monkeypatch.setattr(bridge, "_stop_external_playback", lambda: bridge.stop_mac_mic(cancel=True))
+    assert bridge.start_mac_mic(target="orca")[1]["job"]["state"] == "cancelled"
+    assert not rec.is_recording()
+
+
+def test_ipad2_cancel_pending_mic_start():
+    node = shutil.which("node")
+    if not node:
+        return
+    js = (_WEB_DIR / "ipad2.js").read_text(encoding="utf-8")
+    mic = js[js.index("  function clearMicTimers()"):js.index("  /* Single-canvas")]
+    script = """
+var assert = require("node:assert/strict");
+var State = {micGen: 0, micPhase: "idle", micJobId: ""};
+var AUTO_SYNC_IDLE_MS = 8000, MIC_POLL_MS = 500, timers = 0, starts = [], stops = [];
+function noop() {}
+var setStrip = noop, syncReplyControls = noop, scheduleAutoSync = noop;
+var stopPostPoll = noop, stopAutoSync = noop;
+function setTimeout() { return ++timers; }
+function setInterval() { return ++timers; }
+function xhrJson(method, url, payload, timeout, cb) {
+    if (url.endsWith("/start")) starts.push(cb);
+    else stops.push(payload);
+}
+""" + mic + """
+toggleMic();
+cancelMic();
+starts.shift()(null, 200, {ok:true, job_id:"a"});
+assert.equal(State.micPhase, "idle");
+assert.equal(timers, 0);
+toggleMic();
+cancelMic();
+toggleMic();
+starts[1](null, 200, {ok:true, job_id:"c"});
+starts[0](null, 200, {ok:true, job_id:"b"});
+assert.equal(State.micJobId, "c");
+assert.equal(State.micPhase, "recording");
+assert.equal(timers, 2);
+assert.deepEqual(stops, [{job_id:"a", cancel:true}, {job_id:"b", cancel:true}]);
+"""
+    subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
+
+
 def test_desk_mic_test_page_es5_and_ios12_css(tmp_path):
     rt, *_ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True)
     client = TestClient(create_app(rt, manage_lifecycle=False))
@@ -1832,7 +1901,7 @@ def test_ipad2_list_context_clear_and_deep_review(tmp_path):
                                 "agent": "antigravity",
                                 "state": "waiting",
                                 "worktreeId": "repo-uuid::/Users/test/turing-screen-mcp",
-                                "workspace": "turing-screen-mcp",
+                                "workspace": "main",
                                 "title": "Git session",
                                 "updatedAt": now_ms,
                             },
@@ -1881,6 +1950,43 @@ def test_ipad2_list_context_clear_and_deep_review(tmp_path):
             return 0, json.dumps(
                 {"ok": True, "result": {"session": {"orcaSessionId": "sess-dr-new-999"}}}
             ), ""
+        if sub == "models":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": [
+                        {
+                            "agent": "codex",
+                            "defaultModel": None,
+                            "models": [
+                                {"id": "gpt-6.3-astra", "label": "GPT-6.3-Astra", "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]},
+                            ],
+                        },
+                        {
+                            "agent": "antigravity",
+                            "defaultModel": None,
+                            "models": [
+                                {"id": "gemini-4-neon", "label": "Gemini Neon", "efforts": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]},
+                                {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)", "efforts": []},
+                            ],
+                        },
+                        {
+                            "agent": "pi",
+                            "defaultModel": None,
+                            "models": [
+                                {"id": "omlx/qw38", "label": "qw38", "efforts": [{"value": "off"}, {"value": "low"}, {"value": "medium"}, {"value": "high"}]},
+                            ],
+                        },
+                        {
+                            "agent": "dsh",
+                            "defaultModel": None,
+                            "models": [
+                                {"id": '["deepseek-official","deepseek-flash"]', "label": "DeepSeek-V4.1-Flash", "efforts": [{"value": "off"}, {"value": "low"}, {"value": "high"}, {"value": "max"}]},
+                            ],
+                        },
+                    ],
+                }
+            ), ""
         if sub == "send":
             return 0, json.dumps({"ok": True, "result": {"accepted": True}}), ""
         return 1, "", "unsupported"
@@ -1900,8 +2006,14 @@ def test_ipad2_list_context_clear_and_deep_review(tmp_path):
     assert convs["sess-git-111"]["context_percent"] == 42.3
     assert convs["sess-git-111"]["agent_id"] == "antigravity"
     assert convs["sess-git-111"]["worktree_id"] == "repo-uuid::/Users/test/turing-screen-mcp"
+    assert convs["sess-git-111"]["workspace"] == "turing-screen-mcp"
+    assert convs["sess-git-111"]["branch"] == "main"
     assert convs["sess-fld-222"]["context_percent"] is None
     assert convs["sess-fld-222"]["worktree_id"] == "folder:fld-uuid-123"
+    assert convs["sess-fld-222"]["workspace"] == "Obs"
+    assert convs["sess-fld-222"]["branch"] == ""
+    assert DeskOrcaHub._resolve_project_and_branch("repo::/Users/test/magicinput", "feat-voice") == ("magicinput", "feat-voice")
+    assert DeskOrcaHub._resolve_project_and_branch("repo::/Users/test/.orca/worktrees/turing-screen-mcp/feat-ui", "feat-ui") == ("turing-screen-mcp", "feat-ui")
 
     # 2. Clear via suggest.contextAction('/clear') when available
     r_clr = client.post("/api/desk/orca/conversations/sess-git-111/clear", json={})
@@ -1933,6 +2045,8 @@ def test_ipad2_list_context_clear_and_deep_review(tmp_path):
     assert launch_git[launch_git.index("--worktree") + 1] == "id:repo-uuid::/Users/test/turing-screen-mcp"
     assert launch_git[launch_git.index("--surface") + 1] == "chat"
     assert launch_git[launch_git.index("--prompt") + 1] == "$deep-review 仅审 desk/ipad2"
+    assert "--model" not in launch_git and "--effort" not in launch_git
+    assert not any(c[2] == "models" for c in agent_calls)
 
     # 5. Deep-review keeps folder:<uuid> unchanged and maps pi -> /skill:deep-review
     agent_calls.clear()
@@ -1978,8 +2092,49 @@ def test_ipad2_list_context_clear_and_deep_review(tmp_path):
         s_cmd = [c for c in agent_calls if c[2] == "send"][0]
         assert s_cmd[s_cmd.index("--text") + 1] == t_prompt
 
-    # 8. Invalid agent rejected
+    # 8. Explicit effort resolves compatible --model + --effort per engine
+    # 8a. codex + high -> gpt-6.3-astra + high
+    agent_calls.clear()
+    r_ef_cx = client.post(
+        "/api/desk/ipad2/conversations/sess-git-111/deep-review",
+        json={"agent": "codex", "effort": "high"},
+    )
+    assert r_ef_cx.status_code == 200
+    assert r_ef_cx.json()["model"] == "gpt-6.3-astra" and r_ef_cx.json()["effort"] == "high"
+    launch_ef_cx = [c for c in agent_calls if c[2] == "launch"][0]
+    assert launch_ef_cx[launch_ef_cx.index("--model") + 1] == "gpt-6.3-astra"
+    assert launch_ef_cx[launch_ef_cx.index("--effort") + 1] == "high"
+
+    # 8b. antigravity on orchestrator (efforts=[]) + high -> picks gemini-4-neon + high
+    agent_calls.clear()
+    hub._session_options_fn = lambda _sids: {"sess-git-111": {"model": "gemini-pro-orchestrator-neon", "effort": ""}}
+    client.get("/api/desk/orca/conversations?limit=8&refresh=1")
+    r_ef_agy = client.post(
+        "/api/desk/ipad2/conversations/sess-git-111/deep-review",
+        json={"effort": "high"},
+    )
+    assert r_ef_agy.status_code == 200
+    assert r_ef_agy.json()["model"] == "gemini-4-neon" and r_ef_agy.json()["effort"] == "high"
+
+    # 8c. dsh + medium -> falls back to high; pi + xhigh -> falls back to high
+    r_ef_dsh = client.post(
+        "/api/desk/ipad2/conversations/sess-dsh-444/deep-review",
+        json={"effort": "medium"},
+    )
+    assert r_ef_dsh.status_code == 200
+    assert r_ef_dsh.json()["model"] == '["deepseek-official","deepseek-flash"]'
+    assert r_ef_dsh.json()["effort"] == "high"
+
+    r_ef_pi = client.post(
+        "/api/desk/ipad2/conversations/sess-fld-222/deep-review",
+        json={"effort": "xhigh"},
+    )
+    assert r_ef_pi.status_code == 200
+    assert r_ef_pi.json()["model"] == "omlx/qw38" and r_ef_pi.json()["effort"] == "high"
+
+    # 9. Invalid agent and effort rejected
     assert client.post("/api/desk/ipad2/conversations/sess-git-111/deep-review", json={"agent": "bad agent!"}).status_code == 400
+    assert client.post("/api/desk/ipad2/conversations/sess-git-111/deep-review", json={"effort": "bogus"}).status_code == 400
 
 
 def test_ipad2_annotation_upload_and_send(tmp_path):
@@ -2067,8 +2222,11 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
         'id="deepReviewBtn"',
         'id="drOverlay"',
         'id="drEngines"',
+        'id="drEfforts"',
+        'data-effort="high"',
         'M5 12a7 7 0 0 1 12-4.9',
         'ctx-chip',
+        'conv-branch',
         'handleClear',
         'handleTidy',
         'launchDeepReview',

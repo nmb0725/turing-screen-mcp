@@ -86,9 +86,9 @@ class DeskVoiceBridge:
         self._on_stop_external_playback = on_stop_external_playback
         self._openai_transcribe_fn = openai_transcribe_fn or transcribe_openai_wav
 
-        self._lock = threading.Lock()
+        # A recorder can call on_complete synchronously during cancel().
+        self._lock = threading.RLock()
         self._jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._cancelled_jobs: set[str] = set()
         self._active_job_id = ""
         self._job_counter = 0
         self._mic_report: dict[str, Any] | None = None
@@ -274,7 +274,7 @@ class DeskVoiceBridge:
 
     def _is_job_cancelled(self, job_id: str) -> bool:
         with self._lock:
-            return job_id in self._cancelled_jobs
+            return job_id != self._active_job_id
 
     def _prepare_wav_for_stt(
         self,
@@ -662,7 +662,7 @@ class DeskVoiceBridge:
     def _update_job(self, job_id: str, **updates: Any) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or job["state"] == "cancelled":
                 return
             job.update(updates)
             job["updated_at"] = time.strftime("%H:%M:%S")
@@ -720,8 +720,7 @@ class DeskVoiceBridge:
             }
             self._jobs[job_id] = job
             while len(self._jobs) > MAX_JOBS_KEPT:
-                evicted_id, _ = self._jobs.popitem(last=False)
-                self._cancelled_jobs.discard(evicted_id)
+                self._jobs.popitem(last=False)
             self._active_job_id = job_id
 
         # Stop any active playback before opening the mic to avoid speaker tail pickup.
@@ -808,16 +807,20 @@ class DeskVoiceBridge:
                 error="",
             )
 
-        started = self._recorder.start(
-            job_id,
-            max_record_sec=float(self.voice_cfg.max_record_sec or 20.0),
-            vad_enabled=bool(self.voice_cfg.vad_enabled),
-            vad_silence_ms=int(self.voice_cfg.vad_silence_ms or 1400),
-            vad_initial_timeout_ms=int(self.voice_cfg.vad_initial_timeout_ms or 8000),
-            mic_device=self.voice_cfg.mic_device,
-            on_progress=_on_progress,
-            on_complete=_on_complete,
-        )
+        with self._lock:
+            # Playback cleanup may have allowed cancellation before device startup.
+            if self._active_job_id != job_id:
+                return 200, {"ok": True, "job_id": job_id, "job": dict(job)}
+            started = self._recorder.start(
+                job_id,
+                max_record_sec=float(self.voice_cfg.max_record_sec or 20.0),
+                vad_enabled=bool(self.voice_cfg.vad_enabled),
+                vad_silence_ms=int(self.voice_cfg.vad_silence_ms or 1400),
+                vad_initial_timeout_ms=int(self.voice_cfg.vad_initial_timeout_ms or 8000),
+                mic_device=self.voice_cfg.mic_device,
+                on_progress=_on_progress,
+                on_complete=_on_complete,
+            )
         if not started:
             self._update_job(job_id, state="error", error="Mac 麦克风启动失败（设备忙）")
             return 409, {"ok": False, "error": "Mac 麦克风启动失败（设备忙）"}
@@ -826,19 +829,13 @@ class DeskVoiceBridge:
     def stop_mac_mic(self, *, job_id: str = "", cancel: bool = False) -> dict[str, Any]:
         with self._lock:
             target_id = str(job_id or "").strip() or self._active_job_id
-            if cancel and target_id:
-                self._cancelled_jobs.add(target_id)
-                cur = self._jobs.get(target_id)
-                if cur is not None:
-                    cur["state"] = "cancelled"
-                    cur["level"] = 0
-                    cur["updated_at"] = time.strftime("%H:%M:%S")
-                if self._active_job_id == target_id:
-                    self._active_job_id = ""
-        if cancel:
-            self._recorder.cancel()
-            return {"ok": True, "action": "cancelled", "job_id": target_id}
-        stopped = self._recorder.stop()
+            if not target_id or target_id != self._active_job_id:
+                return {"ok": True, "action": "idle", "job_id": target_id}
+            if cancel:
+                self._update_job(target_id, state="cancelled", level=0, error="")
+                self._recorder.cancel()
+                return {"ok": True, "action": "cancelled", "job_id": target_id}
+            stopped = self._recorder.stop()
         return {
             "ok": True,
             "action": "stopping" if stopped else "idle",

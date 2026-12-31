@@ -476,6 +476,22 @@ body.top-collapsed .top-pull-tab {
   text-overflow: ellipsis;
 }
 
+.conv-branch {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  padding: 0 4px;
+  border-radius: 3px;
+  margin-left: 4px;
+  background: #efeae0;
+  border: 1px solid #d5cdc0;
+  color: #595047;
+  white-space: nowrap;
+  -webkit-flex: 0 0 auto;
+  flex: 0 0 auto;
+}
+
 .conv-time {
   font-size: 11.5px;
   color: #665d53;
@@ -1774,6 +1790,12 @@ body.dark .clear-btn.armed {
 body.dark .ctx-chip {
   background: #2c3926;
   color: #b7d79f;
+}
+
+body.dark .conv-branch {
+  background: #37322d;
+  border-color: #554e46;
+  color: #d6cbc0;
 }
 
 body.dark .ctx-chip.warn {

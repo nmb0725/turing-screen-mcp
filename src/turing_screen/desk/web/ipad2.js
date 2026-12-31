@@ -65,12 +65,15 @@
     drOpen: false,
     drBusy: false,
     drAgent: "",
+    drEffort: "",
     micJobId: "",
+    micGen: 0,
     micPhase: "idle",
     micSec: 0,
     micPollTimer: null,
     micSecTimer: null,
     postPollTimer: null,
+    postPollGen: 0,
     postPollStartMs: 0,
     postBaselineKey: "",
     postSawWorking: false,
@@ -545,12 +548,18 @@
       } else if (item.state === "waiting") {
         rightMeta = '<span class="conv-status-pill wait">待回复</span>';
       }
+      var branchRaw = trim(item.branch || "");
+      var branchLower = branchRaw.toLowerCase();
+      var branchHtml = (branchRaw && branchLower !== "main" && branchLower !== "master")
+        ? ('<span class="conv-branch">' + escHtml(branchRaw) + '</span>')
+        : "";
       parts.push(
         '<button type="button" class="conv-item' + actCls + '" data-sid="' + escHtml(item.id) + '">' +
           '<div class="conv-top">' +
             '<div class="conv-ws-wrap">' +
               '<span class="' + dotCls + '"></span>' +
               '<span class="conv-ws">' + escHtml(item.workspace || item.agent || "会话") + '</span>' +
+              branchHtml +
             '</div>' +
             '<span class="conv-time">' + escHtml(item.time_label || "") + '</span>' +
           '</div>' +
@@ -602,6 +611,7 @@
   }
 
   function stopPostPoll() {
+    State.postPollGen += 1;
     if (State.postPollTimer) {
       clearTimeout(State.postPollTimer);
       State.postPollTimer = null;
@@ -724,13 +734,11 @@
         if (!err && data && data.available) {
           applySuggestState(sid, data);
           if (data.status === "loading" && attempt < 1) {
-            State.suggestPollTimer = setTimeout(function () {
-              fetchSuggestAfterReply(sid, attempt + 1);
-            }, 3000);
+            fetchSuggestAfterReply(sid, attempt + 1);
           }
         }
       });
-    }, attempt === 0 ? 2500 : 3000);
+    }, attempt === 0 ? 2500 : 6000);
   }
 
   function syncSuggestContext(sid) {
@@ -821,7 +829,11 @@
         scheduleAutoSync(AUTO_SYNC_IDLE_MS);
         return;
       }
-      fetchConversation(sid, "post", function (gotNewAssistant, isWorking, nearBottom) {
+      fetchConversation(sid, "post", function (gotNewAssistant, isWorking, nearBottom, failed) {
+        if (failed) {
+          State.postPollTimer = setTimeout(tick, AUTO_SYNC_ERR_MS);
+          return;
+        }
         if (isWorking) {
           if (!State.postSawWorking) {
             State.postSawWorking = true;
@@ -873,6 +885,8 @@
     if (!ORCA_ENABLED || !sid) return;
     var isEarlier = (mode === "earlier");
     var isPost = (mode === "post");
+    var postGen = State.postPollGen;
+    var settled = false;
     var isAuto = (mode === "auto");
     var isInitial = (mode === "initial");
     var reqLimit = (isAuto && State.loadedEarlier) ? Math.min(200, State.messages.length + 10) : 100;
@@ -891,6 +905,9 @@
     if (isAuto) State.autoSyncInFlight = true;
 
     xhrJson("GET", url, null, isAuto ? 10000 : 12000, function (err, status, data) {
+      // Network failures can trigger both readyState 4 and an error event.
+      if (settled || (isPost && postGen !== State.postPollGen)) return;
+      settled = true;
       if (isEarlier && earlierBtn) earlierBtn.disabled = false;
       if (isAuto) State.autoSyncInFlight = false;
       if (sid !== State.activeConvId) return;
@@ -898,14 +915,16 @@
       if (err || !data || !data.ok) {
         State.syncErr = true;
         renderStreamFoot();
-        if (isInitial || isEarlier) {
+        if (isInitial) {
           byId("msgStream").innerHTML = '<div class="empty-note">读取失败：' + escHtml(err || (data && data.error) || "离线") + '</div>';
           showInlineStatus("读取失败", true);
+        } else if (isEarlier) {
+          showInlineStatus("加载更早消息失败，请重试", true);
         }
         if (isAuto) {
           scheduleAutoSync(AUTO_SYNC_ERR_MS);
         } else if (doneCb) {
-          doneCb(false, false, false);
+          doneCb(false, false, false, true);
         }
         return;
       }
@@ -1204,15 +1223,23 @@
     }
   }
 
-  function syncDrEngineBtns() {
-    var wrap = byId("drEngines");
-    if (!wrap) return;
-    var btns = wrap.querySelectorAll("[data-agent]");
-    var k;
-    for (k = 0; k < btns.length; k++) {
-      var val = btns[k].getAttribute("data-agent") || "";
-      btns[k].className = "eng-btn" + (val === State.drAgent ? " on" : "");
+  function bindDrButtons(groupId, attr, stateKey) {
+    var wrap = byId(groupId);
+    var selector = "[" + attr + "]";
+    function sync() {
+      var buttons = wrap.querySelectorAll(selector);
+      for (var k = 0; k < buttons.length; k++) {
+        var value = buttons[k].getAttribute(attr) || "";
+        buttons[k].className = "eng-btn" + (value === State[stateKey] ? " on" : "");
+      }
     }
+    function select() {
+      State[stateKey] = this.getAttribute(attr) || "";
+      sync();
+    }
+    var buttons = wrap.querySelectorAll(selector);
+    for (var k = 0; k < buttons.length; k++) buttons[k].onclick = select;
+    return sync;
   }
 
   function openDeepReviewModal() {
@@ -1220,15 +1247,22 @@
     resetAllActionArms();
     State.drOpen = true;
     State.drAgent = "";
+    State.drEffort = "";
     var meta = State.activeMeta;
     var curConv = findConv(State.activeConvId);
     var wsName = (meta && meta.workspace) || (curConv && curConv.workspace) || "当前工作区";
+    var curBranch = (curConv && curConv.branch) ? trim(curConv.branch) : "";
+    var curBranchLower = curBranch.toLowerCase();
+    var wsLabel = (curBranch && curBranchLower !== "main" && curBranchLower !== "master")
+      ? (wsName + " (" + curBranch + ")")
+      : wsName;
     var curAgent = (meta && meta.agent) || (curConv && curConv.agent) || "当前";
-    byId("drWorkspaceTag").textContent = "目标工作区：" + wsName;
+    byId("drWorkspaceTag").textContent = "目标工作区：" + wsLabel;
     byId("drSameAgentBtn").textContent = "同当前 (" + curAgent + ")";
     byId("drScopeInput").value = "";
     setDrErr("");
     syncDrEngineBtns();
+    syncDrEffortBtns();
     byId("drOverlay").className = "dr-overlay show";
   }
 
@@ -1253,7 +1287,8 @@
     setDrErr("");
     xhrJson("POST", "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "/deep-review", {
       agent: chosen,
-      scope: scope
+      scope: scope,
+      effort: State.drEffort || ""
     }, 25000, function (err, status, data) {
       State.drBusy = false;
       byId("drGoBtn").disabled = false;
@@ -1373,6 +1408,7 @@
   }
 
   function resetMicIdle() {
+    State.micGen += 1;
     clearMicTimers();
     State.micJobId = "";
     State.micPhase = "idle";
@@ -1384,6 +1420,10 @@
     var jid = State.micJobId;
     setStrip("idle", "");
     resetMicIdle();
+    cancelMicJob(jid);
+  }
+
+  function cancelMicJob(jid) {
     if (jid) {
       xhrJson("POST", "/api/desk/voice/mac-mic/stop", { job_id: jid, cancel: true }, 8000, function () {});
     }
@@ -1457,11 +1497,16 @@
     State.micPhase = "processing";
     setStrip("busy", "正在启动 Mac 话筒…", "取消", cancelMic);
     syncReplyControls();
+    var gen = ++State.micGen;
     xhrJson("POST", "/api/desk/voice/mac-mic/start", {
       target: "orca",
       playback: "off",
       language: "zh-CN"
     }, 10000, function (err, status, data) {
+      if (gen !== State.micGen) {
+        if (!err && data && data.ok) cancelMicJob(data.job_id);
+        return;
+      }
       if (err || !data || !data.ok || !data.job_id) {
         setStrip("error", "启动 Mac 录音失败：" + (err || (data && data.error) || "设备忙"), "关闭", function () { setStrip("idle", ""); });
         resetMicIdle();
@@ -1800,14 +1845,8 @@
     var e = ev || window.event;
     if (e && e.target === byId("drOverlay")) closeDeepReviewModal();
   };
-  var drEngBtns = byId("drEngines").querySelectorAll("[data-agent]");
-  var dIdx;
-  for (dIdx = 0; dIdx < drEngBtns.length; dIdx++) {
-    drEngBtns[dIdx].onclick = function () {
-      State.drAgent = this.getAttribute("data-agent") || "";
-      syncDrEngineBtns();
-    };
-  }
+  var syncDrEngineBtns = bindDrButtons("drEngines", "data-agent", "drAgent");
+  var syncDrEffortBtns = bindDrButtons("drEfforts", "data-effort", "drEffort");
   byId("drScopeInput").onkeydown = function (ev) {
     var e = ev || window.event;
     if (e && (e.keyCode === 13 || e.key === "Enter")) {

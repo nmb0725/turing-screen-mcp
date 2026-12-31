@@ -202,6 +202,14 @@ __IPAD2_CSS__
           <button type="button" class="eng-btn" data-agent="dsh">DeepSeek</button>
           <button type="button" class="eng-btn" data-agent="pi">Pi</button>
         </div>
+        <div class="dr-label">推理深度（默认走各引擎自身配置）</div>
+        <div class="dr-engines" id="drEfforts">
+          <button type="button" class="eng-btn on" data-effort="">默认</button>
+          <button type="button" class="eng-btn" data-effort="low">低</button>
+          <button type="button" class="eng-btn" data-effort="medium">中</button>
+          <button type="button" class="eng-btn" data-effort="high">高</button>
+          <button type="button" class="eng-btn" data-effort="xhigh">极高</button>
+        </div>
         <div class="dr-label">审查范围（可选，留空默认审当前工作区）</div>
         <input type="text" class="dr-input" id="drScopeInput" placeholder="例如：仅审 desk/ipad2 近期改动，或留空…">
         <div class="dr-hint">将同工作区新开独立对话触发 <code>deep-review</code>（自动适配各引擎技能语法，先只读审计并输出重构清单），并自动切过去追踪结果；原会话保留在左侧。</div>

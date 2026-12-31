@@ -430,6 +430,13 @@ class DeskOrcaHub:
         "codex": "$",
         "pi": "/skill:",
     }
+    _DR_EFFORT_FALLBACKS: dict[str, tuple[str, ...]] = {
+        "low": ("low", "minimal", "medium"),
+        "medium": ("medium", "high", "low"),
+        "high": ("high", "max", "xhigh", "medium"),
+        "xhigh": ("xhigh", "max", "high"),
+        "max": ("max", "xhigh", "high"),
+    }
     _AGENT_BADGES: dict[str, str] = {
         "antigravity": "AGY",
         "codex": "Codex",
@@ -491,6 +498,7 @@ class DeskOrcaHub:
         self._model_catalog_lock = threading.Lock()
         self._model_catalog_ts = 0.0
         self._model_catalog: dict[str, str] = {}
+        self._agent_models_catalog: dict[str, dict[str, Any]] = {}
         self._conv_lock = threading.Lock()
         self._conv_cache_ts = 0.0
         self._conv_seq = 0
@@ -635,31 +643,98 @@ class DeskOrcaHub:
                     pass
         return out
 
-    def _get_model_catalog(self) -> dict[str, str]:
-        if self._custom_options_fn:
-            return {}
+    def _refresh_model_catalogs(self) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
         now = float(self._clock_fn())
         with self._model_catalog_lock:
             if self._model_catalog_ts > 0.0 and (now - self._model_catalog_ts) < 600.0:
-                return dict(self._model_catalog)
-        ok, result, _err = self._run_orca_json(["agent", "models", "--json"], timeout_sec=5.0)
-        catalog: dict[str, str] = {}
+                return dict(self._model_catalog), dict(self._agent_models_catalog)
+        ok, result, _err = self._run_orca_json(["agent", "models", "--json"], timeout_sec=12.0)
+        label_catalog: dict[str, str] = {}
+        agent_catalog: dict[str, dict[str, Any]] = {}
         if ok and isinstance(result, list):
             for entry in result:
                 if not isinstance(entry, dict):
                     continue
+                agent_id = str(entry.get("agent") or "").strip().lower()
+                default_model = str(entry.get("defaultModel") or "").strip()
+                models_info: list[dict[str, Any]] = []
                 for m in entry.get("models") or []:
                     if not isinstance(m, dict):
                         continue
                     mid = str(m.get("id") or "").strip()
                     label = str(m.get("label") or "").strip()
-                    if mid and label:
-                        catalog[mid] = label
+                    if not mid:
+                        continue
+                    if label:
+                        label_catalog[mid] = label
+                    efforts: list[str] = []
+                    for e in m.get("efforts") or []:
+                        val = e.get("value") if isinstance(e, dict) else e
+                        clean_val = str(val or "").strip().lower()
+                        if clean_val:
+                            efforts.append(clean_val)
+                    models_info.append({"id": mid, "efforts": efforts})
+                if agent_id:
+                    agent_catalog[agent_id] = {
+                        "default_model": default_model,
+                        "models": models_info,
+                    }
         with self._model_catalog_lock:
-            if catalog or not self._model_catalog:
-                self._model_catalog = catalog
+            if label_catalog or not self._model_catalog:
+                self._model_catalog = label_catalog
+            if agent_catalog or not self._agent_models_catalog:
+                self._agent_models_catalog = agent_catalog
             self._model_catalog_ts = float(self._clock_fn())
-            return dict(self._model_catalog)
+            return dict(self._model_catalog), dict(self._agent_models_catalog)
+
+    def _get_model_catalog(self) -> dict[str, str]:
+        if self._custom_options_fn:
+            return {}
+        label_catalog, _agent_catalog = self._refresh_model_catalogs()
+        return label_catalog
+
+    def _get_agent_models_catalog(self) -> dict[str, dict[str, Any]]:
+        _label_catalog, agent_catalog = self._refresh_model_catalogs()
+        return agent_catalog
+
+    def _resolve_launch_model_and_effort(
+        self,
+        agent_id: str,
+        req_effort: str,
+        *,
+        source_model: str = "",
+    ) -> tuple[str, str, str]:
+        if not req_effort:
+            return "", "", ""
+        agent_entry = self._get_agent_models_catalog().get(agent_id) or {}
+        models = agent_entry.get("models") or []
+        effort_models = [m for m in models if isinstance(m, dict) and m.get("efforts")]
+        if not effort_models:
+            if source_model:
+                return source_model, req_effort, ""
+            return "", "", "无法获取目标引擎可用模型，请选择「默认」深度重试"
+
+        chosen: dict[str, Any] | None = None
+        if source_model:
+            for m in effort_models:
+                mid = str(m.get("id") or "")
+                if mid == source_model or self._parse_model_option(mid) == source_model:
+                    chosen = m
+                    break
+        if chosen is None:
+            def_model = str(agent_entry.get("default_model") or "").strip()
+            if def_model:
+                for m in effort_models:
+                    if str(m.get("id") or "") == def_model:
+                        chosen = m
+                        break
+        if chosen is None:
+            chosen = effort_models[0]
+
+        supported = [str(e).strip().lower() for e in (chosen.get("efforts") or [])]
+        candidates = self._DR_EFFORT_FALLBACKS.get(req_effort, (req_effort,))
+        resolved_effort = next((effort for effort in candidates if effort in supported), supported[0])
+        return str(chosen.get("id") or ""), resolved_effort, ""
 
     @classmethod
     def _format_model_label(cls, raw_model: str, catalog: dict[str, str]) -> str:
@@ -741,6 +816,23 @@ class DeskOrcaHub:
                     pass
         return out
 
+    @staticmethod
+    def _resolve_project_and_branch(worktree_id: str, raw_workspace: str) -> tuple[str, str]:
+        wt = str(worktree_id or "").strip()
+        ws = str(raw_workspace or "").strip()
+        if "::" in wt:
+            wt_path = wt.split("::", 1)[1].strip().rstrip("/\\")
+            base = os.path.basename(wt_path) if wt_path else ""
+            if base:
+                if ws and base.lower() == ws.lower():
+                    if "/worktrees/" in wt_path.replace("\\", "/"):
+                        parent = os.path.basename(os.path.dirname(wt_path))
+                        if parent and parent.lower() != "worktrees":
+                            return parent, ws
+                    return base, ""
+                return base, ws
+        return ws, ""
+
     def list_conversations(
         self,
         *,
@@ -798,8 +890,10 @@ class DeskOrcaHub:
             else:
                 st_norm, st_label, rank = "done", "已完成", 2
             agent_raw = str(item.get("agent") or "").strip()
+            worktree_id = str(item.get("worktreeId") or "").strip()
             workspace = str(item.get("workspace") or "").strip()
-            title = str(item.get("title") or "").strip() or workspace or sid[:8]
+            project_name, branch_name = self._resolve_project_and_branch(worktree_id, workspace)
+            title = str(item.get("title") or "").strip() or project_name or workspace or sid[:8]
             snippet = " ".join(str(item.get("lastAssistantMessage") or "").split())[:120]
             updated_raw = item.get("updatedAt") or 0
             try:
@@ -819,11 +913,12 @@ class DeskOrcaHub:
                     "kind": str(item.get("kind") or "chat"),
                     "agent": self._AGENT_BADGES.get(agent_raw.lower(), agent_raw or "Agent"),
                     "agent_id": agent_raw.lower(),
-                    "worktree_id": str(item.get("worktreeId") or "").strip(),
+                    "worktree_id": worktree_id,
                     "context_percent": ctx_map.get(sid),
                     "state": st_norm,
                     "state_label": st_label,
-                    "workspace": workspace or title,
+                    "workspace": project_name or title,
+                    "branch": branch_name,
                     "title": title,
                     "snippet": snippet,
                     "updated_at": updated_ms,
@@ -1008,10 +1103,11 @@ class DeskOrcaHub:
         *,
         need_worktree: bool,
         need_agent: bool,
-    ) -> tuple[str, str, str]:
+    ) -> tuple[str, str, str, str]:
         source_worktree = ""
         source_agent = ""
         source_workspace = ""
+        source_model = ""
 
         with self._conv_lock:
             for item in self._conv_cache:
@@ -1019,6 +1115,7 @@ class DeskOrcaHub:
                     source_worktree = str(item.get("worktree_id") or "").strip()
                     source_agent = str(item.get("agent_id") or "").strip().lower()
                     source_workspace = str(item.get("workspace") or "").strip()
+                    source_model = str(item.get("model") or "").strip()
                     break
 
         if (need_worktree and not source_worktree) or (need_agent and not source_agent):
@@ -1034,9 +1131,11 @@ class DeskOrcaHub:
                 if not source_agent:
                     source_agent = str(info.get("agent") or show_res.get("agent") or "").strip().lower()
                 if not source_workspace:
-                    source_workspace = str(info.get("workspace") or show_res.get("workspace") or "").strip()
+                    raw_ws = str(info.get("workspace") or show_res.get("workspace") or "").strip()
+                    proj_ws, _br = self._resolve_project_and_branch(source_worktree, raw_ws)
+                    source_workspace = proj_ws or raw_ws
 
-        if ((need_worktree and not source_worktree) or (need_agent and not source_agent)) and self._domain_db_path and self._domain_db_path.is_file():
+        if ((need_worktree and not source_worktree) or (need_agent and not source_agent) or not source_model) and self._domain_db_path and self._domain_db_path.is_file():
             con: sqlite3.Connection | None = None
             try:
                 db_uri = f"file:{quote(str(self._domain_db_path))}?mode=ro"
@@ -1055,6 +1154,9 @@ class DeskOrcaHub:
                             source_workspace = os.path.basename(launch_dir)
                         if not source_agent:
                             source_agent = str(rec.get("provider") or "").strip().lower()
+                        if not source_model:
+                            opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
+                            source_model = self._parse_model_option(opts.get("model"))
             except Exception:
                 pass
             finally:
@@ -1064,13 +1166,13 @@ class DeskOrcaHub:
                     except Exception:
                         pass
 
-        return source_worktree, source_agent, source_workspace
+        return source_worktree, source_agent, source_workspace, source_model
 
     def trigger_tidy(self, session_id: str) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
             return 400, {"ok": False, "error": "Invalid session_id"}
-        _wt, source_agent, _ws = self._resolve_session_source(
+        _wt, source_agent, _ws, _model = self._resolve_session_source(
             clean_id,
             need_worktree=False,
             need_agent=True,
@@ -1088,6 +1190,7 @@ class DeskOrcaHub:
         *,
         agent: str = "",
         scope: str = "",
+        effort: str = "",
     ) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
@@ -1095,8 +1198,11 @@ class DeskOrcaHub:
         req_agent = str(agent or "").strip().lower()
         if req_agent and not self._AGENT_ID_RE.fullmatch(req_agent):
             return 400, {"ok": False, "error": "Invalid agent"}
+        req_effort = str(effort or "").strip().lower()
+        if req_effort and req_effort not in self._DR_EFFORT_FALLBACKS:
+            return 400, {"ok": False, "error": "Invalid effort"}
 
-        source_worktree, source_agent, source_workspace = self._resolve_session_source(
+        source_worktree, source_agent, source_workspace, source_model = self._resolve_session_source(
             clean_id,
             need_worktree=True,
             need_agent=not req_agent,
@@ -1110,25 +1216,37 @@ class DeskOrcaHub:
         if not chosen_agent or not self._AGENT_ID_RE.fullmatch(chosen_agent):
             return 400, {"ok": False, "error": "无法确定审查引擎"}
 
-        prompt = self._build_skill_prompt(chosen_agent, "deep-review", scope)
-        ok_launch, launch_res, launch_err = self._run_orca_json(
-            [
-                "agent",
-                "launch",
-                "--agent",
+        launch_model = ""
+        launch_effort = ""
+        if req_effort:
+            eff_source_model = source_model if chosen_agent == source_agent else ""
+            launch_model, launch_effort, err_msg = self._resolve_launch_model_and_effort(
                 chosen_agent,
-                "--worktree",
-                selector,
-                "--surface",
-                "chat",
-                "--prompt",
-                prompt,
-                "--environment",
-                "local",
-                "--json",
-            ],
-            timeout_sec=20.0,
-        )
+                req_effort,
+                source_model=eff_source_model,
+            )
+            if err_msg:
+                return 400, {"ok": False, "error": err_msg}
+
+        prompt = self._build_skill_prompt(chosen_agent, "deep-review", scope)
+        launch_cmd = [
+            "agent",
+            "launch",
+            "--agent",
+            chosen_agent,
+            "--worktree",
+            selector,
+            "--surface",
+            "chat",
+            "--prompt",
+            prompt,
+            "--environment",
+            "local",
+            "--json",
+        ]
+        if launch_model and launch_effort:
+            launch_cmd.extend(["--model", launch_model, "--effort", launch_effort])
+        ok_launch, launch_res, launch_err = self._run_orca_json(launch_cmd, timeout_sec=20.0)
         if not ok_launch:
             return 503, {"ok": False, "error": launch_err or "启动深度审查会话失败"}
 
@@ -1142,6 +1260,8 @@ class DeskOrcaHub:
             "agent_label": self._AGENT_BADGES.get(chosen_agent, chosen_agent),
             "workspace": source_workspace,
             "worktree": selector,
+            "model": launch_model,
+            "effort": launch_effort,
             "prompt": prompt,
         }
 
