@@ -570,6 +570,7 @@ class DeskOrcaHub:
         self._conv_cache_ts = 0.0
         self._conv_seq = 0
         self._conv_cache: list[dict[str, Any]] = []
+        self._helper_sessions: dict[str, tuple[str, str, str]] = {}
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.orca_enabled)
@@ -1133,15 +1134,19 @@ class DeskOrcaHub:
         candidates: list[dict[str, Any]] = []
         if isinstance(result, dict):
             candidates.append(result)
-            for key in ("session", "agent", "chat", "receipt", "outcome", "data"):
+            for key in ("outcome", "launch", "session", "agent", "chat", "receipt", "data"):
                 nested = result.get(key)
                 if isinstance(nested, dict):
                     candidates.append(nested)
+                    if key == "launch" and isinstance(nested.get("outcome"), dict):
+                        candidates.append(nested["outcome"])
             places = result.get("places")
             if isinstance(places, list) and places and isinstance(places[0], dict):
                 candidates.append(places[0])
         for obj in candidates:
-            for key in ("orcaSessionId", "sessionId", "session_id"):
+            if str(obj.get("kind") or "").strip().lower() == "terminal":
+                continue
+            for key in ("handle", "orcaSessionId", "sessionId", "session_id"):
                 raw_sid = obj.get(key)
                 if raw_sid is None:
                     continue
@@ -1296,6 +1301,11 @@ class DeskOrcaHub:
                 return 400, {"ok": False, "error": err_msg}
 
         prompt = self._build_skill_prompt(chosen_agent, "deep-review", scope)
+        before_ids = {
+            str(item.get("id") or "")
+            for item in self._list_worktree_sessions(selector)
+            if item.get("id")
+        }
         launch_cmd = [
             "agent",
             "launch",
@@ -1317,7 +1327,12 @@ class DeskOrcaHub:
         if not ok_launch:
             return 503, {"ok": False, "error": launch_err or "启动深度审查会话失败"}
 
-        new_sid = self._extract_launched_session_id(launch_res)
+        new_sid = self._reconcile_launched_session_id(
+            selector,
+            chosen_agent,
+            self._extract_launched_session_id(launch_res),
+            before_ids,
+        )
         with self._conv_lock:
             self._conv_cache_ts = 0.0
         return 200, {
@@ -1382,6 +1397,82 @@ class DeskOrcaHub:
         _code, snap = self.suggest.get_state()
         return snap if isinstance(snap, dict) else {}
 
+    def _list_worktree_sessions(self, selector: str) -> list[dict[str, Any]]:
+        if not selector:
+            return []
+        self.list_conversations(limit=20, force=True)
+        with self._conv_lock:
+            return [
+                dict(item)
+                for item in self._conv_cache
+                if str(item.get("kind") or "chat").lower() == "chat"
+                and self._normalize_worktree_selector(str(item.get("worktree_id") or "")) == selector
+            ]
+
+    def _reconcile_launched_session_id(
+        self,
+        selector: str,
+        expected_agent: str,
+        cand_sid: str,
+        before_ids: set[str],
+    ) -> str:
+        clean_cand = self._clean_session_id(cand_sid)
+        cand_valid = bool(self._SESSION_ID_RE.fullmatch(clean_cand))
+        after_wt = self._list_worktree_sessions(selector) if selector else []
+        if cand_valid and any(item.get("id") == clean_cand for item in after_wt):
+            return clean_cand
+        new_matches = [
+            item
+            for item in after_wt
+            if item.get("id")
+            and str(item.get("id")) not in before_ids
+            and (not expected_agent or str(item.get("agent_id") or "").lower() == expected_agent)
+        ]
+        if new_matches:
+            best = max(new_matches, key=lambda x: int(x.get("updated_at") or 0))
+            best_sid = str(best.get("id") or "")
+            if self._SESSION_ID_RE.fullmatch(best_sid):
+                return best_sid
+        return clean_cand if cand_valid else ""
+
+    def _find_reusable_helper_session(
+        self,
+        selector: str,
+        helper_agent: str,
+        helper_model_id: str,
+    ) -> tuple[str, str, set[str]]:
+        if not selector:
+            return "", "", set()
+        same_wt = self._list_worktree_sessions(selector)
+        open_ids = {str(item.get("id") or "") for item in same_wt if item.get("id")}
+        with self._conv_lock:
+            saved = self._helper_sessions.get(selector)
+            if saved is not None:
+                saved_sid, saved_agent, saved_model = saved
+                if saved_agent == helper_agent and saved_model == helper_model_id:
+                    for item in same_wt:
+                        if item.get("id") == saved_sid:
+                            return str(saved_sid), str(item.get("title") or ""), open_ids
+                    self._helper_sessions.pop(selector, None)
+        if helper_agent and helper_model_id:
+            norm_target = self._parse_model_option(helper_model_id).lower()
+            matches: list[dict[str, Any]] = []
+            for item in same_wt:
+                if str(item.get("agent_id") or "").lower() != helper_agent:
+                    continue
+                item_model = str(item.get("model") or "").strip()
+                if not item_model:
+                    continue
+                if (
+                    item_model.lower() == helper_model_id.lower()
+                    or self._parse_model_option(item_model).lower() == norm_target
+                ):
+                    matches.append(item)
+            if matches:
+                best = max(matches, key=lambda x: int(x.get("updated_at") or 0))
+                return str(best.get("id") or ""), str(best.get("title") or ""), open_ids
+        return "", "", open_ids
+
     def get_helper_config(self, session_id: str) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
@@ -1392,6 +1483,7 @@ class DeskOrcaHub:
             need_worktree=True,
             need_agent=False,
         )
+        selector = self._normalize_worktree_selector(source_worktree)
         raw_model = str(snap.get("helperModel") or "").strip()
         helper_agent, helper_model_id = self._parse_helper_route(raw_model)
         quick_prompts = list(snap.get("helperQuickPrompts") or []) or list(self._DEFAULT_HELPER_PROMPTS)
@@ -1401,16 +1493,35 @@ class DeskOrcaHub:
             if is_focused and isinstance(snap.get("helperTarget"), dict)
             else None
         )
-        route_mode = "suggest_helper" if is_focused else "isolated_launch"
+        target_sid = str((target_info or {}).get("resolvedSessionId") or "").strip()
         resolved_lbl = str((target_info or {}).get("resolvedLabel") or "").strip()
-        if is_focused:
-            route_label = f"复用 orca-suggest（{resolved_lbl}）" if resolved_lbl else "复用 orca-suggest 轻量会话"
+        reusable_sid, reusable_title, open_ids = self._find_reusable_helper_session(
+            selector,
+            helper_agent,
+            helper_model_id,
+        )
+        suggest_label = f"复用 orca-suggest（{resolved_lbl}）" if resolved_lbl else "复用 orca-suggest 轻量会话"
+        if is_focused and target_sid and target_sid in open_ids:
+            route_mode = "suggest_helper"
+            resolved_sid = target_sid
+            route_label = suggest_label
+        elif reusable_sid:
+            route_mode = "reuse_helper"
+            resolved_sid = reusable_sid
+            short_title = reusable_title[:14]
+            route_label = f"复用已有轻量会话（{short_title}）" if short_title else "复用已有轻量会话"
+        elif is_focused:
+            route_mode = "suggest_helper"
+            resolved_sid = ""
+            route_label = suggest_label
         else:
+            route_mode = "isolated_launch"
+            resolved_sid = ""
             route_label = "按本工作区独立拉起（防误操作）"
         return 200, {
             "ok": True,
             "workspace": source_workspace,
-            "worktree": self._normalize_worktree_selector(source_worktree),
+            "worktree": selector,
             "helper_model": raw_model,
             "helper_agent": helper_agent,
             "helper_model_id": helper_model_id,
@@ -1418,7 +1529,7 @@ class DeskOrcaHub:
             "quick_prompts": quick_prompts,
             "route_mode": route_mode,
             "route_label": route_label,
-            "resolved_session_id": str((target_info or {}).get("resolvedSessionId") or ""),
+            "resolved_session_id": resolved_sid,
             "suggest_available": bool(snap.get("available")),
         }
 
@@ -1435,30 +1546,87 @@ class DeskOrcaHub:
             need_worktree=True,
             need_agent=False,
         )
+        selector = self._normalize_worktree_selector(source_worktree)
         snap = self._read_suggest_snapshot()
         raw_model = str(snap.get("helperModel") or "").strip()
         helper_agent, helper_model_id = self._parse_helper_route(raw_model)
+        is_focused = self.cfg.orca_suggest_enabled and self._is_session_in_focused_suggest(clean_id, snap)
+        target_info = (
+            snap.get("helperTarget")
+            if is_focused and isinstance(snap.get("helperTarget"), dict)
+            else None
+        )
+        target_sid = str((target_info or {}).get("resolvedSessionId") or "").strip()
+        reusable_sid, reusable_title, before_ids = self._find_reusable_helper_session(
+            selector,
+            helper_agent,
+            helper_model_id,
+        )
 
-        if self.cfg.orca_suggest_enabled and self._is_session_in_focused_suggest(clean_id, snap):
+        def _record_helper(sid: str) -> None:
+            if selector and sid:
+                with self._conv_lock:
+                    self._helper_sessions[selector] = (sid, helper_agent, helper_model_id)
+
+        def _helper_ok(via: str, sid: str, message: str) -> tuple[int, dict[str, Any]]:
+            return 200, {
+                "ok": True,
+                "via": via,
+                "session_id": sid,
+                "agent": helper_agent,
+                "agent_label": self._AGENT_BADGES.get(helper_agent, helper_agent or "Agent"),
+                "workspace": source_workspace,
+                "message": message,
+                "prompt": clean_text,
+            }
+
+        def _try_suggest(fallback_sid: str = "") -> tuple[int, dict[str, Any]] | None:
             s_code, s_res = self.suggest.send_helper(
                 clean_text,
                 expected_workspace_key=str(snap["workspaceKey"]),
             )
-            if s_code == 200 and s_res.get("ok"):
-                with self._conv_lock:
-                    self._conv_cache_ts = 0.0
-                return 200, {
-                    "ok": True,
-                    "via": "suggest_helper",
-                    "session_id": str(s_res.get("session_id") or ""),
-                    "agent": helper_agent,
-                    "agent_label": self._AGENT_BADGES.get(helper_agent, helper_agent or "Agent"),
-                    "workspace": source_workspace,
-                    "message": str(s_res.get("message") or "已派发到轻量会话"),
-                    "prompt": clean_text,
-                }
+            if s_code != 200 or not s_res.get("ok"):
+                return None
+            ret_sid = self._reconcile_launched_session_id(
+                selector,
+                helper_agent,
+                str(s_res.get("session_id") or "") or fallback_sid,
+                before_ids,
+            )
+            _record_helper(ret_sid)
+            with self._conv_lock:
+                self._conv_cache_ts = 0.0
+            return _helper_ok(
+                "suggest_helper",
+                ret_sid,
+                str(s_res.get("message") or "已派发到轻量会话"),
+            )
 
-        selector = self._normalize_worktree_selector(source_worktree)
+        has_live_suggest_target = bool(is_focused and target_sid and target_sid in before_ids)
+        if has_live_suggest_target:
+            res = _try_suggest(target_sid)
+            if res is not None:
+                return res
+
+        if reusable_sid:
+            r_code, r_res = self.send_conversation_reply(reusable_sid, clean_text)
+            if r_code == 200 and r_res.get("ok"):
+                _record_helper(reusable_sid)
+                short_title = reusable_title[:12]
+                return _helper_ok(
+                    "reuse_helper",
+                    reusable_sid,
+                    f"已发往已有轻量会话（{short_title}）" if short_title else "已发往已有轻量会话",
+                )
+            if selector:
+                with self._conv_lock:
+                    self._helper_sessions.pop(selector, None)
+
+        if is_focused and not has_live_suggest_target:
+            res = _try_suggest()
+            if res is not None:
+                return res
+
         if not selector:
             return 400, {"ok": False, "error": "无法确定当前会话所属工作区"}
 
@@ -1495,19 +1663,16 @@ class DeskOrcaHub:
         if not ok_launch:
             return 503, {"ok": False, "error": launch_err or "拉起轻量会话失败"}
 
-        new_sid = self._extract_launched_session_id(launch_res)
+        new_sid = self._reconcile_launched_session_id(
+            selector,
+            helper_agent,
+            self._extract_launched_session_id(launch_res),
+            before_ids,
+        )
+        _record_helper(new_sid)
         with self._conv_lock:
             self._conv_cache_ts = 0.0
-        return 200, {
-            "ok": True,
-            "via": "isolated_launch",
-            "session_id": new_sid,
-            "agent": helper_agent,
-            "agent_label": self._AGENT_BADGES.get(helper_agent, helper_agent),
-            "workspace": source_workspace,
-            "message": "已独立拉起轻量会话并发送",
-            "prompt": clean_text,
-        }
+        return _helper_ok("isolated_launch", new_sid, "已独立拉起轻量会话并发送")
 
     def send_conversation_reply(self, session_id: str, text: str) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)

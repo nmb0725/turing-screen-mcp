@@ -12,6 +12,8 @@
   var AUTO_SYNC_IDLE_MS = 8000;
   var AUTO_SYNC_ERR_MS = 20000;
   var MIC_POLL_MS = 450;
+  var RAIL_PULL_SHOW_PX = 14;
+  var RAIL_PULL_TRIGGER_PX = 55;
   var THEME_MOON_PATH = "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z";
   var THEME_SUN_PATH = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4";
   var DEFAULT_PLACEHOLDER = "输入回复，或点 + 添加图片…";
@@ -19,6 +21,8 @@
   var State = {
     convs: [],
     railFilter: "all",
+    railPullBusy: false,
+    railPullTimer: null,
     activeConvId: "",
     activeMeta: null,
     initialDetailSent: false,
@@ -1072,21 +1076,25 @@
     syncSuggestContext(sid);
   }
 
-  function loadConvs(force, preserveActive) {
+  function loadConvs(force, preserveActive, switchToSid, retryLeft, doneCb) {
     if (!ORCA_ENABLED) {
       renderRail();
       renderInfoBar();
       byId("msgStream").innerHTML = '<div class="empty-note">请先在 /settings 启用 Orca 远程插件</div>';
+      if (doneCb) doneCb(false, "未启用 Orca");
       return;
     }
     var url = "/api/desk/orca/conversations?limit=15" + (force ? "&refresh=1" : "");
     xhrJson("GET", url, null, 10000, function (err, status, data) {
       if (err || !data || !data.ok) {
-        byId("convList").innerHTML = '<div class="rail-empty">读取失败：' + escHtml(err || "离线") + '</div>';
+        if (!State.convs.length || !preserveActive) {
+          byId("convList").innerHTML = '<div class="rail-empty">读取失败：' + escHtml(err || "离线") + '</div>';
+        }
+        if (doneCb) doneCb(false, err || "离线");
         return;
       }
       var incoming = data.conversations || [];
-      if (preserveActive && State.activeConvId) {
+      if (!switchToSid && preserveActive && State.activeConvId) {
         var found = false;
         var k;
         for (k = 0; k < incoming.length; k++) {
@@ -1099,11 +1107,23 @@
       }
       State.convs = incoming;
       renderRail();
+      if (switchToSid) {
+        if (findConv(switchToSid)) {
+          selectConv(switchToSid);
+        } else if (retryLeft && retryLeft > 0) {
+          setTimeout(function () {
+            loadConvs(true, false, switchToSid, retryLeft - 1);
+          }, 1000);
+        }
+        if (doneCb) doneCb(true, "");
+        return;
+      }
       if (!State.convs.length) {
         State.activeConvId = "";
         State.activeMeta = null;
         renderInfoBar();
         byId("msgStream").innerHTML = '<div class="empty-note">暂无 Orca 会话</div>';
+        if (doneCb) doneCb(true, "");
         return;
       }
       var cur = State.activeConvId ? findConv(State.activeConvId) : null;
@@ -1115,7 +1135,17 @@
         State.activeMeta = metaFromConv(State.activeConvId, State.activeMeta, cur);
         renderInfoBar();
       }
+      if (doneCb) doneCb(true, "");
     });
+  }
+
+  function switchToLaunchedConv(targetSid) {
+    if (findConv(targetSid)) {
+      selectConv(targetSid);
+      setTimeout(function () { loadConvs(true, true); }, 1500);
+    } else {
+      loadConvs(true, false, targetSid, 2);
+    }
   }
 
   function handleCompact() {
@@ -1314,24 +1344,8 @@
       State.drOpen = false;
       byId("drOverlay").className = "dr-overlay";
       if (data.new_session_id) {
-        if (!findConv(data.new_session_id)) {
-          State.convs = [{
-            id: data.new_session_id,
-            agent: data.agent_label || data.agent || "Agent",
-            worktree_id: data.worktree || "",
-            context_percent: null,
-            state: "working",
-            state_label: "运行中",
-            workspace: data.workspace || (State.activeMeta ? State.activeMeta.workspace : ""),
-            title: "Deep Review",
-            time_label: "刚刚"
-          }].concat(State.convs);
-        }
-        selectConv(data.new_session_id);
         showInlineStatus("已启动审查会话", false);
-        setTimeout(function () {
-          loadConvs(true, true);
-        }, 1500);
+        switchToLaunchedConv(data.new_session_id);
       } else {
         loadConvs(true, true);
         showInlineStatus("已发起深度审查，请查看左侧列表", false);
@@ -1428,7 +1442,8 @@
       byId("hpModelTag").textContent = "模型：" + (data.model_label || "默认轻量引擎");
       if (routeEl && data.route_label) {
         routeEl.textContent = "通道：" + data.route_label;
-        routeEl.className = "hp-chip " + (data.route_mode === "suggest_helper" ? "route-sync" : "route-iso");
+        var isIso = (data.route_mode === "isolated_launch");
+        routeEl.className = "hp-chip " + (isIso ? "route-iso" : "route-sync");
         routeEl.style.display = "inline-block";
       }
       if (data.quick_prompts && data.quick_prompts.length) {
@@ -1482,23 +1497,8 @@
       var msg = data.message || "已派发到轻量会话";
       if (State.hpAutoSwitch && data.session_id) {
         if (data.session_id !== sid) {
-          if (!findConv(data.session_id)) {
-            State.convs = [{
-              id: data.session_id,
-              agent: data.agent_label || data.agent || "Agent",
-              worktree_id: "",
-              context_percent: null,
-              state: "working",
-              state_label: "运行中",
-              workspace: data.workspace || (State.activeMeta ? State.activeMeta.workspace : ""),
-              branch: "",
-              title: text.slice(0, 32),
-              time_label: "刚刚"
-            }].concat(State.convs);
-          }
-          selectConv(data.session_id);
           showInlineStatus(msg, false);
-          setTimeout(function () { loadConvs(true, true); }, 1500);
+          switchToLaunchedConv(data.session_id);
         } else {
           showInlineStatus(msg, false);
           schedulePostPoll(sid, baseKey, false);
@@ -1944,6 +1944,149 @@
     }, false);
   }
 
+  function setRailPullHint(mode, text) {
+    if (State.railPullTimer) {
+      clearTimeout(State.railPullTimer);
+      State.railPullTimer = null;
+    }
+    var el = byId("railPullHint");
+    if (!el) return;
+    var nextCls = "rail-pull";
+    if (mode === "pull") {
+      nextCls = "rail-pull show";
+    } else if (mode === "ready" || mode === "busy" || mode === "done" || mode === "err") {
+      nextCls = "rail-pull show " + mode;
+    }
+    var nextTxt = mode ? (text || "") : "";
+    if (el.className !== nextCls) el.className = nextCls;
+    if (el.textContent !== nextTxt) el.textContent = nextTxt;
+  }
+
+  function triggerRailPullRefresh() {
+    if (!ORCA_ENABLED || State.railPullBusy) return;
+    State.railPullBusy = true;
+    setRailPullHint("busy", "正在刷新列表…");
+    loadConvs(true, true, "", 0, function (ok, errMsg) {
+      State.railPullBusy = false;
+      if (ok) {
+        State.updatedConvMap = {};
+        State.otherUpdatedCount = 0;
+        if (State.globalActivityAt > 0) {
+          State.listSeenTs = State.globalActivityAt;
+          State.lastConvsRefreshTs = State.globalActivityAt;
+        }
+        renderLeftBadge();
+        renderRail();
+        setRailPullHint("done", "✓ 列表已更新");
+        State.railPullTimer = setTimeout(function () {
+          setRailPullHint("", "");
+        }, 650);
+      } else {
+        setRailPullHint("err", "刷新失败：" + (errMsg || "离线"));
+        State.railPullTimer = setTimeout(function () {
+          setRailPullHint("", "");
+        }, 1600);
+      }
+    });
+  }
+
+  function bindRailPullRefresh() {
+    var list = byId("convList");
+    if (!list || !list.addEventListener) return;
+    var tracking = false;
+    var startX = 0;
+    var startY = 0;
+    var armed = false;
+    var visual = "";
+
+    function clearPullVisual() {
+      armed = false;
+      if (visual) {
+        visual = "";
+        setRailPullHint("", "");
+      }
+    }
+
+    function finishPull(isCancel) {
+      if (!tracking) return;
+      var shouldTrigger = !isCancel && armed;
+      tracking = false;
+      armed = false;
+      visual = "";
+      if (shouldTrigger) {
+        triggerRailPullRefresh();
+      } else {
+        setRailPullHint("", "");
+      }
+    }
+
+    list.addEventListener("touchstart", function (ev) {
+      var e = ev || window.event;
+      if (!ORCA_ENABLED || State.railPullBusy || !e || !e.touches || e.touches.length !== 1) {
+        tracking = false;
+        return;
+      }
+      if (list.scrollTop > 2) {
+        tracking = false;
+        return;
+      }
+      tracking = true;
+      armed = false;
+      visual = "";
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+    }, false);
+
+    list.addEventListener("touchmove", function (ev) {
+      if (!tracking) return;
+      var e = ev || window.event;
+      if (!e || !e.touches || e.touches.length !== 1) {
+        tracking = false;
+        clearPullVisual();
+        return;
+      }
+      var dx = e.touches[0].clientX - startX;
+      var dy = e.touches[0].clientY - startY;
+      if (dy <= 0) {
+        if (!visual) {
+          tracking = false;
+          return;
+        }
+        if (e.preventDefault) e.preventDefault();
+        clearPullVisual();
+        return;
+      }
+      if (!visual && Math.abs(dx) > dy) {
+        tracking = false;
+        return;
+      }
+      if (e.preventDefault) e.preventDefault();
+      if (dy >= RAIL_PULL_TRIGGER_PX) {
+        armed = true;
+        if (visual !== "ready") {
+          visual = "ready";
+          setRailPullHint("ready", "↻ 松手刷新列表");
+        }
+      } else if (dy >= RAIL_PULL_SHOW_PX) {
+        armed = false;
+        if (visual !== "pull") {
+          visual = "pull";
+          setRailPullHint("pull", "↓ 下拉刷新列表");
+        }
+      } else {
+        clearPullVisual();
+      }
+    }, false);
+
+    list.addEventListener("touchend", function () {
+      finishPull(false);
+    }, false);
+
+    list.addEventListener("touchcancel", function () {
+      finishPull(true);
+    }, false);
+  }
+
   function handleRefresh() {
     resetAllActionArms();
     State.updatedConvMap = {};
@@ -2137,6 +2280,7 @@
   applyRightRail();
   syncReplyControls();
   bindOverscrollGuard();
+  bindRailPullRefresh();
   loadConvs(false);
   if (ORCA_ENABLED && State.activeConvId) {
     State.initialDetailSent = true;

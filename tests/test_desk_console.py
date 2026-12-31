@@ -2198,6 +2198,9 @@ def test_ipad2_helper_config_routing_and_dispatch(tmp_path):
     assert DeskOrcaHub._parse_helper_route("@default") == ("", "")
     assert DeskOrcaHub._parse_helper_route("omlx/qw38") == ("dsh", "omlx/qw38")
     assert DeskOrcaHub._parse_helper_route("") == ("dsh", "")
+    assert DeskOrcaHub._extract_launched_session_id({"outcome": {"kind": "chat", "handle": "orca_session_id:sess-outcome-111"}}) == "sess-outcome-111"
+    assert DeskOrcaHub._extract_launched_session_id({"launch": {"outcome": {"kind": "chat", "handle": "orca_session_id:sess-launch-222"}}}) == "sess-launch-222"
+    assert DeskOrcaHub._extract_launched_session_id({"outcome": {"kind": "terminal", "handle": "term-abc-123"}}) == ""
 
     clk = _FakeClock()
     now_ms = int(clk() * 1000)
@@ -2276,8 +2279,10 @@ def test_ipad2_helper_config_routing_and_dispatch(tmp_path):
             ), ""
         if sub == "launch":
             return 0, json.dumps(
-                {"ok": True, "result": {"session": {"orcaSessionId": "sess-hp-iso-999"}}}
+                {"ok": True, "result": {"outcome": {"kind": "chat", "handle": "orca_session_id:sess-hp-iso-999"}}}
             ), ""
+        if sub == "send":
+            return 0, json.dumps({"ok": True, "result": {"accepted": True}}), ""
         return 1, "", "unsupported"
 
     rt, *_, hub, _ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True, clock=clk)
@@ -2339,7 +2344,154 @@ def test_ipad2_helper_config_routing_and_dispatch(tmp_path):
     assert launch_o[launch_o.index("--model") + 1] == "omlx/qw38"
     assert launch_o[launch_o.index("--worktree") + 1] == "id:repo-b::/Users/test/orca-suggest"
 
-    # 5. Empty text rejected
+    # 5. Reuse existing open matching helper session (even when suggest resolvedSessionId is empty)
+    resolved_after_send["sid"] = ""
+    orig_list_runner = hub._agent_runner
+
+    def _agent_runner_with_open_pi(cmd: list[str], t: float) -> tuple[int, str, str]:
+        if cmd[2] == "list":
+            agent_calls.append(cmd)
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agents": [
+                            {
+                                "orcaSessionId": "sess-focus-111",
+                                "kind": "chat",
+                                "agent": "antigravity",
+                                "state": "done",
+                                "worktreeId": "repo-a::/Users/test/turing-screen-mcp",
+                                "workspace": "main",
+                                "title": "Main",
+                                "updatedAt": now_ms,
+                            },
+                            {
+                                "orcaSessionId": "sess-pi-open-777",
+                                "kind": "chat",
+                                "agent": "pi",
+                                "state": "done",
+                                "worktreeId": "repo-a::/Users/test/turing-screen-mcp",
+                                "workspace": "main",
+                                "title": "检查改动并 commit",
+                                "updatedAt": now_ms + 500,
+                            },
+                        ]
+                    },
+                }
+            ), ""
+        return orig_list_runner(cmd, t)
+
+    hub._agent_runner = _agent_runner_with_open_pi
+    hub._session_options_fn = lambda _sids: {"sess-pi-open-777": {"model": "omlx/qw38", "effort": ""}}
+    clk.advance(5.0)
+    client.get("/api/desk/orca/conversations?limit=8&refresh=1")
+
+    r_cfg_reuse = client.get("/api/desk/ipad2/conversations/sess-focus-111/helper")
+    assert r_cfg_reuse.status_code == 200
+    cr = r_cfg_reuse.json()
+    assert cr["route_mode"] == "reuse_helper"
+    assert cr["resolved_session_id"] == "sess-pi-open-777"
+
+    suggest_calls.clear()
+    agent_calls.clear()
+    r_send_reuse = client.post(
+        "/api/desk/ipad2/conversations/sess-focus-111/helper",
+        json={"text": "推送当前分支 (push)"},
+    )
+    assert r_send_reuse.status_code == 200
+    dr = r_send_reuse.json()
+    assert dr["ok"] is True and dr["via"] == "reuse_helper"
+    assert dr["session_id"] == "sess-pi-open-777"
+    assert not any(c[2] == "launch" for c in agent_calls)
+    assert not any(c[5] == "suggest.sendHelper" for c in suggest_calls)
+    send_cmds = [c for c in agent_calls if c[2] == "send"]
+    assert len(send_cmds) == 1 and "sess-pi-open-777" in send_cmds[0][3]
+
+    # 6. Deleting reused session is detected immediately (even without advancing clock),
+    #    and malformed handles from suggest.sendHelper reconcile to the real newly-created session ID
+    def _agent_runner_after_delete(cmd: list[str], t: float) -> tuple[int, str, str]:
+        if cmd[2] == "list":
+            agent_calls.append(cmd)
+            agents_now = [
+                {
+                    "orcaSessionId": "sess-focus-111",
+                    "kind": "chat",
+                    "agent": "antigravity",
+                    "state": "done",
+                    "worktreeId": "repo-a::/Users/test/turing-screen-mcp",
+                    "workspace": "main",
+                    "title": "Main",
+                    "updatedAt": now_ms,
+                }
+            ]
+            if resolved_after_send["sid"] == "structured:wrong:handle":
+                agents_now.append(
+                    {
+                        "orcaSessionId": "sess-real-5a3ca3ca",
+                        "kind": "chat",
+                        "agent": "pi",
+                        "state": "working",
+                        "worktreeId": "repo-a::/Users/test/turing-screen-mcp",
+                        "workspace": "main",
+                        "title": "检查改动并 commit",
+                        "updatedAt": now_ms + 900,
+                    }
+                )
+            return 0, json.dumps({"ok": True, "result": {"agents": agents_now}}), ""
+        return orig_list_runner(cmd, t)
+
+    def _suggest_runner_bad_handle(cmd: list[str], t: float) -> tuple[int, str, str]:
+        suggest_calls.append(cmd)
+        if cmd[5] == "suggest.sendHelper":
+            resolved_after_send["sid"] = "structured:wrong:handle"
+            return 0, json.dumps(
+                {"ok": True, "result": {"result": {"ok": True, "message": "已后台拉起轻量会话（qw38）并发送"}}}
+            ), ""
+        if cmd[5] == "suggest.get":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "result": {
+                            "status": "ready",
+                            "workspaceKey": "ws-focus",
+                            "activeSessionId": "sess-focus-111",
+                            "sessions": [{"orcaSessionId": "sess-focus-111", "label": "Main", "active": True}],
+                            "helperModel": "@pi/omlx/qw38",
+                            "helperQuickPrompts": ["检查改动并 commit"],
+                            "helperTarget": {
+                                "model": "@pi/omlx/qw38",
+                                "mode": "auto",
+                                "resolvedSessionId": resolved_after_send["sid"],
+                                "resolvedLabel": "后台新建 · qw38",
+                                "resolvedState": "",
+                            },
+                        }
+                    },
+                }
+            ), ""
+        return _suggest_runner(cmd, t)
+
+    hub._agent_runner = _agent_runner_after_delete
+    hub.suggest._runner = _suggest_runner_bad_handle
+    resolved_after_send["sid"] = ""
+    # Do NOT advance clk — must bypass 3s list cache and notice sess-pi-open-777 was deleted!
+    r_cfg_gone = client.get("/api/desk/ipad2/conversations/sess-focus-111/helper")
+    assert r_cfg_gone.status_code == 200
+    assert r_cfg_gone.json()["route_mode"] == "suggest_helper"
+    assert r_cfg_gone.json()["resolved_session_id"] == ""
+
+    r_send_reconcile = client.post(
+        "/api/desk/ipad2/conversations/sess-focus-111/helper",
+        json={"text": "检查改动并 commit"},
+    )
+    assert r_send_reconcile.status_code == 200
+    drec = r_send_reconcile.json()
+    assert drec["ok"] is True and drec["via"] == "suggest_helper"
+    assert drec["session_id"] == "sess-real-5a3ca3ca"
+
+    # 7. Empty text rejected
     assert client.post("/api/desk/ipad2/conversations/sess-focus-111/helper", json={"text": "   "}).status_code == 400
 
 
@@ -2355,6 +2507,9 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
         'id="topExpandBtn"',
         'id="leftRailHandle"',
         'id="railCollapseBtn"',
+        'id="railPullHint"',
+        'bindRailPullRefresh',
+        'RAIL_PULL_TRIGGER_PX',
         'id="leftRailBadge"',
         'id="rightRail"',
         'id="rightRailHandle"',
@@ -2407,6 +2562,12 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
     ):
         assert required in html_text, f"Missing {required} in /desk/ipad2 HTML"
     assert "POST_SEND_MAX_MS" not in html_text
+    rail_hdr_match = re.search(r'<div class="rail-hdr">(.*?)</div>', html_text, flags=re.S)
+    assert rail_hdr_match is not None
+    rail_hdr_html = rail_hdr_match.group(1)
+    assert 'id="railTitle"' in rail_hdr_html
+    assert 'id="railCollapseBtn"' in rail_hdr_html
+    assert len(re.findall(r"<button\b", rail_hdr_html)) == 1
     assert "M20 11a8 8 0 1 0 2 5.3" not in html_text
     assert "rbtn-sub" not in html_text
     assert ">标注<" not in html_text
@@ -2478,3 +2639,145 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
     # Disabled desk console returns 404
     rt_dis, *_ = _make_runtime(tmp_path / "dis", desk_enabled=False)
     assert TestClient(create_app(rt_dis, manage_lifecycle=False)).get("/desk/ipad2").status_code == 404
+
+
+def test_ipad2_rail_pull_refresh_behavior():
+    node = shutil.which("node")
+    if not node:
+        return
+    js = (_WEB_DIR / "ipad2.js").read_text(encoding="utf-8")
+    pull_src = js[js.index("  function setRailPullHint("):js.index("  function handleRefresh()")]
+    script = """
+var assert = require("node:assert/strict");
+var ORCA_ENABLED = true;
+var RAIL_PULL_SHOW_PX = 14;
+var RAIL_PULL_TRIGGER_PX = 55;
+var State = {
+  railPullBusy: false,
+  railPullTimer: null,
+  updatedConvMap: {a: true},
+  otherUpdatedCount: 2,
+  globalActivityAt: 12345,
+  listSeenTs: 100,
+  lastConvsRefreshTs: 100
+};
+var hintEl = {className: "rail-pull", textContent: ""};
+var listeners = {};
+var listEl = {
+  scrollTop: 1,
+  addEventListener: function (ev, fn) { listeners[ev] = fn; }
+};
+var els = {railPullHint: hintEl, convList: listEl};
+var loadCalls = [];
+var fetchConvCalls = 0;
+var leftBadgeCalls = 0;
+var renderRailCalls = 0;
+var timers = [];
+var nextTimerId = 1;
+function byId(id) { return els[id] || null; }
+function setTimeout(fn, ms) { var id = nextTimerId++; timers.push({id: id, fn: fn, ms: ms}); return id; }
+function clearTimeout(id) { timers = timers.filter(function (t) { return t.id !== id; }); }
+function loadConvs(force, preserveActive, switchToSid, retryLeft, doneCb) {
+  loadCalls.push({force: force, preserveActive: preserveActive, switchToSid: switchToSid, retryLeft: retryLeft, doneCb: doneCb});
+}
+function fetchConversation() { fetchConvCalls += 1; }
+function renderLeftBadge() { leftBadgeCalls += 1; }
+function renderRail() { renderRailCalls += 1; }
+function mkEv(x, y) {
+  var ev = {touches: [{clientX: x, clientY: y}], prevented: false};
+  ev.preventDefault = function () { ev.prevented = true; };
+  return ev;
+}
+""" + pull_src + """
+bindRailPullRefresh();
+
+// 1. Overflowing list nudged to scrollTop=1: pull -> ready -> release triggers list-only refresh
+listeners.touchstart(mkEv(10, 100));
+var mv1 = mkEv(10, 120);
+listeners.touchmove(mv1);
+assert.equal(mv1.prevented, true);
+assert.equal(hintEl.className, "rail-pull show");
+assert.equal(hintEl.textContent, "↓ 下拉刷新列表");
+
+var mv2 = mkEv(10, 165);
+listeners.touchmove(mv2);
+assert.equal(mv2.prevented, true);
+assert.equal(hintEl.className, "rail-pull show ready");
+assert.equal(hintEl.textContent, "↻ 松手刷新列表");
+
+listeners.touchend({});
+assert.equal(State.railPullBusy, true);
+assert.equal(loadCalls.length, 1);
+assert.equal(loadCalls[0].force, true);
+assert.equal(loadCalls[0].preserveActive, true);
+assert.equal(hintEl.className, "rail-pull show busy");
+
+// Concurrent pull while busy is ignored
+listeners.touchstart(mkEv(10, 100));
+listeners.touchmove(mkEv(10, 180));
+listeners.touchend({});
+assert.equal(loadCalls.length, 1);
+
+// Complete refresh
+loadCalls[0].doneCb(true, "");
+assert.equal(State.railPullBusy, false);
+assert.deepEqual(State.updatedConvMap, {});
+assert.equal(State.otherUpdatedCount, 0);
+assert.equal(State.listSeenTs, 12345);
+assert.equal(State.lastConvsRefreshTs, 12345);
+assert.equal(leftBadgeCalls, 1);
+assert.equal(renderRailCalls, 1);
+assert.equal(fetchConvCalls, 0);
+assert.equal(hintEl.className, "rail-pull show done");
+assert.equal(timers.length, 1);
+timers.shift().fn();
+assert.equal(hintEl.className, "rail-pull");
+assert.equal(hintEl.textContent, "");
+
+// 2. Short pull (dy=30 < 55) hides hint and does not call loadConvs
+listeners.touchstart(mkEv(10, 100));
+var mvShort = mkEv(10, 130);
+listeners.touchmove(mvShort);
+assert.equal(mvShort.prevented, true);
+assert.equal(hintEl.className, "rail-pull show");
+listeners.touchend({});
+assert.equal(loadCalls.length, 1);
+assert.equal(hintEl.className, "rail-pull");
+
+// 3. Starting scrolled down (scrollTop=40) ignores pull completely
+listEl.scrollTop = 40;
+listeners.touchstart(mkEv(10, 100));
+var mvMid = mkEv(10, 180);
+listeners.touchmove(mvMid);
+assert.equal(mvMid.prevented, false);
+listeners.touchend({});
+assert.equal(loadCalls.length, 1);
+assert.equal(hintEl.className, "rail-pull");
+
+// 4. Dragging upward from top lets native scroll proceed
+listEl.scrollTop = 1;
+listeners.touchstart(mkEv(10, 100));
+var mvUp = mkEv(10, 70);
+listeners.touchmove(mvUp);
+assert.equal(mvUp.prevented, false);
+listeners.touchend({});
+assert.equal(loadCalls.length, 1);
+assert.equal(hintEl.className, "rail-pull");
+
+// 5. Non-overflowing short list (scrollTop=0) works identically + error path hides after timer
+listEl.scrollTop = 0;
+listeners.touchstart(mkEv(10, 100));
+var mvZero = mkEv(10, 165);
+listeners.touchmove(mvZero);
+assert.equal(mvZero.prevented, true);
+listeners.touchend({});
+assert.equal(loadCalls.length, 2);
+loadCalls[1].doneCb(false, "离线");
+assert.equal(State.railPullBusy, false);
+assert.equal(hintEl.className, "rail-pull show err");
+assert.equal(hintEl.textContent, "刷新失败：离线");
+assert.equal(timers.length, 1);
+timers.shift().fn();
+assert.equal(hintEl.className, "rail-pull");
+"""
+    subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
