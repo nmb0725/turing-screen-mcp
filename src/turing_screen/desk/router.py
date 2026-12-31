@@ -85,6 +85,10 @@ class DeskIpad2DeepReviewRequest(BaseModel):
     effort: str = Field(default="", max_length=24)
 
 
+class DeskIpad2HelperSendRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+
+
 class DeskHaToggleRequest(BaseModel):
     entity_id: str = Field(..., min_length=3)
     action: Literal["toggle", "turn_on", "turn_off"] = "toggle"
@@ -531,6 +535,21 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
             scope=req.scope,
             effort=req.effort,
         )
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/ipad2/conversations/{session_id}/helper")
+    async def api_desk_ipad2_conversation_helper_get(session_id: str) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.get_helper_config, session_id)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/ipad2/conversations/{session_id}/helper")
+    async def api_desk_ipad2_conversation_helper_send(
+        session_id: str,
+        req: DeskIpad2HelperSendRequest,
+    ) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.dispatch_helper, session_id, req.text)
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/desk/suggest/state")

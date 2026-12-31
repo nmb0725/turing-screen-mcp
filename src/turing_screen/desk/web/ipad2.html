@@ -107,6 +107,7 @@ __IPAD2_CSS__
           <div class="rr-sep"></div>
           <button type="button" class="rbtn skill" id="tidyBtn" title="两步确认触发 tidy 轻重整当前改动" disabled>TD</button>
           <button type="button" class="rbtn skill dr" id="deepReviewBtn" title="新开独立会话执行 deep-review 深度审查" disabled>DR</button>
+          <button type="button" class="rbtn skill hp" id="helperBtn" title="轻量助手（同步 orca-suggest 快捷指令）" disabled>LT</button>
         </div>
         <div class="rr-group rr-bottom">
           <div class="rr-sep"></div>
@@ -217,6 +218,35 @@ __IPAD2_CSS__
         <div class="dr-actions">
           <button type="button" class="dr-btn" id="drCancelBtn">取消</button>
           <button type="button" class="dr-btn go" id="drGoBtn">启动新审查会话</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Flat lightweight helper sheet synced with orca-suggest (zero animation / zero shadow) -->
+    <div class="dr-overlay" id="hpOverlay">
+      <div class="dr-card">
+        <div class="dr-title">
+          <span>轻量助手（不污染主对话）</span>
+          <button type="button" class="dr-close-x" id="hpCloseBtn" aria-label="关闭">×</button>
+        </div>
+        <div class="hp-meta">
+          <span class="hp-chip" id="hpWorkspaceTag">工作区：—</span>
+          <span class="hp-chip model" id="hpModelTag">模型：同步中…</span>
+          <span class="hp-chip route-sync" id="hpRouteTag" style="display:none;"></span>
+        </div>
+        <div class="dr-label">快捷指令（同步自 orca-suggest，点选填入下方）</div>
+        <div class="dr-engines" id="hpPrompts"></div>
+        <div class="dr-label">实际发送指令（可直接修改或手输）</div>
+        <input type="text" class="dr-input" id="hpInput" placeholder="例如：检查改动并 commit，或输入轻量指令…">
+        <div class="hp-switch-row">
+          <span>发送后切换视图</span>
+          <button type="button" class="hp-chk-btn" id="hpAutoSwitchBtn">✓ 自动切到轻量会话</button>
+        </div>
+        <div class="dr-hint">由轻量模型单独执行，若遇到未提交改动会停下来反问，切过去即可在 iPad 上直接查看并回复；原主对话保留在左侧。</div>
+        <div class="dr-err" id="hpErrMsg"></div>
+        <div class="dr-actions">
+          <button type="button" class="dr-btn" id="hpCancelBtn">取消</button>
+          <button type="button" class="dr-btn hp-go" id="hpGoBtn" disabled>派发到轻量会话</button>
         </div>
       </div>
     </div>

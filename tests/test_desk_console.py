@@ -2192,6 +2192,157 @@ def test_ipad2_annotation_upload_and_send(tmp_path):
     assert len(remaining) == 1
 
 
+def test_ipad2_helper_config_routing_and_dispatch(tmp_path):
+    assert DeskOrcaHub._parse_helper_route("@pi/omlx/qw38") == ("pi", "omlx/qw38")
+    assert DeskOrcaHub._parse_helper_route("@dsh/jx/flash") == ("dsh", "jx/flash")
+    assert DeskOrcaHub._parse_helper_route("@default") == ("", "")
+    assert DeskOrcaHub._parse_helper_route("omlx/qw38") == ("dsh", "omlx/qw38")
+    assert DeskOrcaHub._parse_helper_route("") == ("dsh", "")
+
+    clk = _FakeClock()
+    now_ms = int(clk() * 1000)
+    agent_calls: list[list[str]] = []
+    suggest_calls: list[list[str]] = []
+    resolved_after_send = {"sid": ""}
+
+    def _suggest_runner(cmd: list[str], _t: float) -> tuple[int, str, str]:
+        suggest_calls.append(cmd)
+        method = cmd[5]
+        if method == "suggest.get":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "result": {
+                            "status": "ready",
+                            "workspaceKey": "ws-focus",
+                            "activeSessionId": "sess-focus-111",
+                            "sessions": [{"orcaSessionId": "sess-focus-111", "label": "Main", "active": True}],
+                            "helperModel": "@pi/omlx/qw38",
+                            "helperQuickPrompts": ["检查改动并 commit", "推送当前分支 (push)", "release"],
+                            "helperTarget": {
+                                "model": "@pi/omlx/qw38",
+                                "mode": "auto",
+                                "resolvedSessionId": resolved_after_send["sid"],
+                                "resolvedLabel": "后台新建 · qw38",
+                                "resolvedState": "working" if resolved_after_send["sid"] else "",
+                            },
+                        }
+                    },
+                }
+            ), ""
+        if method == "suggest.sendHelper":
+            resolved_after_send["sid"] = "sess-hp-sync-888"
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {"result": {"ok": True, "message": "已后台拉起轻量会话（qw38）并发送"}},
+                }
+            ), ""
+        return 1, "", "unsupported"
+
+    def _agent_runner(cmd: list[str], _t: float) -> tuple[int, str, str]:
+        agent_calls.append(cmd)
+        sub = cmd[2]
+        if sub == "list":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agents": [
+                            {
+                                "orcaSessionId": "sess-focus-111",
+                                "kind": "chat",
+                                "agent": "antigravity",
+                                "state": "done",
+                                "worktreeId": "repo-a::/Users/test/turing-screen-mcp",
+                                "workspace": "main",
+                                "title": "Main",
+                                "updatedAt": now_ms,
+                            },
+                            {
+                                "orcaSessionId": "sess-other-222",
+                                "kind": "chat",
+                                "agent": "codex",
+                                "state": "done",
+                                "worktreeId": "repo-b::/Users/test/orca-suggest",
+                                "workspace": "main",
+                                "title": "Other",
+                                "updatedAt": now_ms - 1000,
+                            },
+                        ]
+                    },
+                }
+            ), ""
+        if sub == "launch":
+            return 0, json.dumps(
+                {"ok": True, "result": {"session": {"orcaSessionId": "sess-hp-iso-999"}}}
+            ), ""
+        return 1, "", "unsupported"
+
+    rt, *_, hub, _ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True, clock=clk)
+    hub._custom_options_fn = True
+    hub._session_options_fn = lambda _sids: {}
+    hub._agent_runner = _agent_runner
+    hub.suggest._runner = _suggest_runner
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+    client.get("/api/desk/orca/conversations?limit=8&refresh=1")
+
+    # 1. Focused session GET config reports suggest_helper + live quick prompts
+    r_cfg_f = client.get("/api/desk/ipad2/conversations/sess-focus-111/helper")
+    assert r_cfg_f.status_code == 200
+    cf = r_cfg_f.json()
+    assert cf["workspace"] == "turing-screen-mcp"
+    assert cf["helper_agent"] == "pi" and cf["helper_model_id"] == "omlx/qw38"
+    assert cf["quick_prompts"] == ["检查改动并 commit", "推送当前分支 (push)", "release"]
+    assert cf["route_mode"] == "suggest_helper"
+
+    # 2. Non-focused session GET config reports isolated_launch
+    r_cfg_o = client.get("/api/desk/ipad2/conversations/sess-other-222/helper")
+    assert r_cfg_o.status_code == 200
+    co = r_cfg_o.json()
+    assert co["workspace"] == "orca-suggest"
+    assert co["route_mode"] == "isolated_launch"
+
+    # 3. Focused dispatch uses suggest.sendHelper with expectedWorkspaceKey
+    suggest_calls.clear()
+    r_send_f = client.post(
+        "/api/desk/ipad2/conversations/sess-focus-111/helper",
+        json={"text": "推送当前分支 (push)"},
+    )
+    assert r_send_f.status_code == 200
+    df = r_send_f.json()
+    assert df["ok"] is True and df["via"] == "suggest_helper"
+    assert df["session_id"] == "sess-hp-sync-888"
+    sh_calls = [c for c in suggest_calls if c[5] == "suggest.sendHelper"]
+    assert len(sh_calls) == 1
+    assert json.loads(sh_calls[0][sh_calls[0].index("--data") + 1]) == {
+        "text": "推送当前分支 (push)",
+        "expectedWorkspaceKey": "ws-focus",
+    }
+
+    # 4. Non-focused dispatch skips suggest.sendHelper and launches against its own repo without --focus
+    suggest_calls.clear()
+    agent_calls.clear()
+    r_send_o = client.post(
+        "/api/desk/ipad2/conversations/sess-other-222/helper",
+        json={"text": "检查改动并 commit"},
+    )
+    assert r_send_o.status_code == 200
+    do = r_send_o.json()
+    assert do["ok"] is True and do["via"] == "isolated_launch"
+    assert do["session_id"] == "sess-hp-iso-999"
+    assert not any(c[5] == "suggest.sendHelper" for c in suggest_calls)
+    launch_o = [c for c in agent_calls if c[2] == "launch"][0]
+    assert "--focus" not in launch_o
+    assert launch_o[launch_o.index("--agent") + 1] == "pi"
+    assert launch_o[launch_o.index("--model") + 1] == "omlx/qw38"
+    assert launch_o[launch_o.index("--worktree") + 1] == "id:repo-b::/Users/test/orca-suggest"
+
+    # 5. Empty text rejected
+    assert client.post("/api/desk/ipad2/conversations/sess-focus-111/helper", json={"text": "   "}).status_code == 400
+
+
 def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
     rt_on, *_ = _make_runtime(tmp_path / "on", orca_enabled=True, desk_enabled=True)
     client = TestClient(create_app(rt_on, manage_lifecycle=False))
@@ -2224,6 +2375,11 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
         'id="drEngines"',
         'id="drEfforts"',
         'data-effort="high"',
+        'id="helperBtn"',
+        '>LT<',
+        'id="hpOverlay"',
+        'id="hpPrompts"',
+        'dispatchHelper',
         'M5 12a7 7 0 0 1 12-4.9',
         'ctx-chip',
         'conv-branch',

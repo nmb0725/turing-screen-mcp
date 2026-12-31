@@ -66,6 +66,12 @@
     drBusy: false,
     drAgent: "",
     drEffort: "",
+    hpOpen: false,
+    hpBusy: false,
+    hpPrompts: [],
+    hpPickedIdx: -1,
+    hpAutoSwitch: true,
+    hpLoadGen: 0,
     micJobId: "",
     micGen: 0,
     micPhase: "idle",
@@ -403,15 +409,20 @@
         tidyBtn.textContent = "…";
         tidyBtn.className = "rbtn skill";
       } else {
-        tidyBtn.disabled = !State.activeConvId || State.drBusy;
+        tidyBtn.disabled = !State.activeConvId || State.drBusy || State.hpBusy;
         tidyBtn.textContent = State.tidyArmed ? "确认" : "TD";
         tidyBtn.className = State.tidyArmed ? "rbtn skill armed" : "rbtn skill";
       }
     }
     var drBtn = byId("deepReviewBtn");
     if (drBtn) {
-      drBtn.disabled = !State.activeConvId || State.drBusy;
+      drBtn.disabled = !State.activeConvId || State.drBusy || State.hpBusy;
       drBtn.textContent = State.drBusy ? "…" : "DR";
+    }
+    var hpBtn = byId("helperBtn");
+    if (hpBtn) {
+      hpBtn.disabled = !State.activeConvId || State.hpBusy || State.drBusy;
+      hpBtn.textContent = State.hpBusy ? "…" : "LT";
     }
   }
 
@@ -791,7 +802,7 @@
     State.autoSyncTimer = setTimeout(function () {
       State.autoSyncTimer = null;
       if (!ORCA_ENABLED || !State.activeConvId || State.postPollTimer) return;
-      if (isPageHidden() || State.mkOpen || State.drOpen || State.micPhase === "recording" || State.micPhase === "processing" || State.autoSyncInFlight) {
+      if (isPageHidden() || State.mkOpen || State.drOpen || State.hpOpen || State.micPhase === "recording" || State.micPhase === "processing" || State.autoSyncInFlight) {
         scheduleAutoSync(AUTO_SYNC_IDLE_MS);
         return;
       }
@@ -1328,6 +1339,177 @@
     });
   }
 
+  function setHpErr(msg) {
+    var el = byId("hpErrMsg");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.className = "dr-err show";
+    } else {
+      el.textContent = "";
+      el.className = "dr-err";
+    }
+  }
+
+  function syncHpControls() {
+    var inp = byId("hpInput");
+    var goBtn = byId("hpGoBtn");
+    var autoBtn = byId("hpAutoSwitchBtn");
+    if (goBtn) {
+      goBtn.disabled = State.hpBusy || !trim(inp ? inp.value : "");
+      goBtn.textContent = State.hpBusy ? "派发中…" : "派发到轻量会话";
+    }
+    if (autoBtn) {
+      autoBtn.className = State.hpAutoSwitch ? "hp-chk-btn" : "hp-chk-btn off";
+      autoBtn.textContent = State.hpAutoSwitch ? "✓ 自动切到轻量会话" : "留在当前主对话";
+    }
+  }
+
+  function renderHpPrompts() {
+    var wrap = byId("hpPrompts");
+    if (!wrap) return;
+    var list = State.hpPrompts || [];
+    var parts = [];
+    var k;
+    for (k = 0; k < list.length; k++) {
+      parts.push(
+        '<button type="button" class="hp-pill' + (k === State.hpPickedIdx ? " on" : "") + '" data-hp-idx="' + k + '">' +
+          escHtml(list[k]) +
+        '</button>'
+      );
+    }
+    wrap.innerHTML = parts.join("");
+    var btns = wrap.querySelectorAll("[data-hp-idx]");
+    for (k = 0; k < btns.length; k++) {
+      btns[k].onclick = function () {
+        var idx = Number(this.getAttribute("data-hp-idx"));
+        if (isNaN(idx) || idx < 0 || idx >= State.hpPrompts.length) return;
+        State.hpPickedIdx = idx;
+        byId("hpInput").value = State.hpPrompts[idx];
+        setHpErr("");
+        renderHpPrompts();
+        syncHpControls();
+      };
+    }
+  }
+
+  function openHelperModal() {
+    if (!State.activeConvId || State.hpBusy || State.drBusy) return;
+    var sid = State.activeConvId;
+    resetAllActionArms();
+    State.hpOpen = true;
+    State.hpLoadGen += 1;
+    var myGen = State.hpLoadGen;
+    var meta = State.activeMeta;
+    var curConv = findConv(sid);
+    var wsName = (meta && meta.workspace) || (curConv && curConv.workspace) || "当前工作区";
+    byId("hpWorkspaceTag").textContent = "工作区：" + wsName;
+    byId("hpModelTag").textContent = "模型：同步中…";
+    var routeEl = byId("hpRouteTag");
+    if (routeEl) routeEl.style.display = "none";
+    State.hpPrompts = ["检查改动并 commit", "推送当前分支 (push)"];
+    State.hpPickedIdx = -1;
+    byId("hpInput").value = "";
+    setHpErr("");
+    renderHpPrompts();
+    syncHpControls();
+    byId("hpOverlay").className = "dr-overlay show";
+
+    xhrJson("GET", "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "/helper", null, 10000, function (err, status, data) {
+      if (myGen !== State.hpLoadGen || !State.hpOpen || sid !== State.activeConvId) return;
+      if (err || !data || !data.ok) {
+        byId("hpModelTag").textContent = "模型：默认轻量引擎";
+        setHpErr("同步 orca-suggest 配置失败，仍可直接输入发送");
+        return;
+      }
+      if (data.workspace) {
+        byId("hpWorkspaceTag").textContent = "工作区：" + data.workspace;
+      }
+      byId("hpModelTag").textContent = "模型：" + (data.model_label || "默认轻量引擎");
+      if (routeEl && data.route_label) {
+        routeEl.textContent = "通道：" + data.route_label;
+        routeEl.className = "hp-chip " + (data.route_mode === "suggest_helper" ? "route-sync" : "route-iso");
+        routeEl.style.display = "inline-block";
+      }
+      if (data.quick_prompts && data.quick_prompts.length) {
+        State.hpPrompts = data.quick_prompts;
+        if (!trim(byId("hpInput").value)) {
+          State.hpPickedIdx = 0;
+          byId("hpInput").value = data.quick_prompts[0];
+        }
+        renderHpPrompts();
+        syncHpControls();
+      }
+    });
+  }
+
+  function closeHelperModal() {
+    if (State.hpBusy) return;
+    State.hpOpen = false;
+    State.hpLoadGen += 1;
+    byId("hpOverlay").className = "dr-overlay";
+    setHpErr("");
+  }
+
+  function dispatchHelper() {
+    if (!State.activeConvId || State.hpBusy) return;
+    var text = trim(byId("hpInput").value);
+    if (!text) return;
+    var sid = State.activeConvId;
+    var baseKey = State.latestKey;
+    State.hpBusy = true;
+    renderActionButtons();
+    byId("hpCancelBtn").disabled = true;
+    byId("hpCloseBtn").disabled = true;
+    setHpErr("");
+    syncHpControls();
+
+    xhrJson("POST", "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "/helper", {
+      text: text
+    }, 30000, function (err, status, data) {
+      State.hpBusy = false;
+      byId("hpCancelBtn").disabled = false;
+      byId("hpCloseBtn").disabled = false;
+      renderActionButtons();
+      syncHpControls();
+      if (err || !data || !data.ok) {
+        setHpErr("派发失败：" + (err || (data && data.error) || "未知错误"));
+        return;
+      }
+      State.hpOpen = false;
+      State.hpLoadGen += 1;
+      byId("hpOverlay").className = "dr-overlay";
+      var msg = data.message || "已派发到轻量会话";
+      if (State.hpAutoSwitch && data.session_id) {
+        if (data.session_id !== sid) {
+          if (!findConv(data.session_id)) {
+            State.convs = [{
+              id: data.session_id,
+              agent: data.agent_label || data.agent || "Agent",
+              worktree_id: "",
+              context_percent: null,
+              state: "working",
+              state_label: "运行中",
+              workspace: data.workspace || (State.activeMeta ? State.activeMeta.workspace : ""),
+              branch: "",
+              title: text.slice(0, 32),
+              time_label: "刚刚"
+            }].concat(State.convs);
+          }
+          selectConv(data.session_id);
+          showInlineStatus(msg, false);
+          setTimeout(function () { loadConvs(true, true); }, 1500);
+        } else {
+          showInlineStatus(msg, false);
+          schedulePostPoll(sid, baseKey, false);
+        }
+      } else {
+        showInlineStatus(msg, false);
+        setTimeout(function () { loadConvs(true, true); }, 1500);
+      }
+    });
+  }
+
   function syncReplyControls() {
     var input = byId("replyInput");
     var sendBtn = byId("sendBtn");
@@ -1750,7 +1932,7 @@
     if (!document.addEventListener) return;
     document.addEventListener("touchmove", function (ev) {
       var e = ev || window.event;
-      if (!e || e.target === mkCanvas || (e.target && e.target.id === "drScopeInput")) return;
+      if (!e || e.target === mkCanvas || (e.target && (e.target.id === "drScopeInput" || e.target.id === "hpInput"))) return;
       var sc = findScrollAncestor(e.target);
       if (!sc) {
         if (e.preventDefault) e.preventDefault();
@@ -1852,6 +2034,30 @@
     if (e && (e.keyCode === 13 || e.key === "Enter")) {
       if (e.preventDefault) e.preventDefault();
       launchDeepReview();
+    }
+  };
+  byId("helperBtn").onclick = openHelperModal;
+  byId("hpCloseBtn").onclick = closeHelperModal;
+  byId("hpCancelBtn").onclick = closeHelperModal;
+  byId("hpGoBtn").onclick = dispatchHelper;
+  byId("hpOverlay").onclick = function (ev) {
+    var e = ev || window.event;
+    if (e && e.target === byId("hpOverlay")) closeHelperModal();
+  };
+  byId("hpAutoSwitchBtn").onclick = function () {
+    State.hpAutoSwitch = !State.hpAutoSwitch;
+    syncHpControls();
+  };
+  byId("hpInput").oninput = function () {
+    State.hpPickedIdx = -1;
+    renderHpPrompts();
+    syncHpControls();
+  };
+  byId("hpInput").onkeydown = function (ev) {
+    var e = ev || window.event;
+    if (e && (e.keyCode === 13 || e.key === "Enter")) {
+      if (e.preventDefault) e.preventDefault();
+      dispatchHelper();
     }
   };
 

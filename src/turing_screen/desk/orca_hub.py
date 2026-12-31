@@ -129,6 +129,9 @@ class LocalSuggestClient:
             "contextPercent": None,
             "contextLabel": "",
             "contextAction": None,
+            "helperModel": "",
+            "helperQuickPrompts": [],
+            "helperTarget": None,
             "error": error,
         }
 
@@ -222,6 +225,20 @@ class LocalSuggestClient:
                     "confirmLabel": str(raw_ctx_action.get("confirmLabel") or "确认压缩?").strip() or "确认压缩?",
                     "agent": str(raw_ctx_action.get("agent") or "").strip(),
                 }
+        helper_model = str(raw.get("helperModel") or "").strip()
+        raw_hqp = raw.get("helperQuickPrompts") if isinstance(raw.get("helperQuickPrompts"), list) else []
+        helper_qp = [str(s).strip() for s in raw_hqp if isinstance(s, str) and s.strip()][:8]
+        raw_ht = raw.get("helperTarget")
+        helper_target: dict[str, str] | None = None
+        if isinstance(raw_ht, dict):
+            helper_target = {
+                "model": str(raw_ht.get("model") or "").strip(),
+                "mode": str(raw_ht.get("mode") or "").strip(),
+                "resolvedSessionId": str(raw_ht.get("resolvedSessionId") or "").strip(),
+                "resolvedLabel": str(raw_ht.get("resolvedLabel") or "").strip(),
+                "resolvedState": str(raw_ht.get("resolvedState") or "").strip(),
+                "unavailableReason": str(raw_ht.get("unavailableReason") or "").strip(),
+            }
         return {
             "available": True,
             "status": str(raw.get("status") or "idle"),
@@ -238,6 +255,9 @@ class LocalSuggestClient:
             "contextPercent": ctx_pct,
             "contextLabel": str(ctx.get("modelLabel") or ""),
             "contextAction": ctx_action,
+            "helperModel": helper_model,
+            "helperQuickPrompts": helper_qp,
+            "helperTarget": helper_target,
             "error": "",
         }
 
@@ -247,6 +267,9 @@ class LocalSuggestClient:
         snap["suggestions"] = list(self._state.get("suggestions") or [])
         snap["quickPrompts"] = list(self._state.get("quickPrompts") or [])
         snap["sessions"] = [dict(s) for s in (self._state.get("sessions") or [])]
+        snap["helperQuickPrompts"] = list(self._state.get("helperQuickPrompts") or [])
+        ht = self._state.get("helperTarget")
+        snap["helperTarget"] = dict(ht) if isinstance(ht, dict) else None
         return snap
 
     def _update_state(self, next_state: dict[str, Any]) -> dict[str, Any]:
@@ -419,6 +442,49 @@ class LocalSuggestClient:
             "suggest": self.poll_once(),
         }
 
+    def send_helper(
+        self,
+        text: str,
+        *,
+        expected_workspace_key: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        clean = (text or "").strip()
+        if not clean:
+            return 400, {"ok": False, "error": "内容为空"}
+        snap = self.snapshot()
+        if not snap.get("available") or not snap.get("workspaceKey"):
+            snap = self.poll_once()
+        ws_key = str(expected_workspace_key or snap.get("workspaceKey") or "").strip()
+        if not ws_key:
+            return 503, {
+                "ok": False,
+                "error": snap.get("error") or "未找到当前聚焦工作区",
+            }
+        ok, raw, err = self._call(
+            "suggest.sendHelper",
+            {"text": clean, "expectedWorkspaceKey": ws_key},
+            timeout_ms=28000,
+        )
+        if not ok:
+            return 503, {"ok": False, "error": err}
+        if isinstance(raw, dict) and raw.get("ok") is False:
+            return 409, {
+                "ok": False,
+                "error": str(raw.get("message") or "轻量会话发送失败"),
+                "suggest": self.poll_once(),
+            }
+        msg = str((raw or {}).get("message") or "已派发到轻量会话") if isinstance(raw, dict) else "已派发到轻量会话"
+        next_snap = self.poll_once()
+        ht = next_snap.get("helperTarget") if isinstance(next_snap.get("helperTarget"), dict) else {}
+        resolved_sid = str(ht.get("resolvedSessionId") or "").strip()
+        return 200, {
+            "ok": True,
+            "via": "suggest_helper",
+            "message": msg,
+            "session_id": resolved_sid,
+            "suggest": next_snap,
+        }
+
 
 class DeskOrcaHub:
     """On-demand Orca conversation manager synced with Local Suggest."""
@@ -437,6 +503,7 @@ class DeskOrcaHub:
         "xhigh": ("xhigh", "max", "high"),
         "max": ("max", "xhigh", "high"),
     }
+    _DEFAULT_HELPER_PROMPTS: tuple[str, ...] = ("检查改动并 commit", "推送当前分支 (push)")
     _AGENT_BADGES: dict[str, str] = {
         "antigravity": "AGY",
         "codex": "Codex",
@@ -1263,6 +1330,183 @@ class DeskOrcaHub:
             "model": launch_model,
             "effort": launch_effort,
             "prompt": prompt,
+        }
+
+    @classmethod
+    def _parse_helper_route(cls, raw_spec: str) -> tuple[str, str]:
+        trimmed = str(raw_spec or "").strip()
+        if not trimmed:
+            return "dsh", ""
+        if trimmed.lower() == "@default":
+            return "", ""
+        if trimmed.startswith("@"):
+            match = re.match(r"^@([^/]+)(?:/(.+))?$", trimmed)
+            if not match:
+                return "dsh", ""
+            agent = match.group(1).strip().lower()
+            if not cls._AGENT_ID_RE.fullmatch(agent):
+                return "dsh", ""
+            raw_model = match.group(2)
+            if raw_model is None:
+                return agent, ""
+            model = raw_model.strip()
+            if not model or re.search(r"\s", model) or model.startswith("/") or model.endswith("/"):
+                return "dsh", ""
+            return agent, model
+        return "dsh", trimmed
+
+    @staticmethod
+    def _format_helper_model_label(agent: str, model_id: str) -> str:
+        if agent and model_id:
+            return f"{agent} · {model_id}"
+        if agent:
+            return agent
+        if model_id:
+            return model_id
+        return "默认轻量引擎"
+
+    @staticmethod
+    def _is_session_in_focused_suggest(session_id: str, snap: dict[str, Any]) -> bool:
+        if not snap or not snap.get("available") or not snap.get("workspaceKey"):
+            return False
+        if str(snap.get("activeSessionId") or "") == session_id:
+            return True
+        for item in snap.get("sessions") or []:
+            if isinstance(item, dict) and str(item.get("orcaSessionId") or "") == session_id:
+                return True
+        return False
+
+    def _read_suggest_snapshot(self) -> dict[str, Any]:
+        if not self.cfg.orca_suggest_enabled:
+            return {}
+        _code, snap = self.suggest.get_state()
+        return snap if isinstance(snap, dict) else {}
+
+    def get_helper_config(self, session_id: str) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        snap = self._read_suggest_snapshot()
+        source_worktree, _agent, source_workspace, _model = self._resolve_session_source(
+            clean_id,
+            need_worktree=True,
+            need_agent=False,
+        )
+        raw_model = str(snap.get("helperModel") or "").strip()
+        helper_agent, helper_model_id = self._parse_helper_route(raw_model)
+        quick_prompts = list(snap.get("helperQuickPrompts") or []) or list(self._DEFAULT_HELPER_PROMPTS)
+        is_focused = self._is_session_in_focused_suggest(clean_id, snap)
+        target_info = (
+            snap.get("helperTarget")
+            if is_focused and isinstance(snap.get("helperTarget"), dict)
+            else None
+        )
+        route_mode = "suggest_helper" if is_focused else "isolated_launch"
+        resolved_lbl = str((target_info or {}).get("resolvedLabel") or "").strip()
+        if is_focused:
+            route_label = f"复用 orca-suggest（{resolved_lbl}）" if resolved_lbl else "复用 orca-suggest 轻量会话"
+        else:
+            route_label = "按本工作区独立拉起（防误操作）"
+        return 200, {
+            "ok": True,
+            "workspace": source_workspace,
+            "worktree": self._normalize_worktree_selector(source_worktree),
+            "helper_model": raw_model,
+            "helper_agent": helper_agent,
+            "helper_model_id": helper_model_id,
+            "model_label": self._format_helper_model_label(helper_agent, helper_model_id),
+            "quick_prompts": quick_prompts,
+            "route_mode": route_mode,
+            "route_label": route_label,
+            "resolved_session_id": str((target_info or {}).get("resolvedSessionId") or ""),
+            "suggest_available": bool(snap.get("available")),
+        }
+
+    def dispatch_helper(self, session_id: str, text: str) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        clean_text = str(text or "").strip()[:2000]
+        if not clean_text:
+            return 400, {"ok": False, "error": "指令内容为空"}
+
+        source_worktree, _agent, source_workspace, _model = self._resolve_session_source(
+            clean_id,
+            need_worktree=True,
+            need_agent=False,
+        )
+        snap = self._read_suggest_snapshot()
+        raw_model = str(snap.get("helperModel") or "").strip()
+        helper_agent, helper_model_id = self._parse_helper_route(raw_model)
+
+        if self.cfg.orca_suggest_enabled and self._is_session_in_focused_suggest(clean_id, snap):
+            s_code, s_res = self.suggest.send_helper(
+                clean_text,
+                expected_workspace_key=str(snap["workspaceKey"]),
+            )
+            if s_code == 200 and s_res.get("ok"):
+                with self._conv_lock:
+                    self._conv_cache_ts = 0.0
+                return 200, {
+                    "ok": True,
+                    "via": "suggest_helper",
+                    "session_id": str(s_res.get("session_id") or ""),
+                    "agent": helper_agent,
+                    "agent_label": self._AGENT_BADGES.get(helper_agent, helper_agent or "Agent"),
+                    "workspace": source_workspace,
+                    "message": str(s_res.get("message") or "已派发到轻量会话"),
+                    "prompt": clean_text,
+                }
+
+        selector = self._normalize_worktree_selector(source_worktree)
+        if not selector:
+            return 400, {"ok": False, "error": "无法确定当前会话所属工作区"}
+
+        if not helper_agent:
+            ok_inst, inst_res, _inst_err = self._run_orca_json(["agent", "installed", "--json"], timeout_sec=6.0)
+            agents_list = inst_res.get("agents") if (ok_inst and isinstance(inst_res, dict)) else []
+            for entry in agents_list or []:
+                if isinstance(entry, dict) and entry.get("default") and entry.get("id"):
+                    cand = str(entry["id"]).strip().lower()
+                    if self._AGENT_ID_RE.fullmatch(cand):
+                        helper_agent = cand
+                        break
+            if not helper_agent:
+                helper_agent = "dsh"
+
+        launch_cmd = [
+            "agent",
+            "launch",
+            "--agent",
+            helper_agent,
+            "--worktree",
+            selector,
+            "--surface",
+            "chat",
+            "--prompt",
+            clean_text,
+            "--environment",
+            "local",
+            "--json",
+        ]
+        if helper_model_id:
+            launch_cmd.extend(["--model", helper_model_id])
+        ok_launch, launch_res, launch_err = self._run_orca_json(launch_cmd, timeout_sec=25.0)
+        if not ok_launch:
+            return 503, {"ok": False, "error": launch_err or "拉起轻量会话失败"}
+
+        new_sid = self._extract_launched_session_id(launch_res)
+        with self._conv_lock:
+            self._conv_cache_ts = 0.0
+        return 200, {
+            "ok": True,
+            "via": "isolated_launch",
+            "session_id": new_sid,
+            "agent": helper_agent,
+            "agent_label": self._AGENT_BADGES.get(helper_agent, helper_agent),
+            "workspace": source_workspace,
+            "message": "已独立拉起轻量会话并发送",
+            "prompt": clean_text,
         }
 
     def send_conversation_reply(self, session_id: str, text: str) -> tuple[int, dict[str, Any]]:

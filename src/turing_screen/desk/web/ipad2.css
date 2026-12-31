@@ -666,6 +666,12 @@ body.top-collapsed .top-pull-tab {
   color: #2e5d7a;
 }
 
+.rbtn.skill.hp {
+  background: #ebf2e5;
+  border-color: #9db891;
+  color: #345229;
+}
+
 .rbtn.skill.armed {
   background: #bd5735;
   border-color: #bd5735;
@@ -1624,6 +1630,96 @@ body.top-collapsed .top-pull-tab {
   color: #ffffff;
 }
 
+.dr-btn.hp-go {
+  background: #3f5d34;
+  border-color: #3f5d34;
+  color: #ffffff;
+}
+
+.hp-meta {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-wrap: wrap;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.hp-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #f3efe7;
+  color: #2f2b26;
+  margin: 0 5px 4px 0;
+}
+
+.hp-chip.model {
+  background: #ebf2e5;
+  border: 1px solid #c2d4b7;
+  color: #345229;
+}
+
+.hp-chip.route-sync {
+  background: #e7f1f7;
+  color: #2e5d7a;
+}
+
+.hp-chip.route-iso {
+  background: #fff0cc;
+  border: 1px solid #e3bf76;
+  color: #945200;
+}
+
+.hp-pill {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid #c2d4b7;
+  background: #f4f8f1;
+  color: #2f4b25;
+  font-size: 12px;
+  font-weight: 600;
+  margin: 0 5px 5px 0;
+  white-space: nowrap;
+}
+
+.hp-pill.on {
+  background: #3f5d34;
+  border-color: #3f5d34;
+  color: #ffffff;
+}
+
+.hp-switch-row {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-justify-content: space-between;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  color: #4f463d;
+}
+
+.hp-chk-btn {
+  padding: 4px 9px;
+  border-radius: 4px;
+  border: 1px solid #9db891;
+  background: #ebf2e5;
+  color: #345229;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.hp-chk-btn.off {
+  background: #f8f5ef;
+  border-color: #cfc6b9;
+  color: #665d53;
+}
+
 /* Dark theme overrides */
 body.dark,
 body.dark .app,
@@ -1814,6 +1910,12 @@ body.dark .rbtn.skill.dr {
   background: #233440;
   border-color: #4f7b96;
   color: #9ecae6;
+}
+
+body.dark .rbtn.skill.hp {
+  background: #2c3926;
+  border-color: #6b8e5c;
+  color: #b7d79f;
 }
 
 body.dark .rbtn.skill.armed {
@@ -2039,6 +2141,57 @@ body.dark .dr-btn.go {
   background: #9ecae6;
   border-color: #9ecae6;
   color: #16242e;
+}
+
+body.dark .dr-btn.hp-go,
+body.dark .hp-pill.on {
+  background: #b7d79f;
+  border-color: #b7d79f;
+  color: #1b2817;
+}
+
+body.dark .hp-chip {
+  background: #2f2b27;
+  color: #e9e1d7;
+}
+
+body.dark .hp-chip.model {
+  background: #2c3926;
+  border-color: #4b6940;
+  color: #b7d79f;
+}
+
+body.dark .hp-chip.route-sync {
+  background: #233440;
+  color: #9ecae6;
+}
+
+body.dark .hp-chip.route-iso {
+  background: #45341f;
+  border-color: #78582d;
+  color: #ffd28b;
+}
+
+body.dark .hp-pill {
+  background: #283324;
+  border-color: #4b6940;
+  color: #b7d79f;
+}
+
+body.dark .hp-switch-row {
+  color: #d6cbc0;
+}
+
+body.dark .hp-chk-btn {
+  background: #2c3926;
+  border-color: #6b8e5c;
+  color: #b7d79f;
+}
+
+body.dark .hp-chk-btn.off {
+  background: #2c2925;
+  border-color: #4f4942;
+  color: #bfb4a7;
 }
 
 body.dark .dr-input {
