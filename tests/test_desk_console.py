@@ -1585,7 +1585,7 @@ def test_ipad2_sqlite_pagination_context_and_fallback(tmp_path):
     con.executescript(
         """
         CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);
-        CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, epoch TEXT);
+        CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, epoch TEXT, last_activity_at INTEGER DEFAULT 0);
         CREATE TABLE journal_items (
           session_id TEXT, epoch TEXT, item_id TEXT, ordinal INTEGER, sequence INTEGER,
           sequence_index INTEGER, hidden INTEGER, root INTEGER, kind TEXT, message_role TEXT,
@@ -1608,7 +1608,8 @@ def test_ipad2_sqlite_pagination_context_and_fallback(tmp_path):
             ),
         ),
     )
-    con.execute("INSERT INTO journal_chat_state VALUES (?, ?, ?)", (sid, "ws1", "ep1"))
+    con.execute("INSERT INTO journal_chat_state VALUES (?, ?, ?, ?)", (sid, "ws1", "ep1", 1000))
+    con.execute("INSERT INTO journal_chat_state VALUES (?, ?, ?, ?)", ("sess-other-999", "ws1", "ep-other", 2000))
 
     clk = _FakeClock()
     now_ms = int(clk() * 1000)
@@ -1701,11 +1702,14 @@ def test_ipad2_sqlite_pagination_context_and_fallback(tmp_path):
     assert "msg-5 " in d1["messages"][0]["html"]
     assert "x" * 2600 in d1["messages"][-1]["html"]
 
-    # Conditional sync short-circuit when sync_key matches
-    psame = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=10&if_key={d1['sync_key']}")
+    # Conditional sync short-circuit when sync_key matches (still carries other-session update signal)
+    psame = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=10&if_key={d1['sync_key']}&list_ts=1500")
     assert psame.status_code == 200
     dsame = psame.json()
     assert dsame["ok"] is True and dsame["unchanged"] is True and dsame["is_working"] is False
+    assert dsame["global_activity_at"] == 2000
+    assert dsame["other_updated_count"] == 1
+    assert dsame["other_updated_ids"] == ["sess-other-999"]
     assert "messages" not in dsame
 
     # Page 2: older 5 pure messages via before cursor
@@ -1737,6 +1741,245 @@ def test_ipad2_sqlite_pagination_context_and_fallback(tmp_path):
     df = pf.json()
     assert df["source"] == "cli_fallback"
     assert "<strong>ok</strong>" in df["messages"][0]["html"]
+
+
+def test_ipad2_list_context_clear_and_deep_review(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "agent-session-domain.db"
+    con = sqlite3.connect(str(db_path))
+    con.executescript(
+        """
+        CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);
+        CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, epoch TEXT, last_activity_at INTEGER DEFAULT 0);
+        CREATE TABLE journal_items (
+          session_id TEXT, epoch TEXT, item_id TEXT, ordinal INTEGER, sequence INTEGER,
+          sequence_index INTEGER, hidden INTEGER, root INTEGER, kind TEXT, message_role TEXT,
+          context_window INTEGER, lifecycle_state TEXT, live_work INTEGER, payload_json TEXT
+        );
+        """
+    )
+    con.execute("INSERT INTO journal_chat_state VALUES ('sess-git-111', 'ws1', 'ep1', 1000)")
+    con.execute("INSERT INTO journal_chat_state VALUES ('sess-fld-222', 'ws2', 'ep2', 900)")
+    con.execute(
+        "INSERT INTO journal_items VALUES ('sess-git-111', 'ep1', 'cw1', 1, 1, 0, 0, 1, 'turn', NULL, 1, NULL, 0, ?)",
+        (
+            json.dumps(
+                {
+                    "body": {
+                        "contextUsage": {
+                            "used": {"kind": "report", "percentage": 42.3},
+                        }
+                    }
+                }
+            ),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    clk = _FakeClock()
+    now_ms = int(clk() * 1000)
+    agent_calls: list[list[str]] = []
+    suggest_calls: list[list[str]] = []
+    suggest_mode = {"clear_ok": True}
+
+    def _suggest_runner(cmd: list[str], _t: float) -> tuple[int, str, str]:
+        suggest_calls.append(cmd)
+        method = cmd[5]
+        if method == "suggest.selectSession":
+            data = json.loads(cmd[cmd.index("--data") + 1])
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "result": {
+                            "status": "ready",
+                            "workspaceKey": "ws-1",
+                            "activeSessionId": data["orcaSessionId"],
+                        }
+                    },
+                }
+            ), ""
+        if method == "suggest.contextAction":
+            data = json.loads(cmd[cmd.index("--data") + 1])
+            if not suggest_mode["clear_ok"]:
+                return 0, json.dumps({"ok": True, "result": {"result": {"ok": False, "message": "unsupported"}}}), ""
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {"result": {"ok": True, "message": f"cleared {data['command']}"}},
+                }
+            ), ""
+        if method == "suggest.get":
+            return 0, json.dumps(
+                {"ok": True, "result": {"result": {"status": "ready", "workspaceKey": "ws-1", "activeSessionId": "sess-git-111"}}}
+            ), ""
+        return 1, "", "unsupported"
+
+    def _agent_runner(cmd: list[str], _t: float) -> tuple[int, str, str]:
+        agent_calls.append(cmd)
+        sub = cmd[2]
+        if sub == "list":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agents": [
+                            {
+                                "orcaSessionId": "sess-git-111",
+                                "kind": "chat",
+                                "agent": "antigravity",
+                                "state": "waiting",
+                                "worktreeId": "repo-uuid::/Users/test/turing-screen-mcp",
+                                "workspace": "turing-screen-mcp",
+                                "title": "Git session",
+                                "updatedAt": now_ms,
+                            },
+                            {
+                                "orcaSessionId": "sess-fld-222",
+                                "kind": "chat",
+                                "agent": "pi",
+                                "state": "done",
+                                "worktreeId": "folder:fld-uuid-123",
+                                "workspace": "Obs",
+                                "title": "Folder session",
+                                "updatedAt": now_ms - 1000,
+                            },
+                            {
+                                "orcaSessionId": "sess-dsh-444",
+                                "kind": "chat",
+                                "agent": "dsh",
+                                "state": "done",
+                                "worktreeId": "folder:fld-dsh-444",
+                                "workspace": "Lab",
+                                "title": "DSH session",
+                                "updatedAt": now_ms - 2000,
+                            },
+                        ]
+                    },
+                }
+            ), ""
+        if sub == "show":
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "orcaSessionId": "sess-show-333",
+                        "places": [
+                            {
+                                "orcaSessionId": "sess-show-333",
+                                "agent": "codex",
+                                "worktreeId": "repo-show::/Users/test/demo",
+                                "workspace": "demo",
+                            }
+                        ],
+                    },
+                }
+            ), ""
+        if sub == "launch":
+            return 0, json.dumps(
+                {"ok": True, "result": {"session": {"orcaSessionId": "sess-dr-new-999"}}}
+            ), ""
+        if sub == "send":
+            return 0, json.dumps({"ok": True, "result": {"accepted": True}}), ""
+        return 1, "", "unsupported"
+
+    rt, *_, hub, _ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True, clock=clk)
+    hub._domain_db_path = db_path
+    hub._custom_options_fn = True
+    hub._session_options_fn = lambda _sids: {}
+    hub._agent_runner = _agent_runner
+    hub.suggest._runner = _suggest_runner
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # 1. Batch SQLite context_percent + agent_id + worktree_id in list_conversations
+    r_list = client.get("/api/desk/orca/conversations?limit=8&refresh=1")
+    assert r_list.status_code == 200
+    convs = {c["id"]: c for c in r_list.json()["conversations"]}
+    assert convs["sess-git-111"]["context_percent"] == 42.3
+    assert convs["sess-git-111"]["agent_id"] == "antigravity"
+    assert convs["sess-git-111"]["worktree_id"] == "repo-uuid::/Users/test/turing-screen-mcp"
+    assert convs["sess-fld-222"]["context_percent"] is None
+    assert convs["sess-fld-222"]["worktree_id"] == "folder:fld-uuid-123"
+
+    # 2. Clear via suggest.contextAction('/clear') when available
+    r_clr = client.post("/api/desk/orca/conversations/sess-git-111/clear", json={})
+    assert r_clr.status_code == 200 and r_clr.json()["ok"] is True
+    assert r_clr.json()["command"] == "/clear"
+    ctx_cmds = [json.loads(c[c.index("--data") + 1]) for c in suggest_calls if c[5] == "suggest.contextAction"]
+    assert ctx_cmds[-1]["command"] == "/clear"
+
+    # 3. Clear fallback to agent send '/clear' when suggest returns non-ok
+    suggest_mode["clear_ok"] = False
+    agent_calls.clear()
+    r_clr_fb = client.post("/api/desk/orca/conversations/sess-git-111/clear", json={})
+    assert r_clr_fb.status_code == 200 and r_clr_fb.json()["via"] == "agent_send"
+    send_cmds = [c for c in agent_calls if c[2] == "send"]
+    assert len(send_cmds) == 1 and send_cmds[0][send_cmds[0].index("--text") + 1] == "/clear"
+
+    # 4. Deep-review normalizes repo::path -> id:repo::path, omits --focus, uses native skill prefix per agent
+    agent_calls.clear()
+    r_dr_git = client.post(
+        "/api/desk/ipad2/conversations/sess-git-111/deep-review",
+        json={"agent": "codex", "scope": "仅审 desk/ipad2"},
+    )
+    assert r_dr_git.status_code == 200
+    d_git = r_dr_git.json()
+    assert d_git["ok"] is True and d_git["new_session_id"] == "sess-dr-new-999"
+    launch_git = [c for c in agent_calls if c[2] == "launch"][0]
+    assert "--focus" not in launch_git
+    assert launch_git[launch_git.index("--agent") + 1] == "codex"
+    assert launch_git[launch_git.index("--worktree") + 1] == "id:repo-uuid::/Users/test/turing-screen-mcp"
+    assert launch_git[launch_git.index("--surface") + 1] == "chat"
+    assert launch_git[launch_git.index("--prompt") + 1] == "$deep-review 仅审 desk/ipad2"
+
+    # 5. Deep-review keeps folder:<uuid> unchanged and maps pi -> /skill:deep-review
+    agent_calls.clear()
+    r_dr_fld = client.post("/api/desk/ipad2/conversations/sess-fld-222/deep-review", json={})
+    assert r_dr_fld.status_code == 200
+    launch_fld = [c for c in agent_calls if c[2] == "launch"][0]
+    assert launch_fld[launch_fld.index("--agent") + 1] == "pi"
+    assert launch_fld[launch_fld.index("--worktree") + 1] == "folder:fld-uuid-123"
+    assert launch_fld[launch_fld.index("--prompt") + 1] == "/skill:deep-review"
+
+    # 5b. Deep-review maps antigravity -> /deep-review and dsh -> pure-text fallback
+    agent_calls.clear()
+    assert client.post("/api/desk/ipad2/conversations/sess-git-111/deep-review", json={}).status_code == 200
+    launch_agy = [c for c in agent_calls if c[2] == "launch"][0]
+    assert launch_agy[launch_agy.index("--prompt") + 1] == "/deep-review"
+
+    agent_calls.clear()
+    assert client.post("/api/desk/ipad2/conversations/sess-dsh-444/deep-review", json={"scope": "desk"}).status_code == 200
+    launch_dsh = [c for c in agent_calls if c[2] == "launch"][0]
+    assert launch_dsh[launch_dsh.index("--prompt") + 1] == "请使用 deep-review 技能，先执行第一阶段只读审计并输出编号重构清单。审查范围：desk"
+
+    # 6. Cache miss resolves via `orca agent show` places[0]
+    agent_calls.clear()
+    r_dr_show = client.post("/api/desk/ipad2/conversations/sess-show-333/deep-review", json={})
+    assert r_dr_show.status_code == 200
+    assert any(c[2] == "show" for c in agent_calls)
+    launch_show = [c for c in agent_calls if c[2] == "launch"][0]
+    assert launch_show[launch_show.index("--agent") + 1] == "codex"
+    assert launch_show[launch_show.index("--worktree") + 1] == "id:repo-show::/Users/test/demo"
+    assert launch_show[launch_show.index("--prompt") + 1] == "$deep-review"
+
+    # 7. Tidy uses native skill prefix per agent + pure-text fallback for dsh
+    expected_tidy = [
+        ("sess-git-111", "/tidy"),
+        ("sess-show-333", "$tidy"),
+        ("sess-fld-222", "/skill:tidy"),
+        ("sess-dsh-444", "请使用 tidy 技能，对当前未提交改动做一次轻重整。"),
+    ]
+    for t_sid, t_prompt in expected_tidy:
+        agent_calls.clear()
+        r_td = client.post(f"/api/desk/ipad2/conversations/{t_sid}/tidy", json={})
+        assert r_td.status_code == 200 and r_td.json()["prompt"] == t_prompt
+        s_cmd = [c for c in agent_calls if c[2] == "send"][0]
+        assert s_cmd[s_cmd.index("--text") + 1] == t_prompt
+
+    # 8. Invalid agent rejected
+    assert client.post("/api/desk/ipad2/conversations/sess-git-111/deep-review", json={"agent": "bad agent!"}).status_code == 400
 
 
 def test_ipad2_annotation_upload_and_send(tmp_path):
@@ -1803,16 +2046,32 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
     for required in (
         'apple-mobile-web-app-capable',
         'id="topCollapseBtn"',
-        'id="floatTopBtn"',
+        'id="topExpandBtn"',
+        'id="leftRailHandle"',
+        'id="railCollapseBtn"',
+        'id="leftRailBadge"',
+        'id="rightRail"',
+        'id="rightRailHandle"',
+        'id="rightRailCollapseBtn"',
+        'id="rightRailBadge"',
+        'id="themeIconPath"',
+        'class="ico-18"',
+        'class="ico-20"',
         'id="topBtn"',
         'id="lastAiBtn"',
-        'id="floatRefreshBtn"',
-        'id="floatTopJumpBtn"',
-        'id="floatLastAiBtn"',
-        'id="floatBotBtn"',
-        'id="floatCtxTag"',
-        'id="railToggleBtn"',
+        'id="botBtn"',
+        'id="streamFoot"',
         'id="compactBtn"',
+        'id="clearBtn"',
+        'id="tidyBtn"',
+        'id="deepReviewBtn"',
+        'id="drOverlay"',
+        'id="drEngines"',
+        'M5 12a7 7 0 0 1 12-4.9',
+        'ctx-chip',
+        'handleClear',
+        'handleTidy',
+        'launchDeepReview',
         'id="tagModel"',
         'id="tagEffort"',
         'id="tagCtx"',
@@ -1823,15 +2082,19 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
         'id="mkRotateBtn"',
         "scrollToLastAiStart",
         "updateBotBtn",
+        "preventBounceTouchStart",
         "AUTO_SYNC_IDLE_MS",
         "POST_IDLE_WAIT_MS",
         "postWatchMuted",
         "if_key",
+        "list_ts",
         "suggIdx",
         "orcaEnabled: true",
     ):
         assert required in html_text, f"Missing {required} in /desk/ipad2 HTML"
     assert "POST_SEND_MAX_MS" not in html_text
+    assert "M20 11a8 8 0 1 0 2 5.3" not in html_text
+    assert "rbtn-sub" not in html_text
     assert ">标注<" not in html_text
     assert "拍照标注" not in html_text
     assert "旋转会清笔迹" in html_text
@@ -1841,6 +2104,11 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
     assert ".hide-narrow" not in html_text
     assert ".msg.sys" not in html_text
     assert 'id="latestBtn"' not in html_text
+    assert 'id="floatRestore"' not in html_text
+    assert 'id="floatRefreshBtn"' not in html_text
+    assert 'id="floatTopJumpBtn"' not in html_text
+    assert 'id="floatLastAiBtn"' not in html_text
+    assert 'id="floatBotBtn"' not in html_text
     assert 'id="floatBotJumpBtn"' not in html_text
 
     # Strict ES5 checks on raw ipad2.js and all rendered <script> blocks

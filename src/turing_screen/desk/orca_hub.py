@@ -424,6 +424,12 @@ class DeskOrcaHub:
     """On-demand Orca conversation manager synced with Local Suggest."""
 
     _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{6,80}$")
+    _AGENT_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+    _SKILL_NATIVE_PREFIX: dict[str, str] = {
+        "antigravity": "/",
+        "codex": "$",
+        "pi": "/skill:",
+    }
     _AGENT_BADGES: dict[str, str] = {
         "antigravity": "AGY",
         "codex": "Codex",
@@ -689,6 +695,52 @@ class DeskOrcaHub:
             "effort_label": cls._EFFORT_LABELS.get(effort, effort),
         }
 
+    def _batch_read_sqlite_context_percents(self, session_ids: list[str]) -> dict[str, float]:
+        clean_ids = [sid for sid in session_ids if sid]
+        db_path = self._domain_db_path
+        if not clean_ids or not db_path or not db_path.is_file():
+            return {}
+        out: dict[str, float] = {}
+        con: sqlite3.Connection | None = None
+        try:
+            db_uri = f"file:{quote(str(db_path))}?mode=ro"
+            con = sqlite3.connect(db_uri, uri=True, timeout=1.0)
+            placeholders = ",".join("?" for _ in clean_ids)
+            head_rows = con.execute(
+                f"SELECT session_id, epoch FROM journal_chat_state "
+                f"WHERE session_id IN ({placeholders}) AND epoch IS NOT NULL",
+                clean_ids,
+            ).fetchall()
+            for sid, epoch in head_rows:
+                if not sid or not epoch:
+                    continue
+                cw_row = con.execute(
+                    "SELECT payload_json FROM journal_items "
+                    "WHERE session_id = ? AND epoch = ? AND hidden = 0 AND context_window = 1 "
+                    "ORDER BY sequence DESC, sequence_index DESC, ordinal DESC LIMIT 1",
+                    (str(sid), str(epoch)),
+                ).fetchone()
+                if not cw_row or not cw_row[0]:
+                    continue
+                try:
+                    cw_payload = json.loads(cw_row[0])
+                except json.JSONDecodeError:
+                    continue
+                body = cw_payload.get("body") if isinstance(cw_payload, dict) else {}
+                if isinstance(body, dict):
+                    pct = self._extract_context_percent_from_usage(body.get("contextUsage"))
+                    if pct is not None:
+                        out[str(sid)] = pct
+        except Exception:
+            return {}
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+        return out
+
     def list_conversations(
         self,
         *,
@@ -728,6 +780,7 @@ class DeskOrcaHub:
             opts_map = self._session_options_fn(sids) or {}
         except Exception:
             opts_map = {}
+        ctx_map = self._batch_read_sqlite_context_percents(sids)
         catalog = self._get_model_catalog()
 
         items: list[dict[str, Any]] = []
@@ -765,6 +818,9 @@ class DeskOrcaHub:
                     "id": sid,
                     "kind": str(item.get("kind") or "chat"),
                     "agent": self._AGENT_BADGES.get(agent_raw.lower(), agent_raw or "Agent"),
+                    "agent_id": agent_raw.lower(),
+                    "worktree_id": str(item.get("worktreeId") or "").strip(),
+                    "context_percent": ctx_map.get(sid),
                     "state": st_norm,
                     "state_label": st_label,
                     "workspace": workspace or title,
@@ -879,6 +935,216 @@ class DeskOrcaHub:
                 return code, res
         return self.send_conversation_reply(clean_id, "/compact")
 
+    def clear_conversation(self, session_id: str) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        if self.cfg.orca_suggest_enabled:
+            snap = self.suggest.snapshot()
+            if str(snap.get("activeSessionId") or "") != clean_id:
+                sel_code, sel_res = self.suggest.select_session(clean_id)
+                if sel_code == 200 and isinstance(sel_res.get("state"), dict):
+                    snap = sel_res["state"]
+            if snap.get("available") and str(snap.get("activeSessionId") or "") == clean_id:
+                code, res = self.suggest.trigger_context_action("/clear")
+                if res.get("ok"):
+                    with self._conv_lock:
+                        self._conv_cache_ts = 0.0
+                    return code, res
+        return self.send_conversation_reply(clean_id, "/clear")
+
+    @classmethod
+    def _normalize_worktree_selector(cls, raw: str) -> str:
+        wt = str(raw or "").strip()
+        if not wt:
+            return ""
+        if wt.startswith(("id:", "folder:", "path:", "identity:", "branch:", "name:")):
+            return wt
+        if "::" in wt:
+            return f"id:{wt}"
+        if os.path.isabs(wt):
+            return f"path:{wt}"
+        return wt
+
+    @classmethod
+    def _extract_launched_session_id(cls, result: Any) -> str:
+        candidates: list[dict[str, Any]] = []
+        if isinstance(result, dict):
+            candidates.append(result)
+            for key in ("session", "agent", "chat", "receipt", "outcome", "data"):
+                nested = result.get(key)
+                if isinstance(nested, dict):
+                    candidates.append(nested)
+            places = result.get("places")
+            if isinstance(places, list) and places and isinstance(places[0], dict):
+                candidates.append(places[0])
+        for obj in candidates:
+            for key in ("orcaSessionId", "sessionId", "session_id"):
+                raw_sid = obj.get(key)
+                if raw_sid is None:
+                    continue
+                cleaned = cls._clean_session_id(str(raw_sid))
+                if cls._SESSION_ID_RE.fullmatch(cleaned):
+                    return cleaned
+        return ""
+
+    @classmethod
+    def _build_skill_prompt(cls, agent_id: str, skill: str, scope: str = "") -> str:
+        clean_agent = str(agent_id or "").strip().lower()
+        clean_skill = str(skill or "").strip()
+        clean_scope = " ".join(str(scope or "").strip().split())[:500]
+        prefix = cls._SKILL_NATIVE_PREFIX.get(clean_agent)
+        if prefix:
+            cmd = f"{prefix}{clean_skill}"
+            return f"{cmd} {clean_scope}" if clean_scope else cmd
+        if clean_skill == "tidy":
+            return "请使用 tidy 技能，对当前未提交改动做一次轻重整。"
+        base = "请使用 deep-review 技能，先执行第一阶段只读审计并输出编号重构清单。"
+        return f"{base}审查范围：{clean_scope}" if clean_scope else base
+
+    def _resolve_session_source(
+        self,
+        clean_id: str,
+        *,
+        need_worktree: bool,
+        need_agent: bool,
+    ) -> tuple[str, str, str]:
+        source_worktree = ""
+        source_agent = ""
+        source_workspace = ""
+
+        with self._conv_lock:
+            for item in self._conv_cache:
+                if item.get("id") == clean_id:
+                    source_worktree = str(item.get("worktree_id") or "").strip()
+                    source_agent = str(item.get("agent_id") or "").strip().lower()
+                    source_workspace = str(item.get("workspace") or "").strip()
+                    break
+
+        if (need_worktree and not source_worktree) or (need_agent and not source_agent):
+            ok_show, show_res, _show_err = self._run_orca_json(
+                ["agent", "show", f"orca_session_id:{clean_id}", "--environment", "local", "--json"],
+                timeout_sec=6.0,
+            )
+            if ok_show and isinstance(show_res, dict):
+                places = show_res.get("places")
+                info = places[0] if (isinstance(places, list) and places and isinstance(places[0], dict)) else show_res
+                if not source_worktree:
+                    source_worktree = str(info.get("worktreeId") or show_res.get("worktreeId") or "").strip()
+                if not source_agent:
+                    source_agent = str(info.get("agent") or show_res.get("agent") or "").strip().lower()
+                if not source_workspace:
+                    source_workspace = str(info.get("workspace") or show_res.get("workspace") or "").strip()
+
+        if ((need_worktree and not source_worktree) or (need_agent and not source_agent)) and self._domain_db_path and self._domain_db_path.is_file():
+            con: sqlite3.Connection | None = None
+            try:
+                db_uri = f"file:{quote(str(self._domain_db_path))}?mode=ro"
+                con = sqlite3.connect(db_uri, uri=True, timeout=1.0)
+                rec_row = con.execute(
+                    "SELECT record_json FROM agent_session_records WHERE session_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                if rec_row and rec_row[0]:
+                    rec = json.loads(rec_row[0])
+                    if isinstance(rec, dict):
+                        launch_dir = str(rec.get("launchDirectory") or "").strip().rstrip("/\\")
+                        if not source_worktree and launch_dir:
+                            source_worktree = launch_dir
+                        if not source_workspace and launch_dir:
+                            source_workspace = os.path.basename(launch_dir)
+                        if not source_agent:
+                            source_agent = str(rec.get("provider") or "").strip().lower()
+            except Exception:
+                pass
+            finally:
+                if con is not None:
+                    try:
+                        con.close()
+                    except Exception:
+                        pass
+
+        return source_worktree, source_agent, source_workspace
+
+    def trigger_tidy(self, session_id: str) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        _wt, source_agent, _ws = self._resolve_session_source(
+            clean_id,
+            need_worktree=False,
+            need_agent=True,
+        )
+        prompt = self._build_skill_prompt(source_agent, "tidy")
+        code, res = self.send_conversation_reply(clean_id, prompt)
+        payload = dict(res)
+        payload["agent"] = source_agent
+        payload["prompt"] = prompt
+        return code, payload
+
+    def launch_deep_review(
+        self,
+        session_id: str,
+        *,
+        agent: str = "",
+        scope: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        clean_id = self._clean_session_id(session_id)
+        if not self._SESSION_ID_RE.fullmatch(clean_id):
+            return 400, {"ok": False, "error": "Invalid session_id"}
+        req_agent = str(agent or "").strip().lower()
+        if req_agent and not self._AGENT_ID_RE.fullmatch(req_agent):
+            return 400, {"ok": False, "error": "Invalid agent"}
+
+        source_worktree, source_agent, source_workspace = self._resolve_session_source(
+            clean_id,
+            need_worktree=True,
+            need_agent=not req_agent,
+        )
+
+        selector = self._normalize_worktree_selector(source_worktree)
+        if not selector:
+            return 400, {"ok": False, "error": "无法确定当前会话所属工作区"}
+
+        chosen_agent = req_agent or source_agent
+        if not chosen_agent or not self._AGENT_ID_RE.fullmatch(chosen_agent):
+            return 400, {"ok": False, "error": "无法确定审查引擎"}
+
+        prompt = self._build_skill_prompt(chosen_agent, "deep-review", scope)
+        ok_launch, launch_res, launch_err = self._run_orca_json(
+            [
+                "agent",
+                "launch",
+                "--agent",
+                chosen_agent,
+                "--worktree",
+                selector,
+                "--surface",
+                "chat",
+                "--prompt",
+                prompt,
+                "--environment",
+                "local",
+                "--json",
+            ],
+            timeout_sec=20.0,
+        )
+        if not ok_launch:
+            return 503, {"ok": False, "error": launch_err or "启动深度审查会话失败"}
+
+        new_sid = self._extract_launched_session_id(launch_res)
+        with self._conv_lock:
+            self._conv_cache_ts = 0.0
+        return 200, {
+            "ok": True,
+            "new_session_id": new_sid,
+            "agent": chosen_agent,
+            "agent_label": self._AGENT_BADGES.get(chosen_agent, chosen_agent),
+            "workspace": source_workspace,
+            "worktree": selector,
+            "prompt": prompt,
+        }
+
     def send_conversation_reply(self, session_id: str, text: str) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
@@ -983,6 +1249,7 @@ class DeskOrcaHub:
         limit: int = 100,
         before: str | None = None,
         if_key: str | None = None,
+        list_ts: int | None = None,
     ) -> dict[str, Any] | None:
         db_path = self._domain_db_path
         if not db_path or not db_path.is_file():
@@ -1027,12 +1294,32 @@ class DeskOrcaHub:
             else:
                 tip_sig = "empty"
             sync_key = f"{epoch}|{tip_sig}|{1 if is_working else 0}"
+            global_activity_at = 0
+            other_updated_ids: list[str] = []
+            try:
+                g_row = con.execute("SELECT MAX(last_activity_at) FROM journal_chat_state").fetchone()
+                if g_row and g_row[0]:
+                    global_activity_at = int(g_row[0])
+                if list_ts is not None and int(list_ts) > 0:
+                    upd_rows = con.execute(
+                        "SELECT session_id FROM journal_chat_state "
+                        "WHERE session_id != ? AND last_activity_at > ? "
+                        "ORDER BY last_activity_at DESC LIMIT 20",
+                        (session_id, int(list_ts)),
+                    ).fetchall()
+                    other_updated_ids = [str(r[0]) for r in upd_rows if r and r[0]]
+            except sqlite3.OperationalError:
+                global_activity_at = 0
+                other_updated_ids = []
             if cursor_vals is None and if_key and if_key.strip() == sync_key:
                 return {
                     "id": session_id,
                     "unchanged": True,
                     "sync_key": sync_key,
                     "is_working": is_working,
+                    "global_activity_at": global_activity_at,
+                    "other_updated_count": len(other_updated_ids),
+                    "other_updated_ids": other_updated_ids,
                     "source": "sqlite",
                 }
 
@@ -1158,6 +1445,9 @@ class DeskOrcaHub:
                 "unchanged": False,
                 "sync_key": sync_key,
                 "is_working": is_working,
+                "global_activity_at": global_activity_at,
+                "other_updated_count": len(other_updated_ids),
+                "other_updated_ids": other_updated_ids,
                 "messages": messages,
                 "source": "sqlite",
             }
@@ -1178,6 +1468,7 @@ class DeskOrcaHub:
         limit: int = 100,
         before: str | None = None,
         if_key: str | None = None,
+        list_ts: int | None = None,
     ) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
@@ -1192,7 +1483,13 @@ class DeskOrcaHub:
                 return snap.get("contextPercent")
             return None
 
-        sql_res = self._read_sqlite_conversation(clean_id, limit=clamped, before=before, if_key=if_key)
+        sql_res = self._read_sqlite_conversation(
+            clean_id,
+            limit=clamped,
+            before=before,
+            if_key=if_key,
+            list_ts=list_ts,
+        )
         if sql_res is not None:
             if sql_res.get("unchanged"):
                 return 200, {"ok": True, **sql_res}
@@ -1239,6 +1536,9 @@ class DeskOrcaHub:
                 "unchanged": True,
                 "sync_key": sync_key,
                 "is_working": is_working,
+                "global_activity_at": 0,
+                "other_updated_count": 0,
+                "other_updated_ids": [],
                 "source": "cli_fallback",
             }
         ctx_pct = _fallback_suggest_ctx_pct()
@@ -1261,6 +1561,9 @@ class DeskOrcaHub:
             "unchanged": False,
             "sync_key": sync_key,
             "is_working": is_working,
+            "global_activity_at": 0,
+            "other_updated_count": 0,
+            "other_updated_ids": [],
             "messages": fb_msgs,
             "source": "cli_fallback",
         }

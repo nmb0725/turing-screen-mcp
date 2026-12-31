@@ -12,6 +12,8 @@
   var AUTO_SYNC_IDLE_MS = 8000;
   var AUTO_SYNC_ERR_MS = 20000;
   var MIC_POLL_MS = 450;
+  var THEME_MOON_PATH = "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z";
+  var THEME_SUN_PATH = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4";
   var DEFAULT_PLACEHOLDER = "输入回复，或点 + 添加图片…";
 
   var State = {
@@ -23,6 +25,7 @@
     fontIdx: 1,
     dark: false,
     railOpen: true,
+    rightRailOpen: true,
     topCollapsed: false,
     messages: [],
     nextBefore: "",
@@ -33,6 +36,15 @@
     loadedEarlier: false,
     autoSyncTimer: null,
     autoSyncInFlight: false,
+    hasUnreadInCurrent: false,
+    listSeenTs: 0,
+    globalActivityAt: 0,
+    lastConvsRefreshTs: 0,
+    otherUpdatedCount: 0,
+    updatedConvMap: {},
+    lastSyncTimeLabel: "",
+    syncErr: false,
+    isWorkingNow: false,
     sqliteCtxPct: null,
     suggestCtxPct: null,
     suggestCtxAction: null,
@@ -43,6 +55,16 @@
     suggestSyncGen: 0,
     compactArmed: false,
     compactBusy: false,
+    compactArmTimer: null,
+    clearArmed: false,
+    clearBusy: false,
+    clearArmTimer: null,
+    tidyArmed: false,
+    tidyBusy: false,
+    tidyArmTimer: null,
+    drOpen: false,
+    drBusy: false,
+    drAgent: "",
     micJobId: "",
     micPhase: "idle",
     micSec: 0,
@@ -55,8 +77,6 @@
     postWatchMuted: false,
     showBotBtn: false,
     statusTimer: null,
-    floatRefreshTimer: null,
-    compactArmTimer: null,
     mkOpen: false,
     mkImg: null,
     mkRotation: 0,
@@ -84,6 +104,13 @@
       .replace(/"/g, "&quot;");
   }
 
+  function nowHHMM() {
+    var d = new Date();
+    var h = d.getHours();
+    var m = d.getMinutes();
+    return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m;
+  }
+
   function isPageHidden() {
     return !!(document.hidden || document.webkitHidden);
   }
@@ -108,6 +135,7 @@
       }
       if (typeof p.dark === "boolean") State.dark = p.dark;
       if (typeof p.railOpen === "boolean") State.railOpen = p.railOpen;
+      if (typeof p.rightRailOpen === "boolean") State.rightRailOpen = p.rightRailOpen;
       if (typeof p.topCollapsed === "boolean") State.topCollapsed = p.topCollapsed;
     } catch (e) {}
   }
@@ -119,6 +147,7 @@
         fontIdx: State.fontIdx,
         dark: State.dark,
         railOpen: State.railOpen,
+        rightRailOpen: State.rightRailOpen,
         topCollapsed: State.topCollapsed
       }));
     } catch (e) {}
@@ -193,7 +222,10 @@
 
   function applyTheme() {
     syncBodyClass();
-    byId("themeBtn").textContent = State.dark ? "浅色" : "暗色";
+    var iconPath = byId("themeIconPath");
+    var tBtn = byId("themeBtn");
+    if (iconPath) iconPath.setAttribute("d", State.dark ? THEME_SUN_PATH : THEME_MOON_PATH);
+    if (tBtn) tBtn.title = State.dark ? "切换浅色" : "切换暗色";
   }
 
   function applyFont() {
@@ -203,18 +235,95 @@
     byId("fontIncBtn").disabled = State.fontIdx >= FONT_STEPS.length - 1;
   }
 
+  function renderLeftBadge() {
+    var badge = byId("leftRailBadge");
+    if (!badge) return;
+    if (!State.railOpen && State.otherUpdatedCount > 0) {
+      badge.textContent = State.otherUpdatedCount > 9 ? "9+" : String(State.otherUpdatedCount);
+      badge.className = "hbadge show";
+    } else {
+      badge.className = "hbadge";
+    }
+  }
+
+  function renderBotControls() {
+    var botBtn = byId("botBtn");
+    var rightBadge = byId("rightRailBadge");
+    if (botBtn) {
+      if (State.hasUnreadInCurrent) {
+        botBtn.className = "rbtn bot-new";
+        botBtn.title = "有新回复，一键到底";
+      } else if (State.showBotBtn) {
+        botBtn.className = "rbtn";
+        botBtn.title = "一键到底";
+      } else {
+        botBtn.className = "rbtn bot-dim";
+        botBtn.title = "已在底部";
+      }
+    }
+    if (rightBadge) {
+      rightBadge.className = (!State.rightRailOpen && State.hasUnreadInCurrent)
+        ? "hbadge dot-only show"
+        : "hbadge dot-only";
+    }
+  }
+
+  function renderStreamFoot() {
+    var el = byId("streamFoot");
+    if (!el) return;
+    if (!ORCA_ENABLED || !State.activeConvId || !State.messages.length) {
+      el.className = "stream-foot";
+      return;
+    }
+    var ts = State.lastSyncTimeLabel || nowHHMM();
+    if (State.syncErr) {
+      el.className = "stream-foot show err";
+      el.innerHTML = '<span><span class="foot-dot"></span>同步连接中断，20 秒后自动重试</span><span>' + escHtml(ts) + '</span>';
+    } else if (State.isWorkingNow) {
+      el.className = "stream-foot show live";
+      el.innerHTML = '<span><span class="foot-dot"></span>AI 正在运行 · 每 3 秒自动同步（无需手动刷新）</span><span>' + escHtml(ts) + '</span>';
+    } else if (State.otherUpdatedCount > 0) {
+      el.className = "stream-foot show other";
+      el.innerHTML = '<span><span class="foot-dot"></span>另有 ' + State.otherUpdatedCount + ' 个会话有新消息 · 点左侧耳标查看</span><span>' + escHtml(ts) + '</span>';
+    } else {
+      el.className = "stream-foot show";
+      el.innerHTML = '<span><span class="foot-dot"></span>已同步 ' + escHtml(ts) + ' · 无需手动下拉刷新</span><span>8 秒静音检测</span>';
+    }
+  }
+
   function applyRail() {
-    var toggleBtn = byId("railToggleBtn");
+    var handle = byId("leftRailHandle");
     byId("rail").className = "rail" + (State.railOpen ? "" : " collapsed");
     byId("railMask").className = "rail-mask" + (State.railOpen ? " show" : "");
-    toggleBtn.className = "btn" + (State.railOpen ? " on" : "");
-    toggleBtn.textContent = State.railOpen ? "☰ 收起栏" : "☰ 侧栏";
+    if (handle) handle.className = "edge-handle left" + (State.railOpen ? "" : " closed");
+    renderLeftBadge();
+  }
+
+  function applyRightRail() {
+    var handle = byId("rightRailHandle");
+    byId("rightRail").className = "right-rail" + (State.rightRailOpen ? "" : " collapsed");
+    if (handle) handle.className = "edge-handle right" + (State.rightRailOpen ? "" : " closed");
+    renderBotControls();
   }
 
   function setRailOpen(open) {
     State.railOpen = !!open;
     savePrefs();
     applyRail();
+    if (State.railOpen && State.otherUpdatedCount > 0) {
+      loadConvs(true);
+      State.listSeenTs = Math.max(State.listSeenTs, State.globalActivityAt);
+      State.lastConvsRefreshTs = State.globalActivityAt;
+      State.otherUpdatedCount = 0;
+      renderLeftBadge();
+      renderStreamFoot();
+    }
+  }
+
+  function setRightRailOpen(open) {
+    State.rightRailOpen = !!open;
+    savePrefs();
+    applyRightRail();
   }
 
   function setTopCollapsed(collapsed) {
@@ -241,51 +350,112 @@
     return null;
   }
 
-  function renderCompactBtn() {
-    var btn = byId("compactBtn");
-    if (!btn) return;
-    if (State.compactBusy) {
-      btn.disabled = true;
-      btn.textContent = "压缩中…";
-      btn.className = "compact-btn";
-      return;
-    }
-    btn.disabled = !State.activeConvId;
-    var pct = effectiveCtxPct();
-    var high = (pct !== null && pct >= 65);
-    var label = (State.suggestCtxAction && State.suggestCtxAction.label) ? State.suggestCtxAction.label : "压缩";
-    var confirmLabel = (State.suggestCtxAction && State.suggestCtxAction.confirmLabel) ? State.suggestCtxAction.confirmLabel : "确认压缩?";
-    if (State.compactArmed) {
-      btn.textContent = confirmLabel;
-      btn.className = "compact-btn armed";
-    } else {
-      btn.textContent = high ? (label + "!") : label;
-      btn.className = high ? "compact-btn warn" : "compact-btn";
-    }
-  }
-
   function resetCompactArm() {
     State.compactArmed = false;
     if (State.compactArmTimer) {
       clearTimeout(State.compactArmTimer);
       State.compactArmTimer = null;
     }
-    renderCompactBtn();
+    renderActionButtons();
+  }
+
+  function renderActionButtons() {
+    var compactBtn = byId("compactBtn");
+    if (compactBtn) {
+      if (State.compactBusy) {
+        compactBtn.disabled = true;
+        compactBtn.textContent = "压缩中…";
+        compactBtn.className = "compact-btn";
+      } else {
+        compactBtn.disabled = !State.activeConvId;
+        var pct = effectiveCtxPct();
+        var high = (pct !== null && pct >= 65);
+        var label = (State.suggestCtxAction && State.suggestCtxAction.label) ? State.suggestCtxAction.label : "压缩";
+        var confirmLabel = (State.suggestCtxAction && State.suggestCtxAction.confirmLabel) ? State.suggestCtxAction.confirmLabel : "确认压缩?";
+        if (State.compactArmed) {
+          compactBtn.textContent = confirmLabel;
+          compactBtn.className = "compact-btn armed";
+        } else {
+          compactBtn.textContent = high ? (label + "!") : label;
+          compactBtn.className = high ? "compact-btn warn" : "compact-btn";
+        }
+      }
+    }
+    var clearBtn = byId("clearBtn");
+    if (clearBtn) {
+      if (State.clearBusy) {
+        clearBtn.disabled = true;
+        clearBtn.textContent = "清空中…";
+        clearBtn.className = "clear-btn";
+      } else {
+        clearBtn.disabled = !State.activeConvId;
+        clearBtn.textContent = State.clearArmed ? "确认清空?" : "清空";
+        clearBtn.className = State.clearArmed ? "clear-btn armed" : "clear-btn";
+      }
+    }
+    var tidyBtn = byId("tidyBtn");
+    if (tidyBtn) {
+      if (State.tidyBusy) {
+        tidyBtn.disabled = true;
+        tidyBtn.textContent = "…";
+        tidyBtn.className = "rbtn skill";
+      } else {
+        tidyBtn.disabled = !State.activeConvId || State.drBusy;
+        tidyBtn.textContent = State.tidyArmed ? "确认" : "TD";
+        tidyBtn.className = State.tidyArmed ? "rbtn skill armed" : "rbtn skill";
+      }
+    }
+    var drBtn = byId("deepReviewBtn");
+    if (drBtn) {
+      drBtn.disabled = !State.activeConvId || State.drBusy;
+      drBtn.textContent = State.drBusy ? "…" : "DR";
+    }
+  }
+
+  function resetClearArm() {
+    State.clearArmed = false;
+    if (State.clearArmTimer) {
+      clearTimeout(State.clearArmTimer);
+      State.clearArmTimer = null;
+    }
+    renderActionButtons();
+  }
+
+  function resetTidyArm(clearStrip) {
+    var wasArmed = State.tidyArmed;
+    State.tidyArmed = false;
+    if (State.tidyArmTimer) {
+      clearTimeout(State.tidyArmTimer);
+      State.tidyArmTimer = null;
+    }
+    renderActionButtons();
+    if (clearStrip && wasArmed) {
+      setStrip("idle", "");
+    }
+  }
+
+  function resetAllActionArms() {
+    resetCompactArm();
+    resetClearArm();
+    resetTidyArm(true);
   }
 
   function renderInfoBar() {
     var m = State.activeMeta;
-    var floatCtx = byId("floatCtxTag");
+    var pullTab = byId("topExpandBtn");
     if (!m) {
       byId("topTitle").textContent = ORCA_ENABLED ? "选择左侧会话" : "Orca 远程插件未启用";
       setTag("tagEngine", "", "engine");
       setTag("tagModel", "", "model");
       setTag("tagEffort", "", "effort");
       setTag("tagCtx", "", "ctx-ok");
-      if (floatCtx) floatCtx.style.display = "none";
+      if (pullTab) {
+        pullTab.textContent = "▼";
+        pullTab.className = "top-pull-tab ctx-ok";
+      }
       byId("msgCountTxt").textContent = "0 条";
       byId("earlierBtn").style.display = "none";
-      renderCompactBtn();
+      renderActionButtons();
       return;
     }
     var titleText = (m.workspace && m.title && m.workspace !== m.title)
@@ -293,24 +463,26 @@
       : (m.title || m.workspace || m.id);
     byId("topTitle").textContent = titleText;
     setTag("tagEngine", m.agent || "", "engine");
-    setTag("tagModel", m.model_label ? ("模型 " + m.model_label) : "", "model");
-    setTag("tagEffort", m.effort_label ? ("深度 " + m.effort_label) : "", "effort");
+    setTag("tagModel", m.model_label || "", "model");
+    setTag("tagEffort", m.effort_label || "", "effort");
     var pct = effectiveCtxPct();
     if (pct !== null) {
       var ctxCls = pct >= 65 ? "ctx-warn" : "ctx-ok";
       setTag("tagCtx", "上下文 " + pct + "%", ctxCls);
-      if (floatCtx) {
-        floatCtx.textContent = "上下文 " + pct + "%";
-        floatCtx.className = "tag float-ctx " + ctxCls;
-        floatCtx.style.display = "inline-block";
+      if (pullTab) {
+        pullTab.textContent = "▼ " + pct + "%";
+        pullTab.className = "top-pull-tab " + ctxCls;
       }
     } else {
       setTag("tagCtx", "", "ctx-ok");
-      if (floatCtx) floatCtx.style.display = "none";
+      if (pullTab) {
+        pullTab.textContent = "▼";
+        pullTab.className = "top-pull-tab ctx-ok";
+      }
     }
     byId("msgCountTxt").textContent = (State.totalMessages || State.messages.length) + " 条";
     byId("earlierBtn").style.display = State.hasMore ? "inline-block" : "none";
-    renderCompactBtn();
+    renderActionButtons();
   }
 
   function findConv(sid) {
@@ -354,9 +526,25 @@
     var parts = [];
     for (i = 0; i < filtered.length; i++) {
       var item = filtered[i];
+      var isUpdated = !!State.updatedConvMap[item.id] && item.id !== State.activeConvId;
       var dotCls = "dot" + (item.state === "waiting" ? " waiting" : (item.state === "working" ? " working" : ""));
-      var actCls = item.id === State.activeConvId ? " active" : "";
+      var actCls = (item.id === State.activeConvId ? " active" : "") + (isUpdated ? " updated" : "");
       var eff = item.effort_label ? (" · " + escHtml(item.effort_label)) : "";
+      var ctxHtml = "";
+      if (item.context_percent !== null && item.context_percent !== undefined) {
+        var pctNum = Math.round(Number(item.context_percent));
+        if (!isNaN(pctNum)) {
+          ctxHtml = '<span class="ctx-chip' + (pctNum >= 65 ? " warn" : "") + '">' + pctNum + '%</span>';
+        }
+      }
+      var rightMeta = "";
+      if (isUpdated) {
+        rightMeta = '<span class="conv-status-pill new">新消息</span>';
+      } else if (item.state === "working") {
+        rightMeta = '<span class="conv-status-pill run">运行中</span>';
+      } else if (item.state === "waiting") {
+        rightMeta = '<span class="conv-status-pill wait">待回复</span>';
+      }
       parts.push(
         '<button type="button" class="conv-item' + actCls + '" data-sid="' + escHtml(item.id) + '">' +
           '<div class="conv-top">' +
@@ -368,8 +556,8 @@
           '</div>' +
           '<div class="conv-title">' + escHtml(item.title || item.id) + '</div>' +
           '<div class="conv-meta">' +
-            '<span>' + escHtml(item.agent || "Agent") + eff + '</span>' +
-            '<span>' + escHtml(item.state_label || "") + '</span>' +
+            '<span class="conv-meta-l">' + escHtml(item.agent || "Agent") + eff + ctxHtml + '</span>' +
+            rightMeta +
           '</div>' +
         '</button>'
       );
@@ -388,6 +576,7 @@
     var stream = byId("msgStream");
     if (!State.messages.length) {
       stream.innerHTML = '<div class="empty-note">该会话暂无纯文本对话记录</div>';
+      renderStreamFoot();
       return;
     }
     var aiName = (State.activeMeta && State.activeMeta.agent) ? State.activeMeta.agent : "Agent";
@@ -409,6 +598,7 @@
       );
     }
     stream.innerHTML = parts.join("");
+    renderStreamFoot();
   }
 
   function stopPostPoll() {
@@ -427,12 +617,16 @@
 
   function updateBotBtn() {
     var reader = byId("readerScroll");
-    var btn = byId("floatBotBtn");
-    if (!reader || !btn) return;
-    var shouldShow = !isNearBottom(reader, 90);
-    if (shouldShow === State.showBotBtn) return;
+    if (!reader) return;
+    var atBottom = isNearBottom(reader, 90);
+    var shouldShow = !atBottom;
+    var changed = (shouldShow !== State.showBotBtn);
     State.showBotBtn = shouldShow;
-    btn.className = shouldShow ? "btn float-bot-btn show" : "btn float-bot-btn";
+    if (atBottom && State.hasUnreadInCurrent) {
+      State.hasUnreadInCurrent = false;
+      changed = true;
+    }
+    if (changed) renderBotControls();
   }
 
   function scrollToTop() {
@@ -442,8 +636,10 @@
 
   function scrollToBottom() {
     var reader = byId("readerScroll");
+    State.hasUnreadInCurrent = false;
     reader.scrollTop = reader.scrollHeight;
-    updateBotBtn();
+    State.showBotBtn = false;
+    renderBotControls();
   }
 
   function scrollToLastAiStart() {
@@ -459,7 +655,7 @@
       scrollToTop();
       return;
     }
-    var offset = State.topCollapsed ? 38 : 10;
+    var offset = State.topCollapsed ? 28 : 10;
     var topPos = targetEl.getBoundingClientRect().top - reader.getBoundingClientRect().top + reader.scrollTop - offset;
     reader.scrollTop = topPos < 0 ? 0 : topPos;
     updateBotBtn();
@@ -548,13 +744,46 @@
     });
   }
 
+  function processActivitySignal(data) {
+    var gTs = Number(data.global_activity_at || 0);
+    if (gTs > 0) {
+      if (State.listSeenTs <= 0) {
+        State.listSeenTs = gTs;
+        State.lastConvsRefreshTs = gTs;
+      }
+      if (gTs > State.globalActivityAt) {
+        State.globalActivityAt = gTs;
+      }
+    }
+    var cnt = Number(data.other_updated_count || 0);
+    var ids = data.other_updated_ids || [];
+    var i;
+    if (cnt > 0) {
+      for (i = 0; i < ids.length; i++) {
+        if (ids[i] && ids[i] !== State.activeConvId) {
+          State.updatedConvMap[ids[i]] = true;
+        }
+      }
+      State.otherUpdatedCount = cnt;
+      if (State.railOpen && gTs > State.lastConvsRefreshTs) {
+        State.lastConvsRefreshTs = gTs;
+        State.listSeenTs = Math.max(State.listSeenTs, gTs);
+        State.otherUpdatedCount = 0;
+        loadConvs(true);
+      } else {
+        renderRail();
+      }
+    }
+    renderLeftBadge();
+  }
+
   function scheduleAutoSync(delayMs) {
     stopAutoSync();
     if (!ORCA_ENABLED || !State.activeConvId || State.postPollTimer) return;
     State.autoSyncTimer = setTimeout(function () {
       State.autoSyncTimer = null;
       if (!ORCA_ENABLED || !State.activeConvId || State.postPollTimer) return;
-      if (isPageHidden() || State.mkOpen || State.micPhase === "recording" || State.micPhase === "processing" || State.autoSyncInFlight) {
+      if (isPageHidden() || State.mkOpen || State.drOpen || State.micPhase === "recording" || State.micPhase === "processing" || State.autoSyncInFlight) {
         scheduleAutoSync(AUTO_SYNC_IDLE_MS);
         return;
       }
@@ -569,6 +798,8 @@
     State.postBaselineKey = baselineKey || "";
     State.postSawWorking = !!isWorkingWatch;
     State.postPollStartMs = new Date().getTime();
+    State.isWorkingNow = !!isWorkingWatch;
+    renderStreamFoot();
     function onStopClick() {
       stopPostPoll();
       State.postWatchMuted = true;
@@ -607,7 +838,8 @@
           if (!isWorkingWatch || nearBottom) {
             smartScrollAfterLoad();
           } else {
-            updateBotBtn();
+            State.hasUnreadInCurrent = true;
+            renderBotControls();
           }
           showInlineStatus("已收到回复", false);
           fetchSuggestAfterReply(sid, 0);
@@ -623,7 +855,15 @@
   function applyConvMeta(sid, data, conv) {
     State.activeMeta = metaFromConv(sid, data, conv);
     if (data.context_percent !== undefined && data.context_percent !== null) {
+      var prevRounded = (conv && conv.context_percent !== null && conv.context_percent !== undefined)
+        ? Math.round(Number(conv.context_percent))
+        : null;
+      var nextRounded = Math.round(Number(data.context_percent));
       State.sqliteCtxPct = data.context_percent;
+      if (conv) {
+        conv.context_percent = data.context_percent;
+        if (prevRounded !== nextRounded) renderRail();
+      }
     }
     State.totalMessages = data.total_messages || 0;
   }
@@ -642,6 +882,9 @@
     } else if ((isPost || isAuto) && State.syncKey) {
       url += "&if_key=" + encodeURIComponent(State.syncKey);
     }
+    if (!isEarlier && State.listSeenTs > 0) {
+      url += "&list_ts=" + encodeURIComponent(String(State.listSeenTs));
+    }
 
     var earlierBtn = byId("earlierBtn");
     if (isEarlier && earlierBtn) earlierBtn.disabled = true;
@@ -653,6 +896,8 @@
       if (sid !== State.activeConvId) return;
 
       if (err || !data || !data.ok) {
+        State.syncErr = true;
+        renderStreamFoot();
         if (isInitial || isEarlier) {
           byId("msgStream").innerHTML = '<div class="empty-note">读取失败：' + escHtml(err || (data && data.error) || "离线") + '</div>';
           showInlineStatus("读取失败", true);
@@ -665,15 +910,24 @@
         return;
       }
 
+      State.syncErr = false;
+      State.lastSyncTimeLabel = nowHHMM();
       if (data.sync_key !== undefined && data.sync_key !== null && !isEarlier) {
         State.syncKey = data.sync_key;
       }
       var workingNow = !!data.is_working;
+      State.isWorkingNow = workingNow;
       if (!workingNow) State.postWatchMuted = false;
+
+      if (!isEarlier) {
+        processActivitySignal(data);
+      }
+
       var reader = byId("readerScroll");
       var nearBottom = isNearBottom(reader, 90);
 
       if (data.unchanged) {
+        renderStreamFoot();
         if (isPost && doneCb) {
           doneCb(false, workingNow, nearBottom);
         } else if (workingNow && !State.postPollTimer && !State.postWatchMuted) {
@@ -706,7 +960,10 @@
       }
 
       if (isAuto && State.loadedEarlier && !nearBottom && incoming.length < State.messages.length) {
+        State.hasUnreadInCurrent = true;
         renderInfoBar();
+        renderBotControls();
+        renderStreamFoot();
         showInlineStatus("有新内容，点 ↻ 同步", false);
       } else {
         var changed = (newLatestKey !== prevLatestKey) || (incoming.length !== State.messages.length);
@@ -718,11 +975,15 @@
         if (isInitial || changed) {
           renderMessages();
           if (isInitial || nearBottom) {
+            State.hasUnreadInCurrent = false;
             smartScrollAfterLoad();
           } else {
-            updateBotBtn();
+            State.hasUnreadInCurrent = true;
+            renderBotControls();
             if (isAuto) showInlineStatus("有新回复", false);
           }
+        } else {
+          renderStreamFoot();
         }
       }
 
@@ -747,7 +1008,7 @@
     stopPostPoll();
     stopAutoSync();
     clearSuggestPoll();
-    resetCompactArm();
+    resetAllActionArms();
     State.activeConvId = sid;
     State.initialDetailSent = true;
     State.sqliteCtxPct = null;
@@ -762,18 +1023,26 @@
     State.syncKey = "";
     State.loadedEarlier = false;
     State.postWatchMuted = false;
+    State.hasUnreadInCurrent = false;
+    State.isWorkingNow = false;
+    State.syncErr = false;
     State.messages = [];
+    if (State.updatedConvMap[sid]) {
+      delete State.updatedConvMap[sid];
+    }
     State.activeMeta = metaFromConv(sid, null, findConv(sid));
     savePrefs();
     renderRail();
     renderInfoBar();
+    renderBotControls();
+    renderStreamFoot();
     byId("msgStream").innerHTML = '<div class="empty-note">正在读取对话…</div>';
     if (isNarrow()) setRailOpen(false);
     fetchConversation(sid, "initial", null);
     syncSuggestContext(sid);
   }
 
-  function loadConvs(force) {
+  function loadConvs(force, preserveActive) {
     if (!ORCA_ENABLED) {
       renderRail();
       renderInfoBar();
@@ -786,7 +1055,19 @@
         byId("convList").innerHTML = '<div class="rail-empty">读取失败：' + escHtml(err || "离线") + '</div>';
         return;
       }
-      State.convs = data.conversations || [];
+      var incoming = data.conversations || [];
+      if (preserveActive && State.activeConvId) {
+        var found = false;
+        var k;
+        for (k = 0; k < incoming.length; k++) {
+          if (incoming[k].id === State.activeConvId) { found = true; break; }
+        }
+        if (!found) {
+          var prev = findConv(State.activeConvId);
+          if (prev) incoming = [prev].concat(incoming);
+        }
+      }
+      State.convs = incoming;
       renderRail();
       if (!State.convs.length) {
         State.activeConvId = "";
@@ -797,11 +1078,11 @@
       }
       var cur = State.activeConvId ? findConv(State.activeConvId) : null;
       if (!cur) {
-        selectConv(State.convs[0].id);
+        if (!preserveActive) selectConv(State.convs[0].id);
       } else if (!State.initialDetailSent) {
         selectConv(State.activeConvId);
-      } else if (!State.activeMeta) {
-        State.activeMeta = metaFromConv(State.activeConvId, null, cur);
+      } else if (!State.activeMeta || (!State.activeMeta.workspace && cur.workspace)) {
+        State.activeMeta = metaFromConv(State.activeConvId, State.activeMeta, cur);
         renderInfoBar();
       }
     });
@@ -810,8 +1091,9 @@
   function handleCompact() {
     if (!State.activeConvId || State.compactBusy) return;
     if (!State.compactArmed) {
+      resetAllActionArms();
       State.compactArmed = true;
-      renderCompactBtn();
+      renderActionButtons();
       if (State.compactArmTimer) clearTimeout(State.compactArmTimer);
       State.compactArmTimer = setTimeout(resetCompactArm, 4000);
       return;
@@ -819,11 +1101,11 @@
     var sid = State.activeConvId;
     resetCompactArm();
     State.compactBusy = true;
-    renderCompactBtn();
+    renderActionButtons();
     setStrip("busy", "正在发送压缩指令…", "");
     xhrJson("POST", "/api/desk/orca/conversations/" + encodeURIComponent(sid) + "/compact", {}, 15000, function (err, status, data) {
       State.compactBusy = false;
-      renderCompactBtn();
+      renderActionButtons();
       if (err || (data && data.ok === false)) {
         setStrip("error", "压缩失败：" + (err || (data && data.error) || ""), "关闭", function () { setStrip("idle", ""); });
         return;
@@ -836,6 +1118,178 @@
           syncSuggestContext(sid);
         }
       }, 900);
+    });
+  }
+
+  function handleClear() {
+    if (!State.activeConvId || State.clearBusy) return;
+    if (!State.clearArmed) {
+      resetAllActionArms();
+      State.clearArmed = true;
+      renderActionButtons();
+      if (State.clearArmTimer) clearTimeout(State.clearArmTimer);
+      State.clearArmTimer = setTimeout(resetClearArm, 4000);
+      return;
+    }
+    var sid = State.activeConvId;
+    resetClearArm();
+    State.clearBusy = true;
+    renderActionButtons();
+    setStrip("busy", "正在清空当前会话上下文…", "");
+    xhrJson("POST", "/api/desk/orca/conversations/" + encodeURIComponent(sid) + "/clear", {}, 15000, function (err, status, data) {
+      State.clearBusy = false;
+      renderActionButtons();
+      if (err || (data && data.ok === false)) {
+        setStrip("error", "清空失败：" + (err || (data && data.error) || ""), "关闭", function () { setStrip("idle", ""); });
+        return;
+      }
+      setStrip("idle", "");
+      showInlineStatus("已清空上下文", false);
+      State.sqliteCtxPct = null;
+      State.suggestCtxPct = null;
+      State.syncKey = "";
+      renderInfoBar();
+      setTimeout(function () {
+        if (sid === State.activeConvId) {
+          fetchConversation(sid, "initial", null);
+          syncSuggestContext(sid);
+          loadConvs(true, true);
+        }
+      }, 900);
+    });
+  }
+
+  function handleTidy() {
+    if (!State.activeConvId || State.tidyBusy || State.drBusy) return;
+    if (!State.tidyArmed) {
+      resetAllActionArms();
+      State.tidyArmed = true;
+      renderActionButtons();
+      setStrip("busy", "再次点击右侧「TD」触发 tidy 轻重整当前未提交改动（4 秒自动取消）", "取消", function () {
+        resetTidyArm(true);
+      });
+      if (State.tidyArmTimer) clearTimeout(State.tidyArmTimer);
+      State.tidyArmTimer = setTimeout(function () {
+        resetTidyArm(true);
+      }, 4000);
+      return;
+    }
+    var sid = State.activeConvId;
+    var baseKey = State.latestKey;
+    resetTidyArm(false);
+    State.tidyBusy = true;
+    renderActionButtons();
+    setStrip("busy", "正在触发 tidy 轻重整…", "");
+    xhrJson("POST", "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "/tidy", {}, 15000, function (err, status, data) {
+      State.tidyBusy = false;
+      renderActionButtons();
+      if (err || (data && data.ok === false)) {
+        setStrip("error", "触发 tidy 失败：" + (err || (data && data.error) || ""), "关闭", function () { setStrip("idle", ""); });
+        return;
+      }
+      showInlineStatus("已触发 tidy", false);
+      schedulePostPoll(sid, baseKey, false);
+    });
+  }
+
+  function setDrErr(msg) {
+    var el = byId("drErrMsg");
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.className = "dr-err show";
+    } else {
+      el.textContent = "";
+      el.className = "dr-err";
+    }
+  }
+
+  function syncDrEngineBtns() {
+    var wrap = byId("drEngines");
+    if (!wrap) return;
+    var btns = wrap.querySelectorAll("[data-agent]");
+    var k;
+    for (k = 0; k < btns.length; k++) {
+      var val = btns[k].getAttribute("data-agent") || "";
+      btns[k].className = "eng-btn" + (val === State.drAgent ? " on" : "");
+    }
+  }
+
+  function openDeepReviewModal() {
+    if (!State.activeConvId || State.drBusy) return;
+    resetAllActionArms();
+    State.drOpen = true;
+    State.drAgent = "";
+    var meta = State.activeMeta;
+    var curConv = findConv(State.activeConvId);
+    var wsName = (meta && meta.workspace) || (curConv && curConv.workspace) || "当前工作区";
+    var curAgent = (meta && meta.agent) || (curConv && curConv.agent) || "当前";
+    byId("drWorkspaceTag").textContent = "目标工作区：" + wsName;
+    byId("drSameAgentBtn").textContent = "同当前 (" + curAgent + ")";
+    byId("drScopeInput").value = "";
+    setDrErr("");
+    syncDrEngineBtns();
+    byId("drOverlay").className = "dr-overlay show";
+  }
+
+  function closeDeepReviewModal() {
+    if (State.drBusy) return;
+    State.drOpen = false;
+    byId("drOverlay").className = "dr-overlay";
+    setDrErr("");
+  }
+
+  function launchDeepReview() {
+    if (!State.activeConvId || State.drBusy) return;
+    var sid = State.activeConvId;
+    var scope = trim(byId("drScopeInput").value);
+    var chosen = State.drAgent || "";
+    State.drBusy = true;
+    renderActionButtons();
+    byId("drGoBtn").disabled = true;
+    byId("drGoBtn").textContent = "启动中…";
+    byId("drCancelBtn").disabled = true;
+    byId("drCloseBtn").disabled = true;
+    setDrErr("");
+    xhrJson("POST", "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "/deep-review", {
+      agent: chosen,
+      scope: scope
+    }, 25000, function (err, status, data) {
+      State.drBusy = false;
+      byId("drGoBtn").disabled = false;
+      byId("drGoBtn").textContent = "启动新审查会话";
+      byId("drCancelBtn").disabled = false;
+      byId("drCloseBtn").disabled = false;
+      renderActionButtons();
+      if (err || !data || !data.ok) {
+        setDrErr("启动失败：" + (err || (data && data.error) || "未知错误"));
+        return;
+      }
+      State.drOpen = false;
+      byId("drOverlay").className = "dr-overlay";
+      if (data.new_session_id) {
+        if (!findConv(data.new_session_id)) {
+          State.convs = [{
+            id: data.new_session_id,
+            agent: data.agent_label || data.agent || "Agent",
+            worktree_id: data.worktree || "",
+            context_percent: null,
+            state: "working",
+            state_label: "运行中",
+            workspace: data.workspace || (State.activeMeta ? State.activeMeta.workspace : ""),
+            title: "Deep Review",
+            time_label: "刚刚"
+          }].concat(State.convs);
+        }
+        selectConv(data.new_session_id);
+        showInlineStatus("已启动审查会话", false);
+        setTimeout(function () {
+          loadConvs(true, true);
+        }, 1500);
+      } else {
+        loadConvs(true, true);
+        showInlineStatus("已发起深度审查，请查看左侧列表", false);
+      }
     });
   }
 
@@ -1214,22 +1668,73 @@
     });
   }
 
+  /* iOS 9.3.5 overscroll white-screen guard (zero extra timers or reflows) */
+  function hasClass(el, name) {
+    return !!(el && el.className && typeof el.className === "string" && (" " + el.className + " ").indexOf(" " + name + " ") !== -1);
+  }
+
+  function findScrollAncestor(node) {
+    var cur = node;
+    while (cur && cur !== document.body) {
+      if (cur.id === "readerScroll" || cur.id === "convList" || cur.id === "rightRail" || cur.id === "markupStage" || hasClass(cur, "tbl-wrap") || (cur.tagName && cur.tagName.toLowerCase() === "pre")) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function preventBounceTouchStart(el) {
+    if (!el || !el.addEventListener) return;
+    el.addEventListener("touchstart", function () {
+      var top = el.scrollTop;
+      var total = el.scrollHeight;
+      var view = el.offsetHeight;
+      if (total <= view) return;
+      if (top <= 0) {
+        el.scrollTop = 1;
+      } else if (top + view >= total) {
+        el.scrollTop = total - view - 1;
+      }
+    }, false);
+  }
+
+  function bindOverscrollGuard() {
+    preventBounceTouchStart(byId("readerScroll"));
+    preventBounceTouchStart(byId("convList"));
+    if (!document.addEventListener) return;
+    document.addEventListener("touchmove", function (ev) {
+      var e = ev || window.event;
+      if (!e || e.target === mkCanvas || (e.target && e.target.id === "drScopeInput")) return;
+      var sc = findScrollAncestor(e.target);
+      if (!sc) {
+        if (e.preventDefault) e.preventDefault();
+        return;
+      }
+      if ((sc.id === "readerScroll" || sc.id === "convList" || sc.id === "rightRail") && sc.scrollHeight <= sc.offsetHeight) {
+        if (e.preventDefault) e.preventDefault();
+      }
+    }, false);
+  }
+
   function handleRefresh() {
+    resetAllActionArms();
+    State.updatedConvMap = {};
+    State.otherUpdatedCount = 0;
+    if (State.globalActivityAt > 0) {
+      State.listSeenTs = State.globalActivityAt;
+      State.lastConvsRefreshTs = State.globalActivityAt;
+    }
+    renderLeftBadge();
     loadConvs(true);
     if (State.activeConvId) {
       State.loadedEarlier = false;
       State.postWatchMuted = false;
+      State.hasUnreadInCurrent = false;
+      renderBotControls();
       fetchConversation(State.activeConvId, "initial", null);
       syncSuggestContext(State.activeConvId);
       showInlineStatus("已刷新", false);
-    }
-    if (State.topCollapsed) {
-      var fr = byId("floatRefreshBtn");
-      if (fr) {
-        fr.textContent = "✓";
-        if (State.floatRefreshTimer) clearTimeout(State.floatRefreshTimer);
-        State.floatRefreshTimer = setTimeout(function () { fr.textContent = "↻"; }, 900);
-      }
     }
   }
 
@@ -1240,12 +1745,13 @@
   }
 
   /* Bind events */
-  byId("railToggleBtn").onclick = function () { setRailOpen(!State.railOpen); };
+  byId("leftRailHandle").onclick = function () { setRailOpen(true); };
   byId("railCollapseBtn").onclick = function () { setRailOpen(false); };
   byId("railMask").onclick = function () { setRailOpen(false); };
-  byId("floatRailBtn").onclick = function () { setRailOpen(!State.railOpen); };
+  byId("rightRailHandle").onclick = function () { setRightRailOpen(true); };
+  byId("rightRailCollapseBtn").onclick = function () { setRightRailOpen(false); };
   byId("topCollapseBtn").onclick = function () { setTopCollapsed(true); };
-  byId("floatTopBtn").onclick = function () { setTopCollapsed(false); };
+  byId("topExpandBtn").onclick = function () { setTopCollapsed(false); };
 
   var rfBtns = byId("railFilters").querySelectorAll("[data-rf]");
   var i;
@@ -1272,10 +1778,7 @@
   byId("readerScroll").onscroll = updateBotBtn;
   byId("topBtn").onclick = scrollToTop;
   byId("lastAiBtn").onclick = scrollToLastAiStart;
-  byId("floatBotBtn").onclick = scrollToBottom;
-  byId("floatRefreshBtn").onclick = handleRefresh;
-  byId("floatTopJumpBtn").onclick = scrollToTop;
-  byId("floatLastAiBtn").onclick = scrollToLastAiStart;
+  byId("botBtn").onclick = scrollToBottom;
   byId("refreshBtn").onclick = handleRefresh;
   byId("suggCycleBtn").onclick = function () {
     if (State.suggestions.length > 1) {
@@ -1287,6 +1790,31 @@
     if (State.activeConvId && State.hasMore) fetchConversation(State.activeConvId, "earlier", null);
   };
   byId("compactBtn").onclick = handleCompact;
+  byId("clearBtn").onclick = handleClear;
+  byId("tidyBtn").onclick = handleTidy;
+  byId("deepReviewBtn").onclick = openDeepReviewModal;
+  byId("drCloseBtn").onclick = closeDeepReviewModal;
+  byId("drCancelBtn").onclick = closeDeepReviewModal;
+  byId("drGoBtn").onclick = launchDeepReview;
+  byId("drOverlay").onclick = function (ev) {
+    var e = ev || window.event;
+    if (e && e.target === byId("drOverlay")) closeDeepReviewModal();
+  };
+  var drEngBtns = byId("drEngines").querySelectorAll("[data-agent]");
+  var dIdx;
+  for (dIdx = 0; dIdx < drEngBtns.length; dIdx++) {
+    drEngBtns[dIdx].onclick = function () {
+      State.drAgent = this.getAttribute("data-agent") || "";
+      syncDrEngineBtns();
+    };
+  }
+  byId("drScopeInput").onkeydown = function (ev) {
+    var e = ev || window.event;
+    if (e && (e.keyCode === 13 || e.key === "Enter")) {
+      if (e.preventDefault) e.preventDefault();
+      launchDeepReview();
+    }
+  };
 
   byId("micBtn").onclick = toggleMic;
   byId("photoBtn").onclick = openMarkup;
@@ -1361,7 +1889,9 @@
   applyTheme();
   applyFont();
   applyRail();
+  applyRightRail();
   syncReplyControls();
+  bindOverscrollGuard();
   loadConvs(false);
   if (ORCA_ENABLED && State.activeConvId) {
     State.initialDetailSent = true;

@@ -17,57 +17,39 @@ __IPAD2_CSS__
 </head>
 <body>
   <div class="app" id="appRoot">
-    <!-- Top collapsible chrome (40px topbar + 32px session info/compact bar) -->
+    <!-- Single-row 36px collapsible topbar -->
     <div class="top-chrome" id="topChrome">
       <div class="topbar">
         <div class="top-left">
-          <button type="button" class="btn on" id="railToggleBtn">☰ 收起栏</button>
           <span class="top-title" id="topTitle">Orca 阅读</span>
-        </div>
-        <div class="top-right">
           <span class="inline-status" id="inlineStatus"></span>
-          <button type="button" class="btn" id="fontDecBtn" title="减小字号">A-</button>
-          <button type="button" class="btn" id="fontIncBtn" title="增大字号">A+</button>
-          <button type="button" class="btn" id="themeBtn">暗色</button>
-          <button type="button" class="btn" id="topBtn" title="一键到顶">↑ 顶</button>
-          <button type="button" class="btn" id="lastAiBtn" title="跳到最后一条 AI 回复开头">↑ 末条</button>
-          <button type="button" class="btn" id="refreshBtn">↻ 刷新</button>
-          <button type="button" class="btn" id="topCollapseBtn" title="收起顶栏与信息条">▲ 收起</button>
-        </div>
-      </div>
-
-      <div class="infobar">
-        <div class="info-left">
           <span class="tag engine" id="tagEngine" style="display:none;"></span>
           <span class="tag model" id="tagModel" style="display:none;"></span>
           <span class="tag effort" id="tagEffort" style="display:none;"></span>
           <span class="tag ctx-ok" id="tagCtx" style="display:none;"></span>
         </div>
-        <div class="info-right">
+        <div class="top-right">
           <button type="button" class="compact-btn" id="compactBtn" disabled>压缩</button>
+          <button type="button" class="clear-btn" id="clearBtn" disabled>清空</button>
           <span class="count-txt" id="msgCountTxt">0 条</span>
-          <button type="button" class="earlier-btn" id="earlierBtn" style="display:none;">加载更早</button>
+          <button type="button" class="earlier-btn" id="earlierBtn" style="display:none;">更早</button>
+          <button type="button" class="top-collapse-btn" id="topCollapseBtn" aria-label="收起顶栏" title="收起顶栏">▲</button>
         </div>
       </div>
     </div>
 
     <!-- Main workspace -->
     <div class="workspace">
-      <div class="float-restore" id="floatRestore">
-        <span class="tag ctx-ok float-ctx" id="floatCtxTag" style="display:none;"></span>
-        <button type="button" class="btn float-btn" id="floatRefreshBtn" title="刷新">↻</button>
-        <button type="button" class="btn float-btn" id="floatTopJumpBtn" title="一键到顶">↑ 顶</button>
-        <button type="button" class="btn float-btn" id="floatLastAiBtn" title="跳到最后一条 AI 回复开头">↑ 末</button>
-        <button type="button" class="btn float-btn" id="floatRailBtn">☰ 会话</button>
-        <button type="button" class="btn float-btn" id="floatTopBtn">▼ 顶栏</button>
-      </div>
+      <!-- Ultra-compact centered floating top pull-tab (only visible when topbar collapsed) -->
+      <button type="button" class="top-pull-tab ctx-ok" id="topExpandBtn" aria-label="展开顶栏" title="展开顶栏">▼</button>
 
       <div class="rail-mask" id="railMask"></div>
 
+      <!-- Left session rail (240px landscape, overlay drawer on <=820px) -->
       <div class="rail" id="rail">
         <div class="rail-hdr">
           <span id="railTitle">最近会话 (0)</span>
-          <button type="button" class="btn rail-close-btn" id="railCollapseBtn">‹ 收起</button>
+          <button type="button" class="rail-close-btn" id="railCollapseBtn" title="收起会话栏">‹ 收起</button>
         </div>
         <div class="rail-filters" id="railFilters">
           <button type="button" class="rf-btn active" data-rf="all">全部</button>
@@ -79,19 +61,82 @@ __IPAD2_CSS__
         </div>
       </div>
 
+      <!-- Taller floating Left edge handle (18x76px, shown only when Left Rail is collapsed) -->
+      <button type="button" class="edge-handle left" id="leftRailHandle" aria-label="展开会话栏" title="展开会话栏">
+        <svg class="edge-ico" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 2l4 4-4 4"></path>
+        </svg>
+        <span class="hbadge" id="leftRailBadge"></span>
+      </button>
+
+      <!-- Reading pane (width unaffected by floating handles) -->
       <div class="reader-scroll" id="readerScroll">
         <div class="reader-inner">
           <div class="msg-stream" id="msgStream">
             <div class="empty-note">正在读取对话内容…</div>
           </div>
+          <div class="stream-foot" id="streamFoot"></div>
         </div>
       </div>
 
-      <button type="button" class="btn float-bot-btn" id="floatBotBtn" aria-label="一键到底" title="一键到底">
-        <svg class="icon-abs-16" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 5v14M6 13l6 6 6-6"></path>
+      <!-- Taller floating Right edge handle (18x76px, shown only when Right Rail is collapsed) -->
+      <button type="button" class="edge-handle right" id="rightRailHandle" aria-label="展开操作栏" title="展开操作栏">
+        <svg class="edge-ico" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2L4 6l4 4"></path>
         </svg>
+        <span class="hbadge dot-only" id="rightRailBadge"></span>
       </button>
+
+      <!-- Right action rail (50px: display / skills / nav) -->
+      <div class="right-rail" id="rightRail">
+        <div class="rr-group">
+          <button type="button" class="rbtn sm collapse-r" id="rightRailCollapseBtn" aria-label="收起操作栏" title="收起操作栏">
+            <svg class="ico-18" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h10M11 8l4 4-4 4M19 5v14"></path>
+            </svg>
+          </button>
+          <button type="button" class="rbtn sm" id="fontIncBtn" title="增大字号">A+</button>
+          <button type="button" class="rbtn sm" id="fontDecBtn" title="减小字号">A-</button>
+          <button type="button" class="rbtn sm" id="themeBtn" aria-label="切换暗色或浅色" title="切换暗色">
+            <svg class="ico-18" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path id="themeIconPath" d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path>
+            </svg>
+          </button>
+        </div>
+        <div class="rr-group rr-mid">
+          <div class="rr-sep"></div>
+          <button type="button" class="rbtn skill" id="tidyBtn" title="两步确认触发 tidy 轻重整当前改动" disabled>TD</button>
+          <button type="button" class="rbtn skill dr" id="deepReviewBtn" title="新开独立会话执行 deep-review 深度审查" disabled>DR</button>
+        </div>
+        <div class="rr-group rr-bottom">
+          <div class="rr-sep"></div>
+          <button type="button" class="rbtn" id="refreshBtn" aria-label="刷新" title="刷新">
+            <svg class="ico-20" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12a7 7 0 0 1 12-4.9"></path>
+              <path d="M17 3v4h-4"></path>
+              <path d="M19 12a7 7 0 0 1-12 4.9"></path>
+              <path d="M7 21v-4h4"></path>
+            </svg>
+          </button>
+          <button type="button" class="rbtn" id="topBtn" aria-label="一键到顶" title="一键到顶">
+            <svg class="ico-20" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 5h14M12 19V9M7 14l5-5 5 5"></path>
+            </svg>
+          </button>
+          <button type="button" class="rbtn" id="lastAiBtn" aria-label="跳到末条 AI 回复开头" title="跳到末条 AI 回复开头">
+            <svg class="ico-20" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 5h14v11h-9l-4 4v-4H5z"></path>
+              <path d="M12 13V8M9.5 10.5L12 8l2.5 2.5"></path>
+            </svg>
+          </button>
+          <button type="button" class="rbtn bot-dim" id="botBtn" aria-label="一键到底" title="一键到底">
+            <svg class="ico-20" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 19h14M12 5v10M7 10l5 5 5-5"></path>
+            </svg>
+            <span class="btn-dot"></span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- Transient flat status strip (hidden when idle) -->
@@ -138,6 +183,33 @@ __IPAD2_CSS__
       <div class="mk-foot">
         <input type="text" class="mk-caption" id="markupCaption" placeholder="附言（可选），如：红圈这里字体再大一点…">
         <button type="button" class="send-btn mk-send-btn" id="markupSendBtn" disabled>发送标注图</button>
+      </div>
+    </div>
+
+    <!-- Flat deep-review confirmation sheet (zero animation / zero shadow) -->
+    <div class="dr-overlay" id="drOverlay">
+      <div class="dr-card">
+        <div class="dr-title">
+          <span>新开独立深度审查（deep-review）</span>
+          <button type="button" class="dr-close-x" id="drCloseBtn" aria-label="关闭">×</button>
+        </div>
+        <div class="dr-ws" id="drWorkspaceTag">目标工作区：—</div>
+        <div class="dr-label">选择审查引擎（独立新会话，不污染当前上下文）</div>
+        <div class="dr-engines" id="drEngines">
+          <button type="button" class="eng-btn on" id="drSameAgentBtn" data-agent="">同当前</button>
+          <button type="button" class="eng-btn" data-agent="antigravity">Antigravity</button>
+          <button type="button" class="eng-btn" data-agent="codex">Codex</button>
+          <button type="button" class="eng-btn" data-agent="dsh">DeepSeek</button>
+          <button type="button" class="eng-btn" data-agent="pi">Pi</button>
+        </div>
+        <div class="dr-label">审查范围（可选，留空默认审当前工作区）</div>
+        <input type="text" class="dr-input" id="drScopeInput" placeholder="例如：仅审 desk/ipad2 近期改动，或留空…">
+        <div class="dr-hint">将同工作区新开独立对话触发 <code>deep-review</code>（自动适配各引擎技能语法，先只读审计并输出重构清单），并自动切过去追踪结果；原会话保留在左侧。</div>
+        <div class="dr-err" id="drErrMsg"></div>
+        <div class="dr-actions">
+          <button type="button" class="dr-btn" id="drCancelBtn">取消</button>
+          <button type="button" class="dr-btn go" id="drGoBtn">启动新审查会话</button>
+        </div>
       </div>
     </div>
   </div>

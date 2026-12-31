@@ -79,6 +79,11 @@ class DeskIpad2PhotoRequest(BaseModel):
     caption: str = Field(default="", max_length=2000)
 
 
+class DeskIpad2DeepReviewRequest(BaseModel):
+    agent: str = Field(default="", max_length=40)
+    scope: str = Field(default="", max_length=600)
+
+
 class DeskHaToggleRequest(BaseModel):
     entity_id: str = Field(..., min_length=3)
     action: Literal["toggle", "turn_on", "turn_off"] = "toggle"
@@ -467,12 +472,19 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
         code, data = await asyncio.to_thread(hub.compact_conversation, session_id)
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
+    @router.post("/api/desk/orca/conversations/{session_id}/clear")
+    async def api_desk_orca_conversation_clear(session_id: str) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.clear_conversation, session_id)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
     @router.get("/api/desk/ipad2/conversations/{session_id}")
     async def api_desk_ipad2_conversation_detail(
         session_id: str,
         limit: int = 100,
         before: str | None = None,
         if_key: str | None = None,
+        list_ts: int | None = None,
     ) -> JSONResponse:
         hub = _require_desk_orca_hub(runtime)
         code, data = await asyncio.to_thread(
@@ -481,6 +493,7 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
             limit=limit,
             before=before,
             if_key=if_key,
+            list_ts=list_ts,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
@@ -495,6 +508,26 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
             session_id,
             req.image_data_url,
             caption=req.caption,
+        )
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/ipad2/conversations/{session_id}/tidy")
+    async def api_desk_ipad2_conversation_tidy(session_id: str) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.trigger_tidy, session_id)
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/desk/ipad2/conversations/{session_id}/deep-review")
+    async def api_desk_ipad2_conversation_deep_review(
+        session_id: str,
+        req: DeskIpad2DeepReviewRequest,
+    ) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(
+            hub.launch_deep_review,
+            session_id,
+            agent=req.agent,
+            scope=req.scope,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
