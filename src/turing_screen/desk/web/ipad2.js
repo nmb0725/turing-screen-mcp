@@ -1542,7 +1542,7 @@
     } else {
       micBtn.className = "act-btn";
       micBtn.disabled = false;
-      micBtn.textContent = (State.micPhase === "review") ? "重录" : "Mac 录音";
+      micBtn.textContent = (State.micPhase === "review") ? "续录" : "Mac 录音";
     }
   }
 
@@ -1582,6 +1582,22 @@
   function clearMicTimers() {
     if (State.micPollTimer) { clearTimeout(State.micPollTimer); State.micPollTimer = null; }
     if (State.micSecTimer) { clearInterval(State.micSecTimer); State.micSecTimer = null; }
+  }
+
+  function appendMicText(inputEl, text) {
+    var prevVal = String(inputEl.value || "");
+    var hadPrev = !!trim(prevVal);
+    var restoreVal = hadPrev ? prevVal : "";
+    var sep = (hadPrev && !/\s$/.test(prevVal)) ? " " : "";
+    var added = hadPrev ? (sep + text) : text;
+    var nextVal = hadPrev ? (prevVal + added) : text;
+    inputEl.value = nextVal;
+    return {
+      restoreVal: restoreVal,
+      nextVal: nextVal,
+      added: added,
+      appended: hadPrev
+    };
   }
 
   function renderMicRecordingStrip() {
@@ -1637,14 +1653,28 @@
         State.micJobId = "";
         var text = trim(job.text || "");
         if (text) {
-          byId("replyInput").value = text;
+          var inputEl = byId("replyInput");
+          var res = appendMicText(inputEl, text);
           State.micPhase = "review";
-          setStrip("review", "已填入识别文字，请核对或编辑后再点「发送」", "清空", function () {
-            byId("replyInput").value = "";
-            State.micPhase = "idle";
-            setStrip("idle", "");
-            syncReplyControls();
-          });
+          setStrip(
+            "review",
+            res.appended
+              ? "已追加识别文字，请核对或编辑后再点「发送」"
+              : "已填入识别文字，请核对或编辑后再点「发送」",
+            "撤销本段",
+            function () {
+              var el = byId("replyInput");
+              var cur = String(el.value || "");
+              if (cur === res.nextVal) {
+                el.value = res.restoreVal;
+              } else if (res.added && cur.length >= res.added.length && cur.slice(cur.length - res.added.length) === res.added) {
+                el.value = cur.slice(0, cur.length - res.added.length);
+              }
+              State.micPhase = "idle";
+              setStrip("idle", "");
+              syncReplyControls();
+            }
+          );
         } else {
           State.micPhase = "idle";
           setStrip("error", "未识别到有效文字", "关闭", function () { setStrip("idle", ""); });

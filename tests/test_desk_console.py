@@ -1269,6 +1269,126 @@ assert.deepEqual(stops, [{job_id:"a", cancel:true}, {job_id:"b", cancel:true}]);
     subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
 
 
+def test_ipad2_mic_append_and_undo_segment():
+    node = shutil.which("node")
+    if not node:
+        return
+    js = (_WEB_DIR / "ipad2.js").read_text(encoding="utf-8")
+    sync_fn = js[js.index("  function syncReplyControls()"):js.index("  function sendTextReply()")]
+    mic = js[js.index("  function clearMicTimers()"):js.index("  /* Single-canvas")]
+    script = """
+var assert = require("node:assert/strict");
+var els = {
+  replyInput: { value: "", placeholder: "", className: "" },
+  sendBtn: { disabled: true, textContent: "" },
+  suggCycleBtn: { textContent: "", style: { display: "" } },
+  micBtn: { className: "", disabled: false, textContent: "" }
+};
+var strip = { mode: "idle", text: "", btnLabel: "", onBtn: null };
+var State = {
+  activeConvId: "conv-1",
+  suggestSessionId: "",
+  suggestions: [],
+  suggIdx: 0,
+  micGen: 0,
+  micPhase: "idle",
+  micJobId: "",
+  micSec: 0,
+  micPollTimer: null,
+  micSecTimer: null,
+  postPollTimer: null
+};
+var DEFAULT_PLACEHOLDER = "输入回复，或点 + 添加图片…";
+var AUTO_SYNC_IDLE_MS = 8000, MIC_POLL_MS = 500;
+function noop() {}
+function byId(id) { return els[id]; }
+function trim(s) { return String(s || "").replace(/^\\s+|\\s+$/g, ""); }
+function currentSuggestion() { return ""; }
+function setStrip(mode, text, btnLabel, onBtn) {
+  strip = { mode: mode, text: text || "", btnLabel: btnLabel || "", onBtn: onBtn || null };
+}
+var scheduleAutoSync = noop, stopPostPoll = noop, stopAutoSync = noop;
+var clearTimeout = noop, clearInterval = noop;
+function setTimeout() { return 1; }
+function setInterval() { return 1; }
+var nextJob = null;
+function xhrJson(method, url, payload, timeout, cb) {
+  if (method === "GET") cb(null, 200, { job: nextJob });
+}
+""" + sync_fn + mic + """
+function runDone(jobId, text) {
+  State.micJobId = jobId;
+  nextJob = { state: "done", text: text };
+  pollMicJob(jobId);
+}
+
+// 1. Empty input first dictation -> fill without leading space, 续录 + 撤销本段
+els.replyInput.value = "";
+runDone("j1", "你好世界");
+assert.equal(els.replyInput.value, "你好世界");
+assert.equal(els.micBtn.textContent, "续录");
+assert.equal(strip.mode, "review");
+assert.ok(strip.text.indexOf("已填入识别文字") >= 0);
+assert.equal(strip.btnLabel, "撤销本段");
+strip.onBtn();
+assert.equal(els.replyInput.value, "");
+assert.equal(els.micBtn.textContent, "Mac 录音");
+assert.equal(strip.mode, "idle");
+
+// 2. Existing text without trailing space -> append with single space, undo restores original
+els.replyInput.value = "帮我检查";
+runDone("j2", "提交代码");
+assert.equal(els.replyInput.value, "帮我检查 提交代码");
+assert.ok(strip.text.indexOf("已追加识别文字") >= 0);
+assert.equal(strip.btnLabel, "撤销本段");
+assert.equal(els.micBtn.textContent, "续录");
+strip.onBtn();
+assert.equal(els.replyInput.value, "帮我检查");
+assert.equal(els.micBtn.textContent, "Mac 录音");
+
+// 3. Existing text already ending with space -> no double space, undo restores trailing space
+els.replyInput.value = "帮我检查 ";
+runDone("j3", "提交代码");
+assert.equal(els.replyInput.value, "帮我检查 提交代码");
+strip.onBtn();
+assert.equal(els.replyInput.value, "帮我检查 ");
+
+// 4. Whitespace-only input -> treated as empty
+els.replyInput.value = "   ";
+runDone("j4", "第一句");
+assert.equal(els.replyInput.value, "第一句");
+assert.ok(strip.text.indexOf("已填入识别文字") >= 0);
+strip.onBtn();
+assert.equal(els.replyInput.value, "");
+
+// 5. Two consecutive dictations -> undo removes only second segment
+els.replyInput.value = "";
+runDone("j5", "第一句");
+runDone("j6", "第二句");
+assert.equal(els.replyInput.value, "第一句 第二句");
+assert.ok(strip.text.indexOf("已追加识别文字") >= 0);
+strip.onBtn();
+assert.equal(els.replyInput.value, "第一句");
+
+// 6. Manual edit before appended segment -> undo removes only trailing appended segment
+els.replyInput.value = "";
+runDone("j7", "第一句");
+runDone("j8", "第二句");
+els.replyInput.value = "改过第一句 第二句";
+strip.onBtn();
+assert.equal(els.replyInput.value, "改过第一句");
+
+// 7. Empty ASR result -> leaves existing input untouched
+els.replyInput.value = "保留这段";
+runDone("j9", "   ");
+assert.equal(els.replyInput.value, "保留这段");
+assert.equal(strip.mode, "error");
+assert.equal(strip.text, "未识别到有效文字");
+assert.equal(State.micPhase, "idle");
+"""
+    subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
+
+
 def test_desk_mic_test_page_es5_and_ios12_css(tmp_path):
     rt, *_ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True)
     client = TestClient(create_app(rt, manage_lifecycle=False))
