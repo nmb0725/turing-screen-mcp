@@ -871,7 +871,12 @@ def test_desk_html_css_js_ios12_es5_and_assets(tmp_path):
     assert 'id="modeOrcaBtn" style="display:none;"' in html
     assert 'id="haInput"' in html and 'id="haSend"' in html and 'id="haQaQ"' in html and 'id="haQaA"' in html
     assert 'id="haRoomChips"' in html and 'id="rightCamSnapBtn"' in html and 'id="openCamRightBtn"' in html
-    assert 'id="orcaCompactBtn"' in html and 'id="suggToggleBtn"' in html and 'id="orcaFontDecBtn"' in html
+    assert 'id="orcaCompactBtn"' in html and 'id="orcaClearBtn"' in html and 'id="suggToggleBtn"' in html and 'id="orcaFontDecBtn"' in html
+    assert 'id="orcaTidyBtn"' in html and 'id="orcaDrBtn"' in html and 'id="orcaHelperBtn"' in html
+    assert 'id="orcaDrModal"' in html and 'id="orcaHpModal"' in html
+    assert "/tidy" in html and "/deep-review" in html and "/helper" in html
+    assert "/api/desk/ipad2/conversations/" in html and "/api/desk/orca/conversations?limit=20" in html
+    assert "ctx-chip" in html and "conv-branch" in html
     assert "syncSuggestSession" in html and "isSuggestSynced" in html and "syncFromRooms" in html
     assert "需要维护的设备" in html and "maint-card" in html
     for required_token in (
@@ -941,6 +946,415 @@ def test_desk_html_css_js_ios12_es5_and_assets(tmp_path):
 
     rt_dis, *_ = _make_runtime(tmp_path / "dis", desk_enabled=False)
     assert TestClient(create_app(rt_dis, manage_lifecycle=False)).get("/desk").status_code == 404
+
+
+def test_desk_orca_cards_clear_and_sqlite_reader():
+    node = shutil.which("node")
+    if not node:
+        return
+    js = (_WEB_DIR / "app.js").read_text(encoding="utf-8")
+    util_src = js[js.index("  var Util = {"):js.index("  var Api = {")]
+    orca_src = js[js.index("  var OrcaView = {"):js.index("  var Poll = {")]
+    script = """
+var assert = require("node:assert/strict");
+var ORCA_ENABLED = true;
+var ORCA_FONT_STEPS = [11, 12.5, 14];
+var els = {};
+function makeEl(id) {
+  return {
+    id: id,
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    disabled: false,
+    type: "",
+    style: { display: "" },
+    children: [],
+    scrollHeight: 200,
+    scrollTop: 0,
+    clientHeight: 100,
+    appendChild: function (c) { this.children.push(c); },
+    onclick: null
+  };
+}
+[
+  "orcaCompactBtn", "orcaClearBtn", "orcaStatusTxt", "threadDot",
+  "threadName", "threadStatePill", "threadAgentPill", "threadModelPill",
+  "threadEffortPill", "threadCtxPill", "orcaTranscript", "orcaEarlierBtn",
+  "orcaConvVertical", "orcaConvCount", "orcaTopDot", "orcaTopSummary"
+].forEach(function (id) { els[id] = makeEl(id); });
+var document = {
+  getElementById: function (id) { return els[id] || null; },
+  createElement: function (tag) {
+    var el = makeEl(tag);
+    el.tagName = tag;
+    return el;
+  }
+};
+var HaView = { updateTopSummary: function () {} };
+var Poll = { conversations: function () {}, suggest: function () {} };
+var State = {
+  orcaConvs: [],
+  orcaWaitingCount: 0,
+  orcaWorkingCount: 0,
+  activeConvId: "",
+  activeConvMeta: null,
+  activeConvFilter: "all",
+  orcaMessages: [],
+  orcaHasMore: false,
+  orcaNextBefore: "",
+  orcaSyncKey: "",
+  orcaLoadedEarlier: false,
+  orcaSqliteCtxPct: null,
+  orcaDetailGen: 0,
+  lastSuggest: null,
+  suggestSyncing: false,
+  compactArmed: false,
+  compactArmTimer: null,
+  compactBusy: false,
+  clearArmed: false,
+  clearArmTimer: null,
+  clearBusy: false
+};
+var calls = [];
+var nextApiResp = null;
+var Api = {
+  json: function (method, url, payload, timeout, cb) {
+    calls.push({ method: method, url: url, payload: payload });
+    if (nextApiResp) {
+      var r = nextApiResp;
+      nextApiResp = null;
+      cb(r.err || null, r.status || 200, r.data || null);
+    }
+  }
+};
+var timerId = 0;
+function setTimeout() { return ++timerId; }
+function clearTimeout() {}
+""" + util_src + orca_src + """
+// 1. buildConvCard: branch visibility + ctx-chip thresholds
+var cMain = { id: "s1", workspace: "proj", branch: "main", title: "T1", agent: "Codex", state: "done", state_label: "已完成", context_percent: 42 };
+var cardMain = OrcaView.buildConvCard(cMain);
+assert.equal(cardMain.innerHTML.indexOf("conv-branch"), -1);
+assert.ok(cardMain.innerHTML.indexOf('<span class="ctx-chip">42%</span>') >= 0);
+
+var cMaster = { id: "s2", workspace: "proj", branch: "master", title: "T2", agent: "Pi", state: "done", state_label: "已完成", context_percent: 70 };
+var cardMaster = OrcaView.buildConvCard(cMaster);
+assert.equal(cardMaster.innerHTML.indexOf("conv-branch"), -1);
+assert.ok(cardMaster.innerHTML.indexOf('<span class="ctx-chip warn">70%</span>') >= 0);
+
+var cFeat = { id: "s3", workspace: "proj", branch: "feat/ui", title: "T3", agent: "Antigravity", state: "waiting", state_label: "待回复", context_percent: 88 };
+var cardFeat = OrcaView.buildConvCard(cFeat);
+assert.ok(cardFeat.innerHTML.indexOf('<span class="conv-branch">feat/ui</span>') >= 0);
+assert.ok(cardFeat.innerHTML.indexOf('<span class="ctx-chip danger">88%</span>') >= 0);
+
+// 2. getEffectiveCtxPct + renderHeader fallback vs synced suggest
+State.orcaConvs = [cFeat];
+State.activeConvId = "s3";
+State.activeConvMeta = cFeat;
+State.lastSuggest = null;
+State.orcaSqliteCtxPct = 66;
+assert.equal(OrcaView.getEffectiveCtxPct(), 66);
+OrcaView.renderHeader();
+assert.equal(els.threadCtxPill.textContent, "上下文 66%");
+assert.equal(els.threadCtxPill.className, "pill warn");
+assert.equal(els.threadCtxPill.style.display, "inline-block");
+
+State.lastSuggest = { available: true, activeSessionId: "other-sid", contextPercent: 12 };
+assert.equal(OrcaView.getEffectiveCtxPct(), 66);
+State.lastSuggest = { available: true, activeSessionId: "s3", contextPercent: 91 };
+assert.equal(OrcaView.getEffectiveCtxPct(), 91);
+OrcaView.renderHeader();
+assert.equal(els.threadCtxPill.textContent, "上下文 91%");
+assert.equal(els.threadCtxPill.className, "pill red");
+
+// 3. compact & clear mutually exclusive two-step arming + clear resets syncKey
+State.orcaSyncKey = "k-123";
+OrcaView.compact();
+assert.equal(State.compactArmed, true);
+assert.equal(State.clearArmed, false);
+OrcaView.clearConv();
+assert.equal(State.compactArmed, false);
+assert.equal(State.clearArmed, true);
+assert.equal(els.orcaClearBtn.textContent, "确认清空?");
+nextApiResp = { data: { ok: true, message: "ok" } };
+OrcaView.clearConv();
+assert.equal(calls[calls.length - 1].method, "POST");
+assert.equal(calls[calls.length - 1].url, "/api/desk/orca/conversations/s3/clear");
+assert.equal(State.orcaSyncKey, "");
+assert.equal(State.clearArmed, false);
+
+// 4. loadDetail initial + unchanged skip + earlier prepend preserves scroll offset
+State.orcaSqliteCtxPct = null;
+State.lastSuggest = null;
+nextApiResp = {
+  data: {
+    ok: true,
+    agent: "Antigravity",
+    sync_key: "sql-1",
+    has_more: true,
+    next_before: "1:0:10",
+    context_percent: 55,
+    messages: [
+      { id: "m2", role: "assistant", time_label: "17:40", html: "<h3>标题</h3><p>正文</p>" }
+    ]
+  }
+};
+OrcaView.loadDetail("s3", "initial");
+assert.equal(calls[calls.length - 1].url, "/api/desk/ipad2/conversations/s3?limit=50");
+assert.equal(State.orcaSyncKey, "sql-1");
+assert.equal(State.orcaSqliteCtxPct, 55);
+assert.equal(els.orcaTranscript.children.length, 2);
+assert.equal(els.orcaTranscript.children[0].className, "orca-earlier-wrap");
+assert.ok(els.orcaTranscript.children[1].innerHTML.indexOf("<h3>标题</h3>") >= 0);
+assert.ok(els.orcaTranscript.children[1].innerHTML.indexOf("msg-time") >= 0);
+assert.ok(els.orcaTranscript.children[1].innerHTML.indexOf("17:40") >= 0);
+
+var prevChildren = els.orcaTranscript.children.slice();
+nextApiResp = { data: { ok: true, unchanged: true, sync_key: "sql-1" } };
+OrcaView.loadDetail("s3", "poll");
+assert.equal(calls[calls.length - 1].url, "/api/desk/ipad2/conversations/s3?limit=50&if_key=sql-1");
+assert.equal(els.orcaTranscript.children.length, prevChildren.length);
+assert.equal(els.orcaTranscript.children[1], prevChildren[1]);
+
+els.orcaTranscript.scrollTop = 30;
+els.orcaTranscript.scrollHeight = 200;
+var origRender = OrcaView.renderMessages;
+OrcaView.renderMessages = function (name) {
+  origRender(name);
+  els.orcaTranscript.scrollHeight = 320;
+};
+nextApiResp = {
+  data: {
+    ok: true,
+    agent: "Antigravity",
+    has_more: false,
+    next_before: "",
+    messages: [
+      { id: "m1", role: "user", time_label: "17:39", html: "<p>更早</p>" }
+    ]
+  }
+};
+OrcaView.loadDetail("s3", "earlier");
+assert.equal(calls[calls.length - 1].url, "/api/desk/ipad2/conversations/s3?limit=50&before=1%3A0%3A10");
+assert.equal(State.orcaMessages.length, 2);
+assert.equal(State.orcaMessages[0].id, "m1");
+assert.equal(els.orcaTranscript.scrollTop, 150);
+assert.equal(State.orcaLoadedEarlier, true);
+assert.equal(els.orcaStatusTxt.textContent, "已加载 1 条更早消息");
+"""
+    subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
+
+
+def test_desk_orca_skills_td_dr_and_helper():
+    node = shutil.which("node")
+    if not node:
+        return
+    js = (_WEB_DIR / "app.js").read_text(encoding="utf-8")
+    util_src = js[js.index("  var Util = {"):js.index("  var Api = {")]
+    orca_src = js[js.index("  var OrcaView = {"):js.index("  var Poll = {")]
+    poll_src = js[js.index("  var Poll = {"):js.index("  var App = {")]
+    script = """
+var assert = require("node:assert/strict");
+var ORCA_ENABLED = true;
+var ORCA_FONT_STEPS = [11, 12.5, 14];
+var els = {};
+function makeEl(id) {
+  return {
+    id: id,
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    title: "",
+    disabled: false,
+    type: "",
+    style: { display: "" },
+    children: [],
+    attrs: {},
+    queryButtons: [],
+    scrollHeight: 200,
+    scrollTop: 0,
+    clientHeight: 100,
+    getAttribute: function (k) { return this.attrs[k] || ""; },
+    querySelectorAll: function () { return this.queryButtons; },
+    appendChild: function (c) { this.children.push(c); },
+    onclick: null
+  };
+}
+[
+  "orcaCompactBtn", "orcaClearBtn", "orcaTidyBtn", "orcaDrBtn", "orcaHelperBtn",
+  "orcaStatusTxt", "threadDot", "threadName", "threadStatePill", "threadAgentPill",
+  "threadModelPill", "threadEffortPill", "threadCtxPill", "orcaTranscript",
+  "orcaConvVertical", "orcaConvCount", "orcaTopDot", "orcaTopSummary",
+  "orcaDrModal", "orcaDrWsTag", "orcaDrSameAgentBtn", "orcaDrScopeInput",
+  "orcaDrErrMsg", "orcaDrGoBtn", "orcaDrCancelBtn", "orcaDrCloseBtn",
+  "orcaDrEngines", "orcaDrEfforts",
+  "orcaHpModal", "orcaHpWsTag", "orcaHpModelTag", "orcaHpRouteTag",
+  "orcaHpPrompts", "orcaHpInput", "orcaHpAutoSwitchBtn", "orcaHpErrMsg",
+  "orcaHpGoBtn", "orcaHpCancelBtn", "orcaHpCloseBtn",
+  "suggBox", "suggToggleBtn", "suggTitle", "suggList", "orcaQuickRow"
+].forEach(function (id) { els[id] = makeEl(id); });
+var drEngSame = makeEl("e0"); drEngSame.attrs["data-dr-agent"] = "";
+var drEngCodex = makeEl("e1"); drEngCodex.attrs["data-dr-agent"] = "codex";
+els.orcaDrEngines.queryButtons = [drEngSame, drEngCodex];
+var drEffDef = makeEl("f0"); drEffDef.attrs["data-dr-effort"] = "";
+var drEffHigh = makeEl("f1"); drEffHigh.attrs["data-dr-effort"] = "high";
+els.orcaDrEfforts.queryButtons = [drEffDef, drEffHigh];
+
+var document = {
+  hidden: false,
+  getElementById: function (id) { return els[id] || null; },
+  createElement: function (tag) {
+    var el = makeEl(tag);
+    el.tagName = tag;
+    return el;
+  }
+};
+var HaView = { updateTopSummary: function () {} };
+var c3 = { id: "s3", workspace: "proj", branch: "feat/ui", title: "T3", agent: "Codex", state: "waiting", state_label: "待回复", context_percent: 40 };
+var cNew = { id: "s-dr", workspace: "proj", branch: "feat/ui", title: "DR", agent: "Codex", state: "working", state_label: "运行中", context_percent: 1 };
+var State = {
+  dimmed: false,
+  activeMode: "orca",
+  orcaConvs: [c3],
+  orcaWaitingCount: 1,
+  orcaWorkingCount: 0,
+  activeConvId: "s3",
+  activeConvMeta: c3,
+  activeConvFilter: "all",
+  orcaMessages: [],
+  orcaHasMore: false,
+  orcaNextBefore: "",
+  orcaSyncKey: "k-init",
+  orcaLoadedEarlier: false,
+  orcaSqliteCtxPct: null,
+  orcaDetailGen: 0,
+  lastSuggest: null,
+  suggestSyncing: false,
+  compactArmed: false,
+  compactArmTimer: null,
+  compactBusy: false,
+  clearArmed: false,
+  clearArmTimer: null,
+  clearBusy: false,
+  tidyArmed: false,
+  tidyArmTimer: null,
+  tidyBusy: false,
+  drOpen: false,
+  drBusy: false,
+  drAgent: "",
+  drEffort: "",
+  hpOpen: false,
+  hpBusy: false,
+  hpPrompts: [],
+  hpPickedIdx: -1,
+  hpAutoSwitch: true,
+  hpLoadGen: 0,
+  lastOrcaListPollAt: 0,
+  lastOrcaDetailPollAt: 0
+};
+var calls = [];
+var respQueue = [];
+var timers = [];
+var Api = {
+  json: function (method, url, payload, timeout, cb) {
+    calls.push({ method: method, url: url, payload: payload });
+    if (respQueue.length > 0) {
+      var r = respQueue.shift();
+      cb(r.err || null, r.status || 200, r.data || null);
+    }
+  }
+};
+function setTimeout(fn, ms) { timers.push({ fn: fn, ms: ms }); return timers.length; }
+function clearTimeout() {}
+""" + util_src + orca_src + poll_src + """
+// 1. TD two-step confirm + mutually exclusive arming + POST /tidy + resets orcaSyncKey
+OrcaView.compact();
+assert.equal(State.compactArmed, true);
+OrcaView.triggerTidy();
+assert.equal(State.compactArmed, false);
+assert.equal(State.tidyArmed, true);
+assert.equal(els.orcaTidyBtn.textContent, "确认");
+respQueue.push({ data: { ok: true, message: "已触发 tidy" } });
+OrcaView.triggerTidy();
+assert.equal(calls[calls.length - 1].method, "POST");
+assert.equal(calls[calls.length - 1].url, "/api/desk/ipad2/conversations/s3/tidy");
+assert.equal(State.orcaSyncKey, "");
+assert.equal(State.tidyArmed, false);
+assert.equal(els.orcaStatusTxt.textContent, "已触发 tidy");
+
+// 2. DR modal open formatting, engine/effort submit, and switchToLaunchedConv retry-on-miss
+OrcaView.openDrModal();
+assert.equal(State.drOpen, true);
+assert.equal(els.orcaDrWsTag.textContent, "目标工作区：proj (feat/ui)");
+assert.equal(els.orcaDrSameAgentBtn.textContent, "同当前 (Codex)");
+assert.equal(els.orcaDrModal.className, "overlay sheet-modal show");
+State.drAgent = "codex";
+State.drEffort = "high";
+els.orcaDrScopeInput.value = "only desk";
+OrcaView.syncDrBtns();
+assert.equal(drEngCodex.className, "sheet-opt on");
+assert.equal(drEffHigh.className, "sheet-opt on");
+
+// Queue responses: launch -> list missing new conv -> retry list contains new conv -> detail + suggest
+respQueue.push({ data: { ok: true, new_session_id: "s-dr" } });
+respQueue.push({ data: { ok: true, conversations: [c3], waiting_count: 1, working_count: 0 } });
+timers = [];
+OrcaView.launchDr();
+assert.equal(State.drOpen, false);
+assert.equal(calls[1].url, "/api/desk/ipad2/conversations/s3/deep-review");
+assert.deepEqual(calls[1].payload, { agent: "codex", scope: "only desk", effort: "high" });
+assert.equal(calls[2].url, "/api/desk/orca/conversations?limit=20&refresh=1");
+assert.equal(timers.length, 1);
+respQueue.push({ data: { ok: true, conversations: [c3, cNew], waiting_count: 1, working_count: 1 } });
+timers[0].fn();
+assert.equal(State.activeConvId, "s-dr");
+
+// Immediate switch when already in State.orcaConvs
+State.activeConvId = "s3";
+State.activeConvMeta = c3;
+OrcaView.switchToLaunchedConv("s-dr");
+assert.equal(State.activeConvId, "s-dr");
+
+// 3. LT helper modal GET sync + auto-fill + dispatch (stay vs auto-switch)
+State.activeConvId = "s3";
+State.activeConvMeta = c3;
+calls = [];
+respQueue = [
+  { data: { ok: true, workspace: "proj", model_label: "Flash", route_label: "复用", route_mode: "suggest", quick_prompts: ["检查并 commit", "推送分支"] } }
+];
+OrcaView.openHelperModal();
+assert.equal(State.hpOpen, true);
+assert.equal(calls[0].method, "GET");
+assert.equal(calls[0].url, "/api/desk/ipad2/conversations/s3/helper");
+assert.equal(els.orcaHpModelTag.textContent, "模型：Flash");
+assert.equal(els.orcaHpRouteTag.className, "sheet-chip route-sync");
+assert.equal(els.orcaHpInput.value, "检查并 commit");
+assert.equal(els.orcaHpGoBtn.disabled, false);
+
+// Toggle auto-switch off -> dispatch stays on s3
+State.hpAutoSwitch = false;
+OrcaView.syncHpControls();
+assert.equal(els.orcaHpAutoSwitchBtn.textContent, "留在当前主对话");
+respQueue.push({ data: { ok: true, session_id: "s-lt", message: "已派发" } });
+OrcaView.dispatchHelper();
+assert.equal(calls[1].method, "POST");
+assert.equal(calls[1].url, "/api/desk/ipad2/conversations/s3/helper");
+assert.deepEqual(calls[1].payload, { text: "检查并 commit" });
+assert.equal(State.hpOpen, false);
+assert.equal(State.activeConvId, "s3");
+
+// Toggle auto-switch on -> dispatch switches to s-lt when present
+State.hpAutoSwitch = true;
+State.orcaConvs.push({ id: "s-lt", workspace: "proj", branch: "main", title: "LT", agent: "Pi", state: "working", state_label: "运行中" });
+els.orcaHpInput.value = "推送分支";
+respQueue.push({ data: { ok: true, session_id: "s-lt", message: "已派发" } });
+OrcaView.dispatchHelper();
+assert.equal(State.activeConvId, "s-lt");
+"""
+    subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
 
 
 def test_desk_api_open_access_text_assist_and_removed_routes(tmp_path):

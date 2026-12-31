@@ -192,6 +192,7 @@ __STYLE_CSS__
                 <button type="button" class="font-btn" id="orcaFontIncBtn" aria-label="放大文字" title="放大文字">A+</button>
               </span>
               <button type="button" class="mini-btn compact-btn" id="orcaCompactBtn" title="两步确认压缩当前会话上下文">压缩</button>
+              <button type="button" class="mini-btn clear-btn" id="orcaClearBtn" title="两步确认发送 /clear 清空当前会话上下文">清空</button>
               <button type="button" class="mini-btn" id="suggRefreshBtn">重测</button>
               <button type="button" class="mini-btn" id="suggToggleBtn">收起</button>
             </div>
@@ -206,6 +207,11 @@ __STYLE_CSS__
           </div>
           <div class="orca-qright">
             <span class="orca-status-txt" id="orcaStatusTxt">待命</span>
+            <span class="orca-skill-btns">
+              <button type="button" class="mini-btn skill-btn td" id="orcaTidyBtn" title="两步确认触发 tidy 轻重整当前改动" disabled>TD</button>
+              <button type="button" class="mini-btn skill-btn dr" id="orcaDrBtn" title="新开独立会话执行 deep-review 深度审查" disabled>DR</button>
+              <button type="button" class="mini-btn skill-btn lt" id="orcaHelperBtn" title="轻量助手（同步 orca-suggest 快捷指令）" disabled>LT</button>
+            </span>
           </div>
         </div>
         <div class="ctrl-row">
@@ -251,6 +257,72 @@ __STYLE_CSS__
       <div class="a2hs-url" id="a2hsUrl">当前 HTTPS 页面地址</div>
       <div class="a2hs-note">提示：添加到主屏幕后可在桌面以无地址栏全屏模式启动；局域网访问推荐优先使用上方 HTTPS 地址。</div>
       <button type="button" class="a2hs-close" id="a2hsCloseBtn">知道了</button>
+    </div>
+  </div>
+
+  <!-- Deep Review Modal -->
+  <div id="orcaDrModal" class="overlay sheet-modal" role="dialog" aria-modal="true">
+    <div class="sheet-card">
+      <div class="sheet-hdr">
+        <span>新开独立深度审查（deep-review）</span>
+        <button type="button" class="sheet-close-x" id="orcaDrCloseBtn" aria-label="关闭">×</button>
+      </div>
+      <div class="sheet-meta">
+        <span class="sheet-chip" id="orcaDrWsTag">目标工作区：—</span>
+      </div>
+      <div class="sheet-label">选择审查引擎（独立新会话，不污染当前上下文）</div>
+      <div class="sheet-chips" id="orcaDrEngines">
+        <button type="button" class="sheet-opt on" id="orcaDrSameAgentBtn" data-dr-agent="">同当前</button>
+        <button type="button" class="sheet-opt" data-dr-agent="antigravity">Antigravity</button>
+        <button type="button" class="sheet-opt" data-dr-agent="codex">Codex</button>
+        <button type="button" class="sheet-opt" data-dr-agent="dsh">DeepSeek</button>
+        <button type="button" class="sheet-opt" data-dr-agent="pi">Pi</button>
+      </div>
+      <div class="sheet-label">推理深度（默认走各引擎自身配置）</div>
+      <div class="sheet-chips" id="orcaDrEfforts">
+        <button type="button" class="sheet-opt on" data-dr-effort="">默认</button>
+        <button type="button" class="sheet-opt" data-dr-effort="low">低</button>
+        <button type="button" class="sheet-opt" data-dr-effort="medium">中</button>
+        <button type="button" class="sheet-opt" data-dr-effort="high">高</button>
+        <button type="button" class="sheet-opt" data-dr-effort="xhigh">极高</button>
+      </div>
+      <div class="sheet-label">审查范围（可选，留空默认审当前工作区）</div>
+      <input type="text" class="sheet-input" id="orcaDrScopeInput" placeholder="例如：仅审 desk/ipad2 近期改动，或留空…">
+      <div class="sheet-hint">将在同工作区新开独立对话触发 <code>deep-review</code>（自动适配各引擎技能语法，先只读审计并输出重构清单），并自动切过去追踪结果；原会话保留在左侧。</div>
+      <div class="sheet-err" id="orcaDrErrMsg"></div>
+      <div class="sheet-actions">
+        <button type="button" class="sheet-btn" id="orcaDrCancelBtn">取消</button>
+        <button type="button" class="sheet-btn go" id="orcaDrGoBtn">启动新审查会话</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lightweight Helper Modal -->
+  <div id="orcaHpModal" class="overlay sheet-modal" role="dialog" aria-modal="true">
+    <div class="sheet-card">
+      <div class="sheet-hdr">
+        <span>轻量助手（不污染主对话）</span>
+        <button type="button" class="sheet-close-x" id="orcaHpCloseBtn" aria-label="关闭">×</button>
+      </div>
+      <div class="sheet-meta">
+        <span class="sheet-chip" id="orcaHpWsTag">工作区：—</span>
+        <span class="sheet-chip model" id="orcaHpModelTag">模型：同步中…</span>
+        <span class="sheet-chip route-sync" id="orcaHpRouteTag" style="display:none;"></span>
+      </div>
+      <div class="sheet-label">快捷指令（同步自 orca-suggest，点选填入下方）</div>
+      <div class="sheet-chips" id="orcaHpPrompts"></div>
+      <div class="sheet-label">实际发送指令（可直接修改或手输）</div>
+      <input type="text" class="sheet-input" id="orcaHpInput" placeholder="例如：检查改动并 commit，或输入轻量指令…">
+      <div class="sheet-switch-row">
+        <span>发送后切换视图</span>
+        <button type="button" class="sheet-chk-btn" id="orcaHpAutoSwitchBtn">✓ 自动切到轻量会话</button>
+      </div>
+      <div class="sheet-hint">由轻量模型单独执行，若遇到未提交改动会停下来反问，切过去即可直接查看并回复；原主对话保留在左侧。</div>
+      <div class="sheet-err" id="orcaHpErrMsg"></div>
+      <div class="sheet-actions">
+        <button type="button" class="sheet-btn" id="orcaHpCancelBtn">取消</button>
+        <button type="button" class="sheet-btn hp-go" id="orcaHpGoBtn" disabled>派发到轻量会话</button>
+      </div>
     </div>
   </div>
 
