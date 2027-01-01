@@ -20,6 +20,10 @@
     modalCamId: "",
     modalCamName: "",
     modalReqGen: 0,
+    orcaEnvs: [{ id: "local", name: "本机", short_label: "本机", is_local: true }],
+    activeOrcaEnv: "local",
+    activeOrcaEnvLabel: "本机",
+    orcaEnvGen: 0,
     orcaConvs: [],
     orcaWaitingCount: 0,
     orcaWorkingCount: 0,
@@ -785,7 +789,101 @@
         el.style.display = "none";
       }
     },
+    isRemoteEnv: function () {
+      return !!(State.activeOrcaEnv && State.activeOrcaEnv !== "local");
+    },
+    envQueryPart: function () {
+      return OrcaView.isRemoteEnv() ? ("&env=" + encodeURIComponent(State.activeOrcaEnv)) : "";
+    },
+    findEnv: function (envId) {
+      var list = State.orcaEnvs || [];
+      var i;
+      for (i = 0; i < list.length; i++) {
+        if (list[i].id === envId) return list[i];
+      }
+      return null;
+    },
+    envLabel: function (envId) {
+      var id = envId || State.activeOrcaEnv || "local";
+      var cur = OrcaView.findEnv(id);
+      if (cur) return cur.short_label || cur.name || cur.id;
+      if (id === "local") return "本机";
+      return (id === State.activeOrcaEnv && State.activeOrcaEnvLabel) ? State.activeOrcaEnvLabel : id;
+    },
+    renderEnvBar: function () {
+      var wrap = Util.byId("orcaEnvBar");
+      if (!wrap) return;
+      var list = State.orcaEnvs || [];
+      if (!ORCA_ENABLED || list.length <= 1) {
+        wrap.style.display = "none";
+        wrap.innerHTML = "";
+        return;
+      }
+      wrap.style.display = "";
+      wrap.innerHTML = "";
+      var activeEnv = State.activeOrcaEnv || "local";
+      var i;
+      for (i = 0; i < list.length; i++) {
+        (function (entry) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = "orca-env-btn" + (entry.is_local ? "" : " remote") + (entry.id === activeEnv ? " active" : "");
+          b.textContent = entry.short_label || entry.name || entry.id;
+          b.title = entry.name || entry.id;
+          b.onclick = function () { OrcaView.selectEnv(entry.id); };
+          wrap.appendChild(b);
+        })(list[i]);
+      }
+    },
+    loadEnvs: function (force) {
+      if (!ORCA_ENABLED) return;
+      var url = "/api/desk/orca/environments" + (force ? "?refresh=1" : "");
+      Api.json("GET", url, null, 8000, function (err, status, data) {
+        if (err || !data || !data.ok || !data.environments || !data.environments.length) return;
+        State.orcaEnvs = data.environments;
+        State.activeOrcaEnvLabel = OrcaView.envLabel();
+        OrcaView.renderEnvBar();
+        OrcaView.renderHeader();
+      });
+    },
+    selectEnv: function (envId) {
+      var nextEnv = envId || "local";
+      var curEnv = State.activeOrcaEnv || "local";
+      if (nextEnv === curEnv) return;
+      State.orcaEnvGen = (State.orcaEnvGen || 0) + 1;
+      State.orcaDetailGen = (State.orcaDetailGen || 0) + 1;
+      OrcaView.resetActionArms();
+      if (State.drOpen) OrcaView.closeDrModal();
+      if (State.hpOpen) OrcaView.closeHelperModal();
+      State.activeOrcaEnv = nextEnv;
+      State.activeOrcaEnvLabel = OrcaView.envLabel(nextEnv);
+      State.orcaConvs = [];
+      State.orcaWaitingCount = 0;
+      State.orcaWorkingCount = 0;
+      State.activeConvId = "";
+      State.activeConvMeta = null;
+      State.orcaMessages = [];
+      State.orcaHasMore = false;
+      State.orcaNextBefore = "";
+      State.orcaSyncKey = "";
+      State.orcaLoadedEarlier = false;
+      State.orcaSqliteCtxPct = null;
+      State.suggestSyncing = false;
+      var vert = Util.byId("orcaConvVertical");
+      if (vert) {
+        vert.innerHTML = '<div class="empty-note">正在连接 ' + Util.escHtml(State.activeOrcaEnvLabel) + '…</div>';
+      }
+      var countEl = Util.byId("orcaConvCount");
+      if (countEl) countEl.textContent = "0 个";
+      var box = Util.byId("orcaTranscript");
+      if (box) box.innerHTML = '<div class="empty-note">正在读取会话…</div>';
+      OrcaView.renderEnvBar();
+      OrcaView.renderHeader();
+      OrcaView.renderSuggest(State.lastSuggest);
+      Poll.conversations(true);
+    },
     isSuggestSynced: function () {
+      if (OrcaView.isRemoteEnv()) return false;
       var s = State.lastSuggest;
       if (!s || !s.available || State.suggestSyncing) return false;
       if (s.activeSessionId && State.activeConvId && s.activeSessionId !== State.activeConvId) return false;
@@ -817,13 +915,14 @@
     renderCompactBtn: function () {
       var btn = Util.byId("orcaCompactBtn");
       if (!btn) return;
+      var remote = OrcaView.isRemoteEnv();
       if (State.compactBusy) {
         btn.disabled = true;
         btn.textContent = "压缩中…";
         btn.className = "mini-btn compact-btn";
         return;
       }
-      btn.disabled = !State.activeConvId;
+      btn.disabled = !State.activeConvId || remote;
       var act = OrcaView.getActiveCtxAction();
       var effCtx = OrcaView.getEffectiveCtxPct();
       var highCtx = (effCtx !== null && !isNaN(effCtx) && effCtx >= 65);
@@ -834,7 +933,7 @@
         btn.textContent = act.label || "压缩";
         btn.className = highCtx ? "mini-btn compact-btn warn" : "mini-btn compact-btn";
       }
-      btn.title = "两步确认发送 " + (act.command || "/compact") + " 压缩当前会话上下文";
+      btn.title = remote ? "远端会话暂不支持" : ("两步确认发送 " + (act.command || "/compact") + " 压缩当前会话上下文");
     },
     resetCompactArm: function () {
       State.compactArmed = false;
@@ -847,13 +946,15 @@
     renderClearBtn: function () {
       var btn = Util.byId("orcaClearBtn");
       if (!btn) return;
+      var remote = OrcaView.isRemoteEnv();
       if (State.clearBusy) {
         btn.disabled = true;
         btn.textContent = "清空中…";
         btn.className = "mini-btn clear-btn";
         return;
       }
-      btn.disabled = !State.activeConvId;
+      btn.disabled = !State.activeConvId || remote;
+      btn.title = remote ? "远端会话暂不支持" : "两步确认发送 /clear 清空当前会话上下文";
       if (State.clearArmed) {
         btn.textContent = "确认清空?";
         btn.className = "mini-btn clear-btn armed";
@@ -871,11 +972,13 @@
       OrcaView.renderClearBtn();
     },
     renderSkillBtns: function () {
+      var remote = OrcaView.isRemoteEnv();
       var busyAny = !!(State.tidyBusy || State.drBusy || State.hpBusy);
       var hasConv = !!State.activeConvId;
       var tidyBtn = Util.byId("orcaTidyBtn");
       if (tidyBtn) {
-        tidyBtn.disabled = (!hasConv || busyAny);
+        tidyBtn.disabled = (!hasConv || busyAny || remote);
+        tidyBtn.title = remote ? "远端会话暂不支持" : "两步确认触发 tidy 轻重整当前改动";
         if (State.tidyBusy) {
           tidyBtn.textContent = "…";
           tidyBtn.className = "mini-btn skill-btn td";
@@ -889,13 +992,19 @@
       }
       var drBtn = Util.byId("orcaDrBtn");
       if (drBtn) {
-        drBtn.disabled = (!hasConv || busyAny);
+        drBtn.disabled = (!hasConv || busyAny || remote);
+        drBtn.title = remote ? "远端会话暂不支持" : "新开独立会话执行 deep-review 深度审查";
         drBtn.textContent = State.drBusy ? "…" : "DR";
       }
       var hpBtn = Util.byId("orcaHelperBtn");
       if (hpBtn) {
-        hpBtn.disabled = (!hasConv || busyAny);
+        hpBtn.disabled = (!hasConv || busyAny || remote);
+        hpBtn.title = remote ? "远端会话暂不支持" : "轻量助手（同步 orca-suggest 快捷指令）";
         hpBtn.textContent = State.hpBusy ? "…" : "LT";
+      }
+      var suggRefBtn = Util.byId("suggRefreshBtn");
+      if (suggRefBtn) {
+        suggRefBtn.disabled = remote;
       }
     },
     resetTidyArm: function () {
@@ -1003,6 +1112,7 @@
     },
     selectConv: function (c) {
       if (!c || !c.id) return;
+      var remote = OrcaView.isRemoteEnv();
       State.activeConvId = c.id;
       State.activeConvMeta = c;
       State.orcaMessages = [];
@@ -1012,7 +1122,7 @@
       State.orcaLoadedEarlier = false;
       State.orcaSqliteCtxPct = null;
       State.orcaDetailGen += 1;
-      State.suggestSyncing = true;
+      State.suggestSyncing = !remote;
       OrcaView.resetActionArms();
       OrcaView.renderConvLists();
       OrcaView.renderHeader();
@@ -1020,7 +1130,7 @@
       var box = Util.byId("orcaTranscript");
       if (box) box.innerHTML = '<div class="empty-note">正在读取对话…</div>';
       OrcaView.loadDetail(c.id, "initial");
-      OrcaView.syncSuggestSession(c.id);
+      if (!remote) OrcaView.syncSuggestSession(c.id);
     },
     syncSuggestSession: function (sid) {
       if (!ORCA_ENABLED || !sid) return;
@@ -1039,9 +1149,16 @@
       });
     },
     renderHeader: function () {
+      var remote = OrcaView.isRemoteEnv();
+      var envLabel = OrcaView.envLabel();
+      OrcaView.setPill("threadEnvPill", remote ? ("远端 " + envLabel) : "");
+      var replyInp = Util.byId("orcaReplyInput");
+      if (replyInp) {
+        replyInp.placeholder = remote ? ("回复远端会话（" + envLabel + "）…") : "回复当前 Orca 对话…";
+      }
       var c = OrcaView.findConv(State.activeConvId);
       if (!c) {
-        Util.byId("threadName").textContent = "暂无 Orca 会话";
+        Util.byId("threadName").textContent = remote ? ("远端 " + envLabel + " · 暂无会话") : "暂无 Orca 会话";
         Util.byId("threadStatePill").textContent = "待命";
         Util.byId("threadStatePill").className = "pill";
         OrcaView.setPill("threadAgentPill", "");
@@ -1124,7 +1241,7 @@
       var reqLimit = (isPoll && State.orcaLoadedEarlier)
         ? Math.min(200, Math.max(50, State.orcaMessages.length + 10))
         : 50;
-      var url = "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "?limit=" + reqLimit;
+      var url = "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "?limit=" + reqLimit + OrcaView.envQueryPart();
       if (isEarlier && State.orcaNextBefore) {
         url += "&before=" + encodeURIComponent(State.orcaNextBefore);
       } else if (isPoll && State.orcaSyncKey) {
@@ -1136,8 +1253,9 @@
         earlierBtn.textContent = "加载中…";
       }
       var myGen = State.orcaDetailGen;
+      var myEnvGen = State.orcaEnvGen || 0;
       Api.json("GET", url, null, 10000, function (err, status, data) {
-        if (sid !== State.activeConvId || myGen !== State.orcaDetailGen) return;
+        if ((State.orcaEnvGen || 0) !== myEnvGen || sid !== State.activeConvId || myGen !== State.orcaDetailGen) return;
         var box = Util.byId("orcaTranscript");
         if (err || !data || !data.ok) {
           if (isInitial) {
@@ -1220,6 +1338,11 @@
       var listEl = Util.byId("suggList");
       var s = State.lastSuggest;
       listEl.innerHTML = "";
+      if (OrcaView.isRemoteEnv()) {
+        listEl.innerHTML = '<div class="empty-note" style="padding:6px;">远端会话（' + Util.escHtml(OrcaView.envLabel()) + '）暂不支持 Local Suggest 预测，可直接输入或语音发送</div>';
+        OrcaView.renderHeader();
+        return;
+      }
       if (State.suggestSyncing) {
         listEl.innerHTML = '<div class="empty-note" style="padding:6px;">正在同步该会话预测…</div>';
         OrcaView.renderHeader();
@@ -1297,7 +1420,11 @@
       }
       Util.byId("orcaSendBtn").disabled = true;
       Util.byId("orcaStatusTxt").textContent = "正在发送…";
-      Api.json("POST", "/api/desk/orca/conversations/" + encodeURIComponent(State.activeConvId) + "/send", { text: clean }, 15000, function (err, status, data) {
+      var sendPayload = { text: clean };
+      if (OrcaView.isRemoteEnv()) {
+        sendPayload.env = State.activeOrcaEnv;
+      }
+      Api.json("POST", "/api/desk/orca/conversations/" + encodeURIComponent(State.activeConvId) + "/send", sendPayload, 15000, function (err, status, data) {
         Util.byId("orcaSendBtn").disabled = false;
         if (err || (data && data.ok === false)) {
           Util.byId("orcaStatusTxt").textContent = "发送失败：" + (err || (data && data.error) || "");
@@ -1312,7 +1439,7 @@
       });
     },
     compact: function () {
-      if (!ORCA_ENABLED || State.compactBusy) return;
+      if (!ORCA_ENABLED || OrcaView.isRemoteEnv() || State.compactBusy) return;
       if (!State.activeConvId) {
         Util.byId("orcaStatusTxt").textContent = "请先选择一个会话";
         return;
@@ -1353,7 +1480,7 @@
       });
     },
     clearConv: function () {
-      if (!ORCA_ENABLED || State.clearBusy) return;
+      if (!ORCA_ENABLED || OrcaView.isRemoteEnv() || State.clearBusy) return;
       if (!State.activeConvId) {
         Util.byId("orcaStatusTxt").textContent = "请先选择一个会话";
         return;
@@ -1406,7 +1533,7 @@
       Poll.conversations(true, targetSid, 2);
     },
     triggerTidy: function () {
-      if (!ORCA_ENABLED || !State.activeConvId || State.tidyBusy || State.drBusy || State.hpBusy) return;
+      if (!ORCA_ENABLED || OrcaView.isRemoteEnv() || !State.activeConvId || State.tidyBusy || State.drBusy || State.hpBusy) return;
       if (!State.tidyArmed) {
         OrcaView.resetActionArms();
         State.tidyArmed = true;
@@ -1475,7 +1602,7 @@
       }
     },
     openDrModal: function () {
-      if (!ORCA_ENABLED || !State.activeConvId || State.drBusy || State.tidyBusy || State.hpBusy) return;
+      if (!ORCA_ENABLED || OrcaView.isRemoteEnv() || !State.activeConvId || State.drBusy || State.tidyBusy || State.hpBusy) return;
       OrcaView.resetActionArms();
       State.drOpen = true;
       State.drAgent = "";
@@ -1587,7 +1714,7 @@
       }
     },
     openHelperModal: function () {
-      if (!ORCA_ENABLED || !State.activeConvId || State.hpBusy || State.drBusy || State.tidyBusy) return;
+      if (!ORCA_ENABLED || OrcaView.isRemoteEnv() || !State.activeConvId || State.hpBusy || State.drBusy || State.tidyBusy) return;
       var sid = State.activeConvId;
       OrcaView.resetActionArms();
       State.hpOpen = true;
@@ -1713,9 +1840,21 @@
     conversations: function (force, switchToSid, retryLeft) {
       if (!ORCA_ENABLED) return;
       State.lastOrcaListPollAt = Date.now();
-      var url = force ? "/api/desk/orca/conversations?limit=20&refresh=1" : "/api/desk/orca/conversations?limit=20";
-      Api.json("GET", url, null, 8000, function (err, status, data) {
-        if (err || !data || !data.ok) return;
+      var myEnvGen = State.orcaEnvGen || 0;
+      var isRemote = OrcaView.isRemoteEnv();
+      var url = "/api/desk/orca/conversations?limit=20" + OrcaView.envQueryPart() + (force ? "&refresh=1" : "");
+      Api.json("GET", url, null, 10000, function (err, status, data) {
+        if ((State.orcaEnvGen || 0) !== myEnvGen) return;
+        if (err || !data || !data.ok) {
+          if (isRemote && !State.orcaConvs.length) {
+            var errMsg = "连接 " + OrcaView.envLabel() + " 失败：" + (err || (data && data.error) || "离线");
+            var vert = Util.byId("orcaConvVertical");
+            if (vert) vert.innerHTML = '<div class="empty-note">' + Util.escHtml(errMsg) + '</div>';
+            var box = Util.byId("orcaTranscript");
+            if (box) box.innerHTML = '<div class="empty-note">' + Util.escHtml(errMsg) + '</div>';
+          }
+          return;
+        }
         State.orcaConvs = data.conversations || [];
         State.orcaWaitingCount = data.waiting_count || 0;
         State.orcaWorkingCount = data.working_count || 0;
@@ -1737,7 +1876,7 @@
           pickedDefault = true;
           State.activeConvId = State.orcaConvs[0].id;
           State.activeConvMeta = State.orcaConvs[0];
-          if (State.activeMode === "orca") {
+          if (State.activeMode === "orca" && !isRemote) {
             OrcaView.syncSuggestSession(State.activeConvId);
           }
         } else {
@@ -1757,7 +1896,7 @@
       });
     },
     suggest: function (force) {
-      if (!ORCA_ENABLED) return;
+      if (!ORCA_ENABLED || OrcaView.isRemoteEnv()) return;
       var url = force ? "/api/desk/suggest/state?refresh=1" : ("/api/desk/suggest/state?since=" + State.suggestSeq);
       Api.json("GET", url, null, 8000, function (err, status, data) {
         if (err || status === 304 || !data) return;
@@ -1778,7 +1917,7 @@
           Poll.suggest(false);
         }
       } else {
-        if ((now - State.lastOrcaListPollAt) >= 20000) {
+        if (!OrcaView.isRemoteEnv() && (now - State.lastOrcaListPollAt) >= 20000) {
           Poll.conversations(false);
         }
       }
@@ -1787,7 +1926,9 @@
       if (Poll.isPaused()) return;
       Poll.rooms(false);
       if (ORCA_ENABLED) {
-        Poll.conversations(false);
+        if (State.activeMode === "orca" || !OrcaView.isRemoteEnv()) {
+          Poll.conversations(false);
+        }
         if (State.activeMode === "orca") {
           Poll.suggest(false);
         }
@@ -1877,6 +2018,7 @@
       Util.byId("refreshBtn").onclick = function () {
         Poll.rooms(true);
         if (ORCA_ENABLED) {
+          OrcaView.loadEnvs(true);
           Poll.conversations(true);
           Poll.suggest(true);
         }
@@ -2047,6 +2189,7 @@
       setInterval(App.updateClock, 15000);
       Poll.rooms(false);
       if (ORCA_ENABLED) {
+        OrcaView.loadEnvs(false);
         Poll.conversations(false);
         if (State.activeMode === "orca") {
           Poll.suggest(false);

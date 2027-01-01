@@ -17,8 +17,14 @@
   var THEME_MOON_PATH = "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z";
   var THEME_SUN_PATH = "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4";
   var DEFAULT_PLACEHOLDER = "输入回复，或点 + 添加图片…";
+  var BLANK_GIF_URI = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
   var State = {
+    envs: [{ id: "local", name: "本机", short_label: "本机", is_local: true }],
+    activeEnv: "local",
+    activeEnvLabel: "本机",
+    envGen: 0,
+    localConvId: "",
     convs: [],
     railFilter: "all",
     railPullBusy: false,
@@ -98,7 +104,12 @@
     mkStrokes: [],
     mkCurrent: null,
     mkDrawing: false,
-    mkBusy: false
+    mkBusy: false,
+    mvOpen: false,
+    mvGen: 0,
+    mvScrollMode: false,
+    mvIsGif: false,
+    mvCanToggle: false
   };
 
   function byId(id) {
@@ -142,7 +153,10 @@
       if (!raw) return;
       var p = JSON.parse(raw);
       if (!p || typeof p !== "object") return;
-      if (typeof p.activeConvId === "string") State.activeConvId = p.activeConvId;
+      if (typeof p.activeConvId === "string") {
+        State.activeConvId = p.activeConvId;
+        State.localConvId = p.activeConvId;
+      }
       if (typeof p.fontIdx === "number" && p.fontIdx >= 0 && p.fontIdx < FONT_STEPS.length) {
         State.fontIdx = p.fontIdx;
       }
@@ -156,7 +170,7 @@
   function savePrefs() {
     try {
       window.localStorage.setItem(PREF_KEY, JSON.stringify({
-        activeConvId: State.activeConvId,
+        activeConvId: State.localConvId,
         fontIdx: State.fontIdx,
         dark: State.dark,
         railOpen: State.railOpen,
@@ -289,18 +303,19 @@
       return;
     }
     var ts = State.lastSyncTimeLabel || nowHHMM();
+    var envPrefix = isRemoteEnv() ? ("远端 " + escHtml(State.activeEnvLabel) + " · ") : "";
     if (State.syncErr) {
       el.className = "stream-foot show err";
-      el.innerHTML = '<span><span class="foot-dot"></span>同步连接中断，20 秒后自动重试</span><span>' + escHtml(ts) + '</span>';
+      el.innerHTML = '<span><span class="foot-dot"></span>' + envPrefix + '同步连接中断，20 秒后自动重试</span><span>' + escHtml(ts) + '</span>';
     } else if (State.isWorkingNow) {
       el.className = "stream-foot show live";
-      el.innerHTML = '<span><span class="foot-dot"></span>AI 正在运行 · 每 3 秒自动同步（无需手动刷新）</span><span>' + escHtml(ts) + '</span>';
+      el.innerHTML = '<span><span class="foot-dot"></span>' + envPrefix + 'AI 正在运行 · 每 3 秒自动同步（无需手动刷新）</span><span>' + escHtml(ts) + '</span>';
     } else if (State.otherUpdatedCount > 0) {
       el.className = "stream-foot show other";
       el.innerHTML = '<span><span class="foot-dot"></span>另有 ' + State.otherUpdatedCount + ' 个会话有新消息 · 点左侧耳标查看</span><span>' + escHtml(ts) + '</span>';
     } else {
       el.className = "stream-foot show";
-      el.innerHTML = '<span><span class="foot-dot"></span>已同步 ' + escHtml(ts) + ' · 无需手动下拉刷新</span><span>8 秒静音检测</span>';
+      el.innerHTML = '<span><span class="foot-dot"></span>' + envPrefix + '已同步 ' + escHtml(ts) + ' · 无需手动下拉刷新</span><span>8 秒静音检测</span>';
     }
   }
 
@@ -372,7 +387,119 @@
     renderActionButtons();
   }
 
+  function isRemoteEnv() {
+    return State.activeEnv !== "local";
+  }
+
+  function findEnv(envId) {
+    var i;
+    for (i = 0; i < State.envs.length; i++) {
+      if (State.envs[i].id === envId) return State.envs[i];
+    }
+    return null;
+  }
+
+  function envLabelFor(envId) {
+    var id = envId || State.activeEnv || "local";
+    var cur = findEnv(id);
+    if (cur) return cur.short_label || cur.name || cur.id;
+    return id === "local" ? "本机" : id;
+  }
+
+  function envQueryPart() {
+    return isRemoteEnv() ? ("&env=" + encodeURIComponent(State.activeEnv)) : "";
+  }
+
+  function renderEnvBar() {
+    var wrap = byId("railEnvs");
+    if (!wrap) return;
+    if (!ORCA_ENABLED || !State.envs || State.envs.length <= 1) {
+      wrap.style.display = "none";
+      wrap.innerHTML = "";
+      return;
+    }
+    wrap.style.display = "";
+    var parts = [];
+    var i;
+    for (i = 0; i < State.envs.length; i++) {
+      var e = State.envs[i];
+      var isAct = (e.id === State.activeEnv);
+      var cls = "env-btn" + (e.is_local ? "" : " remote") + (isAct ? " active" : "");
+      parts.push(
+        '<button type="button" class="' + cls + '" data-env="' + escHtml(e.id) + '" title="' + escHtml(e.name || e.id) + '">' +
+          escHtml(e.short_label || e.name || e.id) +
+        '</button>'
+      );
+    }
+    wrap.innerHTML = parts.join("");
+    var btns = wrap.querySelectorAll("[data-env]");
+    for (i = 0; i < btns.length; i++) {
+      btns[i].onclick = function () {
+        selectEnv(this.getAttribute("data-env"));
+      };
+    }
+  }
+
+  function loadEnvs(force) {
+    if (!ORCA_ENABLED) return;
+    var url = "/api/desk/orca/environments" + (force ? "?refresh=1" : "");
+    xhrJson("GET", url, null, 8000, function (err, status, data) {
+      if (err || !data || !data.ok || !data.environments || !data.environments.length) return;
+      State.envs = data.environments;
+      State.activeEnvLabel = envLabelFor(State.activeEnv);
+      renderEnvBar();
+      renderInfoBar();
+    });
+  }
+
+  function selectEnv(envId) {
+    var nextEnv = envId || "local";
+    if (nextEnv === State.activeEnv) return;
+    State.envGen += 1;
+    stopPostPoll();
+    stopAutoSync();
+    clearSuggestPoll();
+    resetAllActionArms();
+    if (State.mkOpen) closeMarkup();
+    if (State.mvOpen) closeMediaViewer();
+    if (State.drOpen) closeDeepReviewModal();
+    if (State.hpOpen) closeHelperModal();
+    State.activeEnv = nextEnv;
+    State.activeEnvLabel = envLabelFor(nextEnv);
+    State.activeConvId = "";
+    State.activeMeta = null;
+    State.convs = [];
+    State.messages = [];
+    State.nextBefore = "";
+    State.hasMore = false;
+    State.totalMessages = 0;
+    State.latestKey = "";
+    State.syncKey = "";
+    State.loadedEarlier = false;
+    State.hasUnreadInCurrent = false;
+    State.isWorkingNow = false;
+    State.syncErr = false;
+    State.otherUpdatedCount = 0;
+    State.updatedConvMap = {};
+    State.sqliteCtxPct = null;
+    State.suggestCtxPct = null;
+    State.suggestCtxAction = null;
+    State.suggestSessionId = "";
+    State.suggestions = [];
+    State.suggIdx = 0;
+    State.initialDetailSent = false;
+    renderEnvBar();
+    renderInfoBar();
+    syncReplyControls();
+    renderBotControls();
+    renderStreamFoot();
+    byId("convList").innerHTML = '<div class="rail-empty">正在连接 ' + escHtml(State.activeEnvLabel) + '…</div>';
+    byId("msgStream").innerHTML = '<div class="empty-note">正在读取会话…</div>';
+    loadConvs(true, false);
+  }
+
   function renderActionButtons() {
+    var remote = isRemoteEnv();
     var compactBtn = byId("compactBtn");
     if (compactBtn) {
       if (State.compactBusy) {
@@ -380,7 +507,8 @@
         compactBtn.textContent = "压缩中…";
         compactBtn.className = "compact-btn";
       } else {
-        compactBtn.disabled = !State.activeConvId;
+        compactBtn.disabled = !State.activeConvId || remote;
+        compactBtn.title = remote ? "远端会话暂不支持" : "两步确认压缩当前会话上下文";
         var pct = effectiveCtxPct();
         var high = (pct !== null && pct >= 65);
         var label = (State.suggestCtxAction && State.suggestCtxAction.label) ? State.suggestCtxAction.label : "压缩";
@@ -401,7 +529,8 @@
         clearBtn.textContent = "清空中…";
         clearBtn.className = "clear-btn";
       } else {
-        clearBtn.disabled = !State.activeConvId;
+        clearBtn.disabled = !State.activeConvId || remote;
+        clearBtn.title = remote ? "远端会话暂不支持" : "两步确认发送 /clear 清空当前会话上下文";
         clearBtn.textContent = State.clearArmed ? "确认清空?" : "清空";
         clearBtn.className = State.clearArmed ? "clear-btn armed" : "clear-btn";
       }
@@ -413,20 +542,28 @@
         tidyBtn.textContent = "…";
         tidyBtn.className = "rbtn skill";
       } else {
-        tidyBtn.disabled = !State.activeConvId || State.drBusy || State.hpBusy;
+        tidyBtn.disabled = !State.activeConvId || State.drBusy || State.hpBusy || remote;
+        tidyBtn.title = remote ? "远端会话暂不支持" : "两步确认触发 tidy 轻重整当前改动";
         tidyBtn.textContent = State.tidyArmed ? "确认" : "TD";
         tidyBtn.className = State.tidyArmed ? "rbtn skill armed" : "rbtn skill";
       }
     }
     var drBtn = byId("deepReviewBtn");
     if (drBtn) {
-      drBtn.disabled = !State.activeConvId || State.drBusy || State.hpBusy;
+      drBtn.disabled = !State.activeConvId || State.drBusy || State.hpBusy || remote;
+      drBtn.title = remote ? "远端会话暂不支持" : "新开独立会话执行 deep-review 深度审查";
       drBtn.textContent = State.drBusy ? "…" : "DR";
     }
     var hpBtn = byId("helperBtn");
     if (hpBtn) {
-      hpBtn.disabled = !State.activeConvId || State.hpBusy || State.drBusy;
+      hpBtn.disabled = !State.activeConvId || State.hpBusy || State.drBusy || remote;
+      hpBtn.title = remote ? "远端会话暂不支持" : "轻量助手（同步 orca-suggest 快捷指令）";
       hpBtn.textContent = State.hpBusy ? "…" : "LT";
+    }
+    var photoBtn = byId("photoBtn");
+    if (photoBtn) {
+      photoBtn.disabled = remote;
+      photoBtn.title = remote ? "远端会话暂不支持" : "拍照或选图";
     }
   }
 
@@ -461,6 +598,8 @@
   function renderInfoBar() {
     var m = State.activeMeta;
     var pullTab = byId("topExpandBtn");
+    var envTxt = isRemoteEnv() ? ("远端 " + (State.activeEnvLabel || State.activeEnv)) : "";
+    setTag("tagEnv", envTxt, "env");
     if (!m) {
       byId("topTitle").textContent = ORCA_ENABLED ? "选择左侧会话" : "Orca 远程插件未启用";
       setTag("tagEngine", "", "engine");
@@ -806,7 +945,7 @@
     State.autoSyncTimer = setTimeout(function () {
       State.autoSyncTimer = null;
       if (!ORCA_ENABLED || !State.activeConvId || State.postPollTimer) return;
-      if (isPageHidden() || State.mkOpen || State.drOpen || State.hpOpen || State.micPhase === "recording" || State.micPhase === "processing" || State.autoSyncInFlight) {
+      if (isPageHidden() || State.mkOpen || State.mvOpen || State.drOpen || State.hpOpen || State.micPhase === "recording" || State.micPhase === "processing" || State.autoSyncInFlight) {
         scheduleAutoSync(AUTO_SYNC_IDLE_MS);
         return;
       }
@@ -901,17 +1040,19 @@
     var isEarlier = (mode === "earlier");
     var isPost = (mode === "post");
     var postGen = State.postPollGen;
+    var myEnvGen = State.envGen;
+    var myEnv = State.activeEnv;
     var settled = false;
     var isAuto = (mode === "auto");
     var isInitial = (mode === "initial");
     var reqLimit = (isAuto && State.loadedEarlier) ? Math.min(200, State.messages.length + 10) : 100;
-    var url = "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "?limit=" + reqLimit;
+    var url = "/api/desk/ipad2/conversations/" + encodeURIComponent(sid) + "?limit=" + reqLimit + envQueryPart();
     if (isEarlier && State.nextBefore) {
       url += "&before=" + encodeURIComponent(State.nextBefore);
     } else if ((isPost || isAuto) && State.syncKey) {
       url += "&if_key=" + encodeURIComponent(State.syncKey);
     }
-    if (!isEarlier && State.listSeenTs > 0) {
+    if (!isEarlier && myEnv === "local" && State.listSeenTs > 0) {
       url += "&list_ts=" + encodeURIComponent(String(State.listSeenTs));
     }
 
@@ -925,7 +1066,7 @@
       settled = true;
       if (isEarlier && earlierBtn) earlierBtn.disabled = false;
       if (isAuto) State.autoSyncInFlight = false;
-      if (sid !== State.activeConvId) return;
+      if (myEnvGen !== State.envGen || myEnv !== State.activeEnv || sid !== State.activeConvId) return;
 
       if (err || !data || !data.ok) {
         State.syncErr = true;
@@ -1031,7 +1172,7 @@
       if (!State.postPollTimer && !State.postWatchMuted && (workingNow || (isInitial && conv && conv.state === "working"))) {
         schedulePostPoll(sid, State.latestKey, true);
       } else if (!State.postPollTimer) {
-        if (isAuto && gotNewAssistant) fetchSuggestAfterReply(sid, 0);
+        if (isAuto && gotNewAssistant && !isRemoteEnv()) fetchSuggestAfterReply(sid, 0);
         scheduleAutoSync(AUTO_SYNC_IDLE_MS);
       }
     });
@@ -1065,7 +1206,10 @@
       delete State.updatedConvMap[sid];
     }
     State.activeMeta = metaFromConv(sid, null, findConv(sid));
-    savePrefs();
+    if (!isRemoteEnv()) {
+      State.localConvId = sid;
+      savePrefs();
+    }
     renderRail();
     renderInfoBar();
     renderBotControls();
@@ -1073,7 +1217,7 @@
     byId("msgStream").innerHTML = '<div class="empty-note">正在读取对话…</div>';
     if (isNarrow()) setRailOpen(false);
     fetchConversation(sid, "initial", null);
-    syncSuggestContext(sid);
+    if (!isRemoteEnv()) syncSuggestContext(sid);
   }
 
   function loadConvs(force, preserveActive, switchToSid, retryLeft, doneCb) {
@@ -1084,11 +1228,17 @@
       if (doneCb) doneCb(false, "未启用 Orca");
       return;
     }
-    var url = "/api/desk/orca/conversations?limit=15" + (force ? "&refresh=1" : "");
+    var myEnvGen = State.envGen;
+    var myEnv = State.activeEnv;
+    var url = "/api/desk/orca/conversations?limit=15" + envQueryPart() + (force ? "&refresh=1" : "");
     xhrJson("GET", url, null, 10000, function (err, status, data) {
+      if (myEnvGen !== State.envGen || myEnv !== State.activeEnv) return;
       if (err || !data || !data.ok) {
         if (!State.convs.length || !preserveActive) {
-          byId("convList").innerHTML = '<div class="rail-empty">读取失败：' + escHtml(err || "离线") + '</div>';
+          byId("convList").innerHTML = '<div class="rail-empty">读取失败：' + escHtml(err || (data && data.error) || "离线") + '</div>';
+          if (!State.activeConvId) {
+            byId("msgStream").innerHTML = '<div class="empty-note">读取失败（' + escHtml(State.activeEnvLabel || myEnv) + '）：' + escHtml(err || (data && data.error) || "离线") + '</div>';
+          }
         }
         if (doneCb) doneCb(false, err || "离线");
         return;
@@ -1149,7 +1299,7 @@
   }
 
   function handleCompact() {
-    if (!State.activeConvId || State.compactBusy) return;
+    if (isRemoteEnv() || !State.activeConvId || State.compactBusy) return;
     if (!State.compactArmed) {
       resetAllActionArms();
       State.compactArmed = true;
@@ -1182,7 +1332,7 @@
   }
 
   function handleClear() {
-    if (!State.activeConvId || State.clearBusy) return;
+    if (isRemoteEnv() || !State.activeConvId || State.clearBusy) return;
     if (!State.clearArmed) {
       resetAllActionArms();
       State.clearArmed = true;
@@ -1220,7 +1370,7 @@
   }
 
   function handleTidy() {
-    if (!State.activeConvId || State.tidyBusy || State.drBusy) return;
+    if (isRemoteEnv() || !State.activeConvId || State.tidyBusy || State.drBusy) return;
     if (!State.tidyArmed) {
       resetAllActionArms();
       State.tidyArmed = true;
@@ -1284,7 +1434,7 @@
   }
 
   function openDeepReviewModal() {
-    if (!State.activeConvId || State.drBusy) return;
+    if (isRemoteEnv() || !State.activeConvId || State.drBusy) return;
     resetAllActionArms();
     State.drOpen = true;
     State.drAgent = "";
@@ -1408,7 +1558,7 @@
   }
 
   function openHelperModal() {
-    if (!State.activeConvId || State.hpBusy || State.drBusy) return;
+    if (isRemoteEnv() || !State.activeConvId || State.hpBusy || State.drBusy) return;
     var sid = State.activeConvId;
     resetAllActionArms();
     State.hpOpen = true;
@@ -1517,8 +1667,11 @@
     var val = trim(input.value);
     var busy = (State.micPhase === "recording" || State.micPhase === "processing");
     var curSugg = currentSuggestion();
+    var remoteEnv = !!(State.activeEnv && State.activeEnv !== "local");
     var hasDefaultSugg = (!val && !busy && !!State.activeConvId && !!curSugg);
-    input.placeholder = curSugg ? curSugg : DEFAULT_PLACEHOLDER;
+    input.placeholder = curSugg
+      ? curSugg
+      : (remoteEnv ? ("回复远端会话（" + (State.activeEnvLabel || State.activeEnv) + "）…") : DEFAULT_PLACEHOLDER);
     sendBtn.disabled = ((!val && !hasDefaultSugg) || busy || !State.activeConvId);
     sendBtn.textContent = hasDefaultSugg ? "发预测" : "发送";
     if (cycleBtn) {
@@ -1564,7 +1717,11 @@
     State.suggIdx = 0;
     byId("sendBtn").disabled = true;
     setStrip("busy", usedSugg ? "正在发送预测…" : "正在发送…", "");
-    xhrJson("POST", "/api/desk/orca/conversations/" + encodeURIComponent(sid) + "/send", { text: text }, 15000, function (err, status, data) {
+    var sendPayload = { text: text };
+    if (State.activeEnv && State.activeEnv !== "local") {
+      sendPayload.env = State.activeEnv;
+    }
+    xhrJson("POST", "/api/desk/orca/conversations/" + encodeURIComponent(sid) + "/send", sendPayload, 15000, function (err, status, data) {
       if (err || (data && data.ok === false)) {
         setStrip("error", "发送失败：" + (err || (data && data.error) || ""), "关闭", function () { setStrip("idle", ""); });
         syncReplyControls();
@@ -1821,6 +1978,7 @@
   }
 
   function openMarkup() {
+    if (isRemoteEnv()) return;
     State.mkOpen = true;
     byId("markupOverlay").className = "mk-overlay show";
     drawMarkupScene();
@@ -1830,6 +1988,111 @@
     State.mkOpen = false;
     byId("markupOverlay").className = "mk-overlay";
     releaseMarkupMemory();
+  }
+
+  /* Full-screen media / GIF lightbox with immediate iOS 9 memory release */
+  function applyMediaViewerLayout() {
+    var stage = byId("mvStage");
+    var fitBtn = byId("mvFitBtn");
+    if (stage) {
+      stage.className = "mv-stage" + (State.mvScrollMode ? " scroll-mode" : "");
+      stage.scrollTop = 0;
+    }
+    if (fitBtn) {
+      if (State.mvCanToggle) {
+        fitBtn.style.display = "inline-block";
+        fitBtn.textContent = State.mvScrollMode ? "整图缩放" : "纵向滚动";
+      } else {
+        fitBtn.style.display = "none";
+      }
+    }
+  }
+
+  function openMediaViewer(viewUrl, name, isGif) {
+    if (!viewUrl) return;
+    State.mvGen += 1;
+    var myGen = State.mvGen;
+    State.mvOpen = true;
+    State.mvIsGif = !!isGif;
+    State.mvScrollMode = false;
+    State.mvCanToggle = false;
+    var overlay = byId("mediaOverlay");
+    var badge = byId("mvBadge");
+    var title = byId("mvTitle");
+    var st = byId("mvStatus");
+    var img = byId("mvImg");
+    var stage = byId("mvStage");
+    if (badge) badge.className = "mv-badge" + (State.mvIsGif ? " show" : "");
+    if (title) title.textContent = name || (State.mvIsGif ? "GIF 动图" : "查看图片");
+    if (st) {
+      st.textContent = State.mvIsGif ? "正在加载 GIF 动图…" : "正在加载图片…";
+      st.style.display = "block";
+    }
+    if (img) {
+      img.onload = null;
+      img.onerror = null;
+      img.style.display = "none";
+      img.removeAttribute("src");
+    }
+    applyMediaViewerLayout();
+    if (overlay) overlay.className = "mv-overlay show";
+    if (!img) return;
+    img.onload = function () {
+      if (myGen !== State.mvGen || !State.mvOpen) return;
+      var nw = img.naturalWidth || img.width || 0;
+      var nh = img.naturalHeight || img.height || 0;
+      var stageW = (stage && stage.clientWidth) ? stage.clientWidth : 720;
+      var stageH = (stage && stage.clientHeight) ? stage.clientHeight : 520;
+      if (!State.mvIsGif && nw > 0 && nh > nw * 1.8) {
+        State.mvScrollMode = true;
+        State.mvCanToggle = true;
+      } else if (!State.mvIsGif && (nw > stageW * 1.05 || nh > stageH * 1.05)) {
+        State.mvScrollMode = false;
+        State.mvCanToggle = true;
+      } else {
+        State.mvScrollMode = false;
+        State.mvCanToggle = false;
+      }
+      if (st) st.style.display = "none";
+      img.style.display = "";
+      applyMediaViewerLayout();
+    };
+    img.onerror = function () {
+      if (myGen !== State.mvGen || !State.mvOpen) return;
+      img.style.display = "none";
+      if (st) {
+        st.textContent = "图片加载失败或已失效，请点 ↻ 刷新对话";
+        st.style.display = "block";
+      }
+    };
+    img.src = viewUrl;
+  }
+
+  function closeMediaViewer() {
+    State.mvGen += 1;
+    State.mvOpen = false;
+    State.mvIsGif = false;
+    State.mvScrollMode = false;
+    State.mvCanToggle = false;
+    var overlay = byId("mediaOverlay");
+    var img = byId("mvImg");
+    var st = byId("mvStatus");
+    var fitBtn = byId("mvFitBtn");
+    var stage = byId("mvStage");
+    if (overlay) overlay.className = "mv-overlay";
+    if (img) {
+      img.onload = null;
+      img.onerror = null;
+      img.style.display = "none";
+      img.src = BLANK_GIF_URI;
+      img.removeAttribute("src");
+    }
+    if (st) st.style.display = "none";
+    if (fitBtn) fitBtn.style.display = "none";
+    if (stage) {
+      stage.className = "mv-stage";
+      stage.scrollTop = 0;
+    }
   }
 
   function canvasCoords(ev) {
@@ -1933,7 +2196,7 @@
   function findScrollAncestor(node) {
     var cur = node;
     while (cur && cur !== document.body) {
-      if (cur.id === "readerScroll" || cur.id === "convList" || cur.id === "rightRail" || cur.id === "markupStage" || hasClass(cur, "tbl-wrap") || (cur.tagName && cur.tagName.toLowerCase() === "pre")) {
+      if (cur.id === "readerScroll" || cur.id === "convList" || cur.id === "rightRail" || cur.id === "markupStage" || cur.id === "mvStage" || hasClass(cur, "tbl-wrap") || (cur.tagName && cur.tagName.toLowerCase() === "pre")) {
         return cur;
       }
       cur = cur.parentNode;
@@ -1959,6 +2222,7 @@
   function bindOverscrollGuard() {
     preventBounceTouchStart(byId("readerScroll"));
     preventBounceTouchStart(byId("convList"));
+    preventBounceTouchStart(byId("mvStage"));
     if (!document.addEventListener) return;
     document.addEventListener("touchmove", function (ev) {
       var e = ev || window.event;
@@ -1968,7 +2232,7 @@
         if (e.preventDefault) e.preventDefault();
         return;
       }
-      if ((sc.id === "readerScroll" || sc.id === "convList" || sc.id === "rightRail") && sc.scrollHeight <= sc.offsetHeight) {
+      if ((sc.id === "readerScroll" || sc.id === "convList" || sc.id === "rightRail" || sc.id === "mvStage") && sc.scrollHeight <= sc.offsetHeight) {
         if (e.preventDefault) e.preventDefault();
       }
     }, false);
@@ -2126,6 +2390,7 @@
       State.lastConvsRefreshTs = State.globalActivityAt;
     }
     renderLeftBadge();
+    loadEnvs(true);
     loadConvs(true);
     if (State.activeConvId) {
       State.loadedEarlier = false;
@@ -2133,7 +2398,7 @@
       State.hasUnreadInCurrent = false;
       renderBotControls();
       fetchConversation(State.activeConvId, "initial", null);
-      syncSuggestContext(State.activeConvId);
+      if (!isRemoteEnv()) syncSuggestContext(State.activeConvId);
       showInlineStatus("已刷新", false);
     }
   }
@@ -2285,6 +2550,51 @@
   };
   byId("mkCloseBtn").onclick = closeMarkup;
   byId("markupSendBtn").onclick = sendAnnotatedPhoto;
+  byId("mvCloseBtn").onclick = closeMediaViewer;
+  byId("mvFitBtn").onclick = function () {
+    if (!State.mvCanToggle) return;
+    State.mvScrollMode = !State.mvScrollMode;
+    applyMediaViewerLayout();
+  };
+  byId("mvStage").onclick = function (ev) {
+    var e = ev || window.event;
+    if (e && e.target === byId("mvStage")) closeMediaViewer();
+  };
+
+  var streamEl = byId("msgStream");
+  if (streamEl) {
+    streamEl.onclick = function (ev) {
+      var e = ev || window.event;
+      var node = e ? (e.target || e.srcElement) : null;
+      while (node && node !== streamEl) {
+        if (node.getAttribute) {
+          var vUrl = node.getAttribute("data-view-url");
+          if (vUrl) {
+            var mName = node.getAttribute("data-media-name") || "";
+            var isGif = node.getAttribute("data-is-gif") === "1";
+            openMediaViewer(vUrl, mName, isGif);
+            return;
+          }
+        }
+        node = node.parentNode;
+      }
+    };
+    if (streamEl.addEventListener) {
+      streamEl.addEventListener("error", function (ev) {
+        var e = ev || window.event;
+        var tgt = e ? (e.target || e.srcElement) : null;
+        if (!tgt || !hasClass(tgt, "media-thumb")) return;
+        var frame = tgt.parentNode;
+        var card = frame ? frame.parentNode : null;
+        if (card && hasClass(card, "media-card") && !hasClass(card, "err")) {
+          card.className = card.className + " err";
+        }
+        if (frame && hasClass(frame, "media-frame")) {
+          frame.textContent = "图片暂不可用";
+        }
+      }, true);
+    }
+  }
 
   mkCanvas.ontouchstart = mkStart;
   mkCanvas.ontouchmove = mkMove;
@@ -2311,6 +2621,7 @@
   syncReplyControls();
   bindOverscrollGuard();
   bindRailPullRefresh();
+  loadEnvs(false);
   loadConvs(false);
   if (ORCA_ENABLED && State.activeConvId) {
     State.initialDetailSent = true;

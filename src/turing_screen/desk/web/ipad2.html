@@ -23,6 +23,7 @@ __IPAD2_CSS__
         <div class="top-left">
           <span class="top-title" id="topTitle">Orca 阅读</span>
           <span class="inline-status" id="inlineStatus"></span>
+          <span class="tag env" id="tagEnv" style="display:none;"></span>
           <span class="tag engine" id="tagEngine" style="display:none;"></span>
           <span class="tag model" id="tagModel" style="display:none;"></span>
           <span class="tag effort" id="tagEffort" style="display:none;"></span>
@@ -60,6 +61,7 @@ __IPAD2_CSS__
         <div class="rail-list" id="convList">
           <div class="rail-empty">正在读取会话列表…</div>
         </div>
+        <div class="rail-envs" id="railEnvs" style="display:none;"></div>
       </div>
 
       <!-- Taller floating Left edge handle (18x76px, shown only when Left Rail is collapsed) -->
@@ -185,6 +187,24 @@ __IPAD2_CSS__
       <div class="mk-foot">
         <input type="text" class="mk-caption" id="markupCaption" placeholder="附言（可选），如：红圈这里字体再大一点…">
         <button type="button" class="send-btn mk-send-btn" id="markupSendBtn" disabled>发送标注图</button>
+      </div>
+    </div>
+
+    <!-- Flat full-screen media / GIF lightbox (releases memory on close) -->
+    <div class="mv-overlay" id="mediaOverlay">
+      <div class="mv-hdr">
+        <div class="mv-hdr-left">
+          <span class="mv-badge" id="mvBadge">GIF 动图</span>
+          <span class="mv-title" id="mvTitle">查看图片</span>
+        </div>
+        <div class="mv-tools">
+          <button type="button" class="mv-btn" id="mvFitBtn" style="display:none;">整图缩放</button>
+          <button type="button" class="mv-btn close" id="mvCloseBtn">× 关闭</button>
+        </div>
+      </div>
+      <div class="mv-stage" id="mvStage">
+        <div class="mv-status" id="mvStatus">正在加载…</div>
+        <img id="mvImg" class="mv-img" alt="" style="display:none;">
       </div>
     </div>
 

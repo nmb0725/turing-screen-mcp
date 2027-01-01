@@ -72,6 +72,7 @@ class DeskSuggestSelectRequest(BaseModel):
 
 class DeskSuggestSendRequest(BaseModel):
     text: str = ""
+    env: str = "local"
 
 
 class DeskIpad2PhotoRequest(BaseModel):
@@ -438,23 +439,39 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
 
     # --- Optional Local Suggest + Orca Conversations endpoints ---
 
+    @router.get("/api/desk/orca/environments")
+    async def api_desk_orca_environments(refresh: int = 0) -> JSONResponse:
+        hub = _require_desk_orca_hub(runtime)
+        code, data = await asyncio.to_thread(hub.list_environments, force=(refresh == 1))
+        return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
     @router.get("/api/desk/orca/conversations")
-    async def api_desk_orca_conversations(limit: int = 8, refresh: int = 0) -> JSONResponse:
+    async def api_desk_orca_conversations(
+        limit: int = 8,
+        refresh: int = 0,
+        env: str = "local",
+    ) -> JSONResponse:
         hub = _require_desk_orca_hub(runtime)
         code, data = await asyncio.to_thread(
             hub.list_conversations,
             limit=limit,
             force=(refresh == 1),
+            env=env,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
     @router.get("/api/desk/orca/conversations/{session_id}")
-    async def api_desk_orca_conversation_detail(session_id: str, limit: int = 16) -> JSONResponse:
+    async def api_desk_orca_conversation_detail(
+        session_id: str,
+        limit: int = 16,
+        env: str = "local",
+    ) -> JSONResponse:
         hub = _require_desk_orca_hub(runtime)
         code, data = await asyncio.to_thread(
             hub.read_conversation,
             session_id,
             limit=limit,
+            env=env,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
@@ -462,12 +479,15 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
     async def api_desk_orca_conversation_send(
         session_id: str,
         req: DeskSuggestSendRequest,
+        env: str | None = None,
     ) -> JSONResponse:
         hub = _require_desk_orca_hub(runtime)
+        eff_env = env if env is not None else req.env
         code, data = await asyncio.to_thread(
             hub.send_conversation_reply,
             session_id,
             req.text,
+            env=eff_env,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
@@ -490,6 +510,7 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
         before: str | None = None,
         if_key: str | None = None,
         list_ts: int | None = None,
+        env: str = "local",
     ) -> JSONResponse:
         hub = _require_desk_orca_hub(runtime)
         code, data = await asyncio.to_thread(
@@ -499,6 +520,7 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
             before=before,
             if_key=if_key,
             list_ts=list_ts,
+            env=env,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
 
@@ -515,6 +537,34 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
             caption=req.caption,
         )
         return JSONResponse(data, status_code=code, headers={"Cache-Control": "no-store"})
+
+    @router.get("/api/desk/ipad2/media/{token}")
+    async def api_desk_ipad2_media(
+        token: str,
+        mode: str = "thumb",
+        t: str | None = None,
+    ) -> Response:
+        _ = t
+        hub = _require_desk_orca_hub(runtime)
+        code, payload, media_type, err = await asyncio.to_thread(
+            hub.read_chat_media,
+            token,
+            mode=mode,
+        )
+        if code != 200 or payload is None:
+            return JSONResponse(
+                {"ok": False, "error": err or "Media unavailable"},
+                status_code=code,
+                headers={"Cache-Control": "no-store"},
+            )
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @router.post("/api/desk/ipad2/conversations/{session_id}/tidy")
     async def api_desk_ipad2_conversation_tidy(session_id: str) -> JSONResponse:

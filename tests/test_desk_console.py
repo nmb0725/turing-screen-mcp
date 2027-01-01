@@ -874,6 +874,7 @@ def test_desk_html_css_js_ios12_es5_and_assets(tmp_path):
     assert 'id="orcaCompactBtn"' in html and 'id="orcaClearBtn"' in html and 'id="suggToggleBtn"' in html and 'id="orcaFontDecBtn"' in html
     assert 'id="orcaTidyBtn"' in html and 'id="orcaDrBtn"' in html and 'id="orcaHelperBtn"' in html
     assert 'id="orcaDrModal"' in html and 'id="orcaHpModal"' in html
+    assert 'id="orcaEnvBar"' in html and 'id="threadEnvPill"' in html and "/api/desk/orca/environments" in html
     assert "/tidy" in html and "/deep-review" in html and "/helper" in html
     assert "/api/desk/ipad2/conversations/" in html and "/api/desk/orca/conversations?limit=20" in html
     assert "ctx-chip" in html and "conv-branch" in html
@@ -3042,6 +3043,9 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
         'id="leftRailHandle"',
         'id="railCollapseBtn"',
         'id="railPullHint"',
+        'id="railEnvs"',
+        'id="tagEnv"',
+        '/api/desk/orca/environments',
         'bindRailPullRefresh',
         'RAIL_PULL_TRIGGER_PX',
         'id="leftRailBadge"',
@@ -3083,6 +3087,13 @@ def test_ipad2_html_css_js_ios9_es5_and_zero_bloat(tmp_path):
         'id="suggCycleBtn"',
         'id="markupCanvas"',
         'id="mkRotateBtn"',
+        'id="mediaOverlay"',
+        'id="mvImg"',
+        'id="mvStage"',
+        'id="mvCloseBtn"',
+        "openMediaViewer",
+        "closeMediaViewer",
+        "BLANK_GIF_URI",
         "scrollToLastAiStart",
         "updateBotBtn",
         "preventBounceTouchStart",
@@ -3315,3 +3326,614 @@ timers.shift().fn();
 assert.equal(hintEl.className, "rail-pull");
 """
     subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
+
+
+def test_desk_orca_remote_environments_read_and_send(tmp_path):
+    clk = _FakeClock()
+    rt, *_, hub, _ = _make_runtime(tmp_path, orca_enabled=True, desk_enabled=True, clock=clk)
+    env_calls = 0
+    agent_calls: list[list[str]] = []
+    suggest_send_called = False
+    options_called = False
+    remote_fail_send = False
+    remote_msg_text = "alpha " + ("L" * 2600)
+    now_ms = int(clk() * 1000)
+
+    def _suggest_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+        nonlocal suggest_send_called
+        if len(cmd) > 5 and cmd[5] == "suggest.send":
+            suggest_send_called = True
+        return 0, json.dumps({"ok": True, "result": {"result": {"ok": True, "message": "should not happen"}}}), ""
+
+    def _agent_runner(cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+        nonlocal env_calls
+        agent_calls.append(cmd)
+        if cmd[1:3] == ["environment", "list"]:
+            env_calls += 1
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "environments": [
+                            {"id": "env-84", "name": "84", "hostPlatform": "linux", "lastUsedAt": 1000},
+                            {"id": "env-249", "name": "192.168.31.249", "hostPlatform": "win32", "lastUsedAt": 3000},
+                            {"id": "env-86", "name": "192.168.31.86", "hostPlatform": "win32", "lastUsedAt": 2000},
+                        ]
+                    },
+                }
+            ), ""
+        if cmd[1:3] == ["agent", "list"]:
+            env_val = cmd[cmd.index("--environment") + 1]
+            if env_val == "192.168.31.249":
+                return 0, json.dumps(
+                    {
+                        "ok": True,
+                        "result": {
+                            "agents": [
+                                {
+                                    "orcaSessionId": "rem-blekey-111",
+                                    "kind": "chat",
+                                    "agent": "antigravity",
+                                    "state": "done",
+                                    "worktreeId": "wt::E:\\git\\footkey",
+                                    "workspace": "main",
+                                    "title": "BLEKey Switch",
+                                    "lastAssistantMessage": "OK",
+                                    "updatedAt": now_ms - 1000,
+                                }
+                            ]
+                        },
+                    }
+                ), ""
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agents": [
+                            {
+                                "orcaSessionId": "local-sess-111",
+                                "kind": "chat",
+                                "agent": "pi",
+                                "state": "done",
+                                "worktreeId": "wt::/tmp/local-proj",
+                                "workspace": "main",
+                                "title": "Local Task",
+                                "lastAssistantMessage": "Hi",
+                                "updatedAt": now_ms - 2000,
+                            }
+                        ]
+                    },
+                }
+            ), ""
+        if cmd[1:3] == ["agent", "read"]:
+            return 0, json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "agent": "antigravity",
+                        "kind": "chat",
+                        "state": "done",
+                        "entries": [
+                            {"kind": "message", "role": "user", "text": "check blekey"},
+                            {"kind": "tool", "name": "read_file", "state": "completed"},
+                            {"kind": "message", "role": "assistant", "text": remote_msg_text},
+                        ],
+                    },
+                }
+            ), ""
+        if cmd[1:3] == ["agent", "send"]:
+            if remote_fail_send:
+                return 1, "", "remote offline"
+            return 0, json.dumps({"ok": True, "result": {"accepted": True}}), ""
+        return 1, "", "unsupported"
+
+    def _opts_fn(_sids: list[str]) -> dict[str, dict[str, str]]:
+        nonlocal options_called
+        options_called = True
+        return {}
+
+    hub.suggest._runner = _suggest_runner
+    hub._agent_runner = _agent_runner
+    hub._custom_options_fn = True
+    hub._session_options_fn = _opts_fn
+    hub.suggest._state["available"] = True
+    hub.suggest._state["activeSessionId"] = "rem-blekey-111"
+    hub.suggest._state["workspaceKey"] = "ws-local"
+
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    # 1. Environments: local first, then sorted by lastUsedAt desc, cached 60s, refresh=1 bypasses
+    e1 = client.get("/api/desk/orca/environments")
+    assert e1.status_code == 200
+    envs = e1.json()["environments"]
+    assert [e["id"] for e in envs] == ["local", "192.168.31.249", "192.168.31.86", "84"]
+    assert envs[0]["short_label"] == "本机" and envs[0]["is_local"] is True
+    assert envs[1]["short_label"] == "249" and envs[1]["is_local"] is False
+    assert envs[3]["short_label"] == "84"
+    assert env_calls == 1
+    clk.advance(10.0)
+    assert client.get("/api/desk/orca/environments").status_code == 200
+    assert env_calls == 1
+    assert client.get("/api/desk/orca/environments?refresh=1").status_code == 200
+    assert env_calls == 2
+
+    # 2. Invalid env rejected with 400 on list, read, reader, and send
+    for bad in ("--bad", "foo bar"):
+        assert client.get("/api/desk/orca/conversations", params={"env": bad}).status_code == 400
+        assert client.get("/api/desk/orca/conversations/rem-blekey-111", params={"env": bad}).status_code == 400
+        assert client.get("/api/desk/ipad2/conversations/rem-blekey-111", params={"env": bad}).status_code == 400
+        assert client.post("/api/desk/orca/conversations/rem-blekey-111/send", json={"text": "hi", "env": bad}).status_code == 400
+
+    # 3. Remote list runs --environment, skips local SQLite options, parses Windows backslash path, isolates cache from local
+    rl = client.get("/api/desk/orca/conversations?limit=15&env=192.168.31.249")
+    assert rl.status_code == 200
+    rld = rl.json()
+    assert rld["env"] == "192.168.31.249"
+    assert len(rld["conversations"]) == 1
+    assert rld["conversations"][0]["workspace"] == "footkey"
+    assert rld["conversations"][0]["env"] == "192.168.31.249"
+    assert options_called is False
+    assert agent_calls[-1][1:4] == ["agent", "list", "--environment"]
+    assert agent_calls[-1][4] == "192.168.31.249"
+
+    ll = client.get("/api/desk/orca/conversations?limit=15")
+    assert ll.status_code == 200
+    assert ll.json()["env"] == "local"
+    assert ll.json()["conversations"][0]["id"] == "local-sess-111"
+    assert options_called is True
+
+    # 4. Remote reader skips local SQLite, requests --limit 100, keeps >2400 chars, content-based sync_key detects same-count change
+    p1 = client.get("/api/desk/ipad2/conversations/rem-blekey-111?limit=50&env=192.168.31.249")
+    assert p1.status_code == 200
+    d1 = p1.json()
+    assert d1["ok"] is True and d1["source"] == "remote_cli" and d1["env"] == "192.168.31.249"
+    assert d1["title"] == "BLEKey Switch" and d1["workspace"] == "footkey"
+    assert d1["context_percent"] is None
+    assert "L" * 2600 in d1["messages"][-1]["html"]
+    read_cmd = [c for c in agent_calls if c[1:3] == ["agent", "read"]][-1]
+    assert "--environment" in read_cmd and read_cmd[read_cmd.index("--environment") + 1] == "192.168.31.249"
+    assert read_cmd[read_cmd.index("--limit") + 1] == "100"
+
+    psame = client.get(f"/api/desk/ipad2/conversations/rem-blekey-111?limit=50&env=192.168.31.249&if_key={d1['sync_key']}")
+    assert psame.status_code == 200
+    assert psame.json()["unchanged"] is True and psame.json()["source"] == "remote_cli"
+
+    remote_msg_text = "beta updated reply"
+    pchanged = client.get(f"/api/desk/ipad2/conversations/rem-blekey-111?limit=50&env=192.168.31.249&if_key={d1['sync_key']}")
+    assert pchanged.status_code == 200
+    dchg = pchanged.json()
+    assert dchg["unchanged"] is False and dchg["sync_key"] != d1["sync_key"]
+    assert "beta updated reply" in dchg["messages"][-1]["html"]
+
+    # 5. Remote send passes --environment and NEVER falls back to Local Suggest on failure
+    sr_ok = client.post("/api/desk/orca/conversations/rem-blekey-111/send", json={"text": "hello 249", "env": "192.168.31.249"})
+    assert sr_ok.status_code == 200 and sr_ok.json()["env"] == "192.168.31.249"
+    send_cmd = [c for c in agent_calls if c[1:3] == ["agent", "send"]][-1]
+    assert send_cmd[send_cmd.index("--environment") + 1] == "192.168.31.249"
+
+    remote_fail_send = True
+    sr_fail = client.post("/api/desk/orca/conversations/rem-blekey-111/send", json={"text": "fail 249", "env": "192.168.31.249"})
+    assert sr_fail.status_code == 503 and sr_fail.json()["ok"] is False
+    assert suggest_send_called is False
+
+
+def test_desk_orca_env_switch_disables_local_only_controls():
+    node = shutil.which("node")
+    if not node:
+        return
+    js = (_WEB_DIR / "app.js").read_text(encoding="utf-8")
+    util_src = js[js.index("  var Util = {"):js.index("  var Api = {")]
+    orca_src = js[js.index("  var OrcaView = {"):js.index("  var Poll = {")]
+    poll_src = js[js.index("  var Poll = {"):js.index("  var App = {")]
+    script = """
+var assert = require("node:assert/strict");
+var ORCA_ENABLED = true;
+var ORCA_FONT_STEPS = [11, 12.5, 14];
+var els = {};
+function makeEl(id) {
+  return {
+    id: id,
+    className: "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    placeholder: "",
+    title: "",
+    disabled: false,
+    type: "",
+    style: { display: "" },
+    children: [],
+    scrollHeight: 200,
+    scrollTop: 0,
+    clientHeight: 100,
+    appendChild: function (c) { this.children.push(c); },
+    onclick: null
+  };
+}
+[
+  "orcaEnvBar", "orcaConvVertical", "orcaConvCount", "orcaTopDot", "orcaTopSummary",
+  "orcaTranscript", "orcaCompactBtn", "orcaClearBtn", "orcaTidyBtn", "orcaDrBtn",
+  "orcaHelperBtn", "suggRefreshBtn", "suggBox", "suggToggleBtn", "suggTitle",
+  "suggList", "orcaStatusTxt", "orcaSendBtn", "orcaReplyInput", "threadDot",
+  "threadName", "threadStatePill", "threadEnvPill", "threadAgentPill",
+  "threadModelPill", "threadEffortPill", "threadCtxPill"
+].forEach(function (id) { els[id] = makeEl(id); });
+var document = {
+  hidden: false,
+  getElementById: function (id) { return els[id] || null; },
+  createElement: function (tag) { return makeEl(tag); }
+};
+var HaView = { updateTopSummary: function () {} };
+var State = {
+  activeMode: "orca",
+  dimmed: false,
+  orcaEnvs: [
+    { id: "local", name: "本机", short_label: "本机", is_local: true },
+    { id: "192.168.31.249", name: "192.168.31.249", short_label: "249", is_local: false }
+  ],
+  activeOrcaEnv: "local",
+  activeOrcaEnvLabel: "本机",
+  orcaEnvGen: 0,
+  orcaConvs: [],
+  orcaWaitingCount: 0,
+  orcaWorkingCount: 0,
+  activeConvId: "local-1",
+  activeConvMeta: { id: "local-1", workspace: "local-ws", title: "Local", agent: "Pi", state: "done", state_label: "已完成" },
+  activeConvFilter: "all",
+  orcaMessages: [],
+  orcaHasMore: false,
+  orcaNextBefore: "",
+  orcaSyncKey: "",
+  orcaLoadedEarlier: false,
+  orcaSqliteCtxPct: null,
+  orcaDetailGen: 0,
+  lastSuggest: { available: true, activeSessionId: "local-1", suggestions: ["继续"] },
+  suggestSyncing: false,
+  suggCollapsed: false,
+  compactArmed: false,
+  compactArmTimer: null,
+  compactBusy: false,
+  clearArmed: false,
+  clearArmTimer: null,
+  clearBusy: false,
+  tidyArmed: false,
+  tidyArmTimer: null,
+  tidyBusy: false,
+  drOpen: false,
+  drBusy: false,
+  hpOpen: false,
+  hpBusy: false,
+  lastRoomsPollAt: 0,
+  lastOrcaListPollAt: 0,
+  lastOrcaDetailPollAt: 0
+};
+var reqs = [];
+var Api = {
+  json: function (method, url, payload, timeout, cb) {
+    reqs.push({ method: method, url: url, payload: payload, cb: cb });
+  }
+};
+function setTimeout() { return 1; }
+function clearTimeout() {}
+""" + util_src + orca_src + poll_src + """
+// 1. Switch to 249 resets state, sends env query, disables local-only buttons, skips suggest
+OrcaView.selectEnv("192.168.31.249");
+assert.equal(State.activeOrcaEnv, "192.168.31.249");
+assert.equal(State.activeOrcaEnvLabel, "249");
+assert.equal(State.orcaEnvGen, 1);
+assert.equal(els.threadEnvPill.textContent, "远端 249");
+assert.equal(els.threadEnvPill.style.display, "inline-block");
+assert.equal(els.orcaCompactBtn.disabled, true);
+assert.equal(els.orcaClearBtn.disabled, true);
+assert.equal(els.orcaTidyBtn.disabled, true);
+assert.equal(els.orcaDrBtn.disabled, true);
+assert.equal(els.orcaHelperBtn.disabled, true);
+assert.equal(els.suggRefreshBtn.disabled, true);
+assert.ok(els.suggList.innerHTML.indexOf("暂不支持 Local Suggest") >= 0);
+assert.equal(reqs.length, 1);
+assert.equal(reqs[0].url, "/api/desk/orca/conversations?limit=20&env=192.168.31.249&refresh=1");
+
+// Deliver 249 list and verify auto-selected detail includes &env= and keeps local-only disabled
+reqs[0].cb(null, 200, {
+  ok: true,
+  conversations: [
+    { id: "rem-1", workspace: "blekey-8bit", title: "T", agent: "AGY", state: "done", state_label: "已完成" }
+  ]
+});
+assert.equal(State.activeConvId, "rem-1");
+assert.equal(reqs.length, 2);
+assert.equal(reqs[1].url, "/api/desk/ipad2/conversations/rem-1?limit=50&env=192.168.31.249");
+assert.equal(els.orcaCompactBtn.disabled, true);
+assert.equal(els.orcaClearBtn.disabled, true);
+assert.equal(els.orcaTidyBtn.disabled, true);
+assert.equal(els.orcaDrBtn.disabled, true);
+assert.equal(els.orcaHelperBtn.disabled, true);
+
+// Poll.suggest is a no-op on remote env
+Poll.suggest(true);
+assert.equal(reqs.length, 2);
+
+// sendReply includes env
+OrcaView.sendReply("你好 249");
+assert.equal(reqs.length, 3);
+assert.equal(reqs[2].url, "/api/desk/orca/conversations/rem-1/send");
+assert.deepEqual(reqs[2].payload, { text: "你好 249", env: "192.168.31.249" });
+
+// 2. Stale response from previous envGen is ignored after switching back to local
+var staleCb = reqs[1].cb;
+OrcaView.selectEnv("local");
+assert.equal(State.orcaEnvGen, 2);
+assert.equal(els.threadEnvPill.style.display, "none");
+var prevMsgs = State.orcaMessages;
+staleCb(null, 200, { ok: true, agent: "AGY", messages: [{ id: "stale", role: "assistant", html: "<p>stale</p>" }] });
+assert.equal(State.orcaMessages, prevMsgs);
+"""
+    subprocess.run([node, "-"], input=script, text=True, check=True, timeout=10)
+
+
+def test_reader_markdown_images_gifs_and_media_pills():
+    from turing_screen.desk.reader_md import render_markdown_to_html, render_message_blocks_html
+
+    media_map = {
+        "docs/a.gif": {
+            "thumb_url": "/api/desk/ipad2/media/aaa?mode=thumb&t=1",
+            "view_url": "/api/desk/ipad2/media/aaa?mode=gif&t=1",
+            "is_gif": True,
+            "name": "a.gif",
+        },
+        "docs/b.png": {
+            "thumb_url": "/api/desk/ipad2/media/bbb?mode=thumb&t=2",
+            "view_url": "/api/desk/ipad2/media/bbb?mode=view&t=2",
+            "is_gif": False,
+            "name": "b.png",
+        },
+        "file:///abs/a.gif": {
+            "thumb_url": "/api/desk/ipad2/media/aaa?mode=thumb&t=1",
+            "view_url": "/api/desk/ipad2/media/aaa?mode=gif&t=1",
+            "is_gif": True,
+            "name": "a.gif",
+        },
+        "/secret/dir/shot.png": {
+            "thumb_url": "/api/desk/ipad2/media/ccc?mode=thumb&t=3",
+            "view_url": "/api/desk/ipad2/media/ccc?mode=view&t=3",
+            "is_gif": False,
+            "name": "shot.png",
+        },
+        "/secret/dir/annot.jpg": {
+            "thumb_url": "/api/desk/ipad2/media/ddd?mode=thumb&t=4",
+            "view_url": "/api/desk/ipad2/media/ddd?mode=view&t=4",
+            "is_gif": False,
+            "name": "annot.jpg",
+        },
+    }
+
+    def _resolver(ref: str):
+        return media_map.get(ref)
+
+    md = (
+        "![<script> **bold** ~~s~~](docs/a.gif)\n"
+        "![Static preview](docs/b.png)\n"
+        "![Missing image](docs/missing.png)\n\n"
+        "Ref: [a.gif](file:///abs/a.gif) and [a.py](file:///tmp/a.py)\n"
+        "Literal `![code](docs/a.gif)`\n\n"
+        "请查看我用 iPad 标注的图片：/secret/dir/annot.jpg\n"
+    )
+    rendered = render_markdown_to_html(md, media_resolver=_resolver)
+    assert "<a " not in rendered
+    assert "<script>" not in rendered
+    assert "/secret/dir/" not in rendered
+    assert '<div class="msg-media-row">' in rendered
+    assert 'data-view-url="/api/desk/ipad2/media/aaa?mode=gif&amp;t=1"' in rendered
+    assert 'src="/api/desk/ipad2/media/aaa?mode=thumb&amp;t=1"' in rendered
+    assert '<span class="media-badge gif">GIF &#9654;</span>' in rendered
+    assert rendered.count("media-badge gif") == 1
+    assert 'data-view-url="/api/desk/ipad2/media/bbb?mode=view&amp;t=2"' in rendered
+    # Bold/strike markdown must not corrupt image card attributes or captions
+    assert "**bold**" in rendered and "<strong>" not in rendered
+    assert "~~s~~" in rendered and "<del>" not in rendered
+    # Unresolved image becomes chip without stray '!'
+    assert 'class="img-chip">[&#22270;&#29255; &middot; Missing image]' in rendered
+    assert "![Missing" not in rendered
+    # file:// image link renders clickable pill; non-image file:// stays <code>
+    assert 'class="media-pill"' in rendered and "a.gif &middot; GIF" in rendered
+    assert "<code>a.py</code>" in rendered
+    # Inline code image syntax remains literal code
+    assert "<code>![code](docs/a.gif)</code>" in rendered
+    # iPad annotation line shows inline thumbnail without leaking directory path
+    assert 'src="/api/desk/ipad2/media/ddd?mode=thumb&amp;t=4"' in rendered
+    assert "annot.jpg" in rendered
+
+    resolved_blk = render_message_blocks_html(
+        [
+            {"type": "image-ref", "path": "/secret/dir/shot.png"},
+            {"type": "image-ref", "path": "/secret/dir/annot.jpg"},
+        ],
+        media_resolver=_resolver,
+    )
+    assert "/secret/dir/" not in resolved_blk
+    assert resolved_blk.count('<div class="msg-media-row">') == 1
+    assert resolved_blk.count('class="media-card"') == 2
+
+    unresolved_blk = render_message_blocks_html(
+        [{"type": "image-ref", "path": "/secret/dir/shot.png"}],
+        media_resolver=None,
+    )
+    assert "/secret/dir/" not in unresolved_blk
+    assert 'class="img-chip"' in unresolved_blk
+
+
+def test_ipad2_chat_media_thumbnails_gif_and_security(tmp_path):
+    import io
+    import sqlite3
+    from PIL import Image
+
+    ws_dir = tmp_path / "workspace"
+    docs_dir = ws_dir / "docs"
+    docs_dir.mkdir(parents=True)
+    attach_dir = tmp_path / "attachments"
+    attach_dir.mkdir(parents=True)
+
+    # Tall screenshot 1200x4000
+    tall_path = docs_dir / "tall.png"
+    tall_img = Image.new("RGB", (1200, 4000), (240, 245, 250))
+    tall_img.save(tall_path, format="PNG")
+
+    # Multi-frame animated GIF 720x600, 12 frames
+    gif_path = docs_dir / "anim.gif"
+    gif_frames = [
+        Image.new("RGB", (720, 600), ((idx * 20) % 255, (idx * 35) % 255, 160))
+        for idx in range(12)
+    ]
+    gif_frames[0].save(
+        gif_path,
+        format="GIF",
+        save_all=True,
+        append_images=gif_frames[1:],
+        duration=80,
+        loop=0,
+    )
+
+    # Outside file (must be rejected for relative traversal)
+    outside_path = tmp_path / "outside.png"
+    Image.new("RGB", (300, 300), (255, 0, 0)).save(outside_path, format="PNG")
+
+    # Local image-ref attachment
+    att_path = attach_dir / "shot.png"
+    Image.new("RGBA", (600, 400), (40, 120, 200, 180)).save(att_path, format="PNG")
+
+    db_path = tmp_path / "agent-session-domain.db"
+    con = sqlite3.connect(str(db_path))
+    con.executescript(
+        """
+        CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);
+        CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, epoch TEXT, last_activity_at INTEGER DEFAULT 0);
+        CREATE TABLE journal_items (
+          session_id TEXT, epoch TEXT, item_id TEXT, ordinal INTEGER, sequence INTEGER,
+          sequence_index INTEGER, hidden INTEGER, root INTEGER, kind TEXT, message_role TEXT,
+          context_window INTEGER, lifecycle_state TEXT, live_work INTEGER, payload_json TEXT
+        );
+        """
+    )
+    sid = "sess-media-12345"
+    con.execute(
+        "INSERT INTO agent_session_records VALUES (?, ?)",
+        (
+            sid,
+            json.dumps(
+                {
+                    "provider": "antigravity",
+                    "conversationName": "Media Test",
+                    "location": {"workspaceId": f"uuid-123::{ws_dir}"},
+                    "options": {},
+                }
+            ),
+        ),
+    )
+    con.execute("INSERT INTO journal_chat_state VALUES (?, ?, ?, ?)", (sid, f"uuid-123::{ws_dir}", "ep1", 1000))
+    con.execute(
+        "INSERT INTO journal_items VALUES (?, 'ep1', 'm1', 1, 1, 0, 0, 1, 'message', 'assistant', 0, 'done', 0, ?)",
+        (
+            sid,
+            json.dumps(
+                {
+                    "observedAt": 1700000000000,
+                    "body": {
+                        "blocks": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "![动态预览](docs/anim.gif)\n"
+                                    "![长截图](docs/tall.png)\n"
+                                    "![越权](../outside.png)\n"
+                                    f"[anim.gif]({gif_path.as_uri()})\n"
+                                ),
+                            },
+                            {"type": "image-ref", "path": str(att_path)},
+                        ]
+                    },
+                }
+            ),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    rt, *_, hub, _ = _make_runtime(tmp_path / "rt", orca_enabled=True, desk_enabled=True)
+    hub._domain_db_path = db_path
+    hub._custom_options_fn = True
+    hub._agent_runner = lambda cmd, _t: (
+        0,
+        json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "agent": "antigravity",
+                    "entries": [{"kind": "message", "role": "assistant", "text": f"![remote]({att_path})"}],
+                },
+            }
+        ),
+        "",
+    )
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+
+    resp = client.get(f"/api/desk/ipad2/conversations/{sid}?limit=20")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True and data["workspace"] == "workspace"
+    msg_html = data["messages"][0]["html"]
+    assert 'class="img-chip">[&#22270;&#29255; &middot; 越权]</div>' in msg_html
+    assert "outside.png" not in msg_html
+    assert str(ws_dir) not in msg_html and str(att_path) not in msg_html
+
+    gif_m = re.search(r'data-view-url="/api/desk/ipad2/media/([0-9a-f]{24})\?mode=gif&amp;t=\d+"', msg_html)
+    view_tokens = re.findall(r'data-view-url="/api/desk/ipad2/media/([0-9a-f]{24})\?mode=view&amp;t=\d+"', msg_html)
+    assert gif_m is not None and len(view_tokens) >= 2
+    gif_tok = gif_m.group(1)
+    assert gif_tok not in view_tokens
+    tall_m = re.search(
+        r'data-view-url="/api/desk/ipad2/media/([0-9a-f]{24})\?mode=view&amp;t=\d+"[^>]*data-media-name="tall\.png"',
+        msg_html,
+    )
+    assert tall_m is not None
+    tall_tok = tall_m.group(1)
+
+    # GIF thumbnail -> single-frame JPEG
+    r_gt = client.get(f"/api/desk/ipad2/media/{gif_tok}?mode=thumb")
+    assert r_gt.status_code == 200
+    assert r_gt.headers["content-type"] == "image/jpeg"
+    assert r_gt.headers["cache-control"] == "private, max-age=3600"
+    assert r_gt.headers["x-content-type-options"] == "nosniff"
+    with Image.open(io.BytesIO(r_gt.content)) as im:
+        assert getattr(im, "n_frames", 1) == 1
+        assert im.size[0] <= 420 and im.size[1] <= 460
+
+    # GIF view -> budgeted animated GIF
+    r_gv = client.get(f"/api/desk/ipad2/media/{gif_tok}?mode=gif")
+    assert r_gv.status_code == 200
+    assert r_gv.headers["content-type"] == "image/gif"
+    with Image.open(io.BytesIO(r_gv.content)) as im:
+        assert getattr(im, "n_frames", 1) > 1
+        assert max(im.size) <= 520
+
+    # Tall PNG thumbnail -> top-cropped legible width
+    r_tt = client.get(f"/api/desk/ipad2/media/{tall_tok}?mode=thumb")
+    assert r_tt.status_code == 200 and r_tt.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(r_tt.content)) as im:
+        assert 300 <= im.size[0] <= 360 and im.size[1] <= 420
+
+    # Tall PNG full view -> preserves full tall aspect ratio without cropping
+    r_tv = client.get(f"/api/desk/ipad2/media/{tall_tok}?mode=view")
+    assert r_tv.status_code == 200 and r_tv.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(r_tv.content)) as im:
+        assert im.size[0] <= 900 and im.size[1] <= 3000
+        assert im.size[1] > im.size[0] * 2.5
+
+    # Token and mode validation
+    assert client.get("/api/desk/ipad2/media/not-a-valid-token?mode=thumb").status_code == 400
+    assert client.get(f"/api/desk/ipad2/media/{'0' * 24}?mode=thumb").status_code == 404
+    assert client.get(f"/api/desk/ipad2/media/{gif_tok}?mode=raw").status_code == 400
+
+    # Remote env never resolves local filesystem image paths into tokens
+    r_rem = client.get("/api/desk/ipad2/conversations/rem-sess-12345?limit=20&env=192.168.31.249")
+    assert r_rem.status_code == 200
+    assert "/api/desk/ipad2/media/" not in r_rem.json()["messages"][0]["html"]

@@ -907,6 +907,38 @@ button:active:not(:disabled) { opacity: 0.85; }
 .orca-focus-main {
   flex: 1 1 auto;
 }
+.orca-envs {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-wrap: wrap;
+  flex-wrap: wrap;
+  margin: 6px -2px 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+.orca-env-btn {
+  height: 26px;
+  padding: 0 8px;
+  margin: 0 4px 4px 0;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--muted);
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.orca-env-btn.active {
+  background: var(--tint);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.orca-env-btn.remote.active {
+  background: var(--info-bg);
+  border-color: var(--info);
+  color: var(--info);
+}
 .orca-filters {
   display: -webkit-flex;
   display: flex;

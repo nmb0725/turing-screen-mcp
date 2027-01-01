@@ -164,6 +164,7 @@ __STYLE_CSS__
           <div class="chip-cell"><button type="button" class="orca-filter-btn" data-filter="working">运行中</button></div>
         </div>
         <div class="scroll-y" id="orcaConvVertical"></div>
+        <div class="orca-envs" id="orcaEnvBar" style="display:none;"></div>
       </div>
 
       <div class="panel orca-focus-main">
@@ -174,6 +175,7 @@ __STYLE_CSS__
             <span class="pill" id="threadStatePill">待命</span>
           </div>
           <div class="orca-thread-badges" id="threadBadges">
+            <span class="pill info" id="threadEnvPill" style="display:none;"></span>
             <span class="pill" id="threadAgentPill" style="display:none;"></span>
             <span class="pill accent" id="threadModelPill" style="display:none;"></span>
             <span class="pill info" id="threadEffortPill" style="display:none;"></span>

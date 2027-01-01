@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
+import hashlib
+import hmac
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -16,10 +20,10 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps, ImageSequence
 
 from ..renderer.config import DeskConsoleConfig
 from .reader_md import render_markdown_to_html, render_message_blocks_html
@@ -491,6 +495,7 @@ class DeskOrcaHub:
 
     _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{6,80}$")
     _AGENT_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+    _ENV_SELECTOR_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,80}$")
     _SKILL_NATIVE_PREFIX: dict[str, str] = {
         "antigravity": "/",
         "codex": "$",
@@ -531,6 +536,13 @@ class DeskOrcaHub:
         "claude-opus-4-6": "Claude Opus 4.6",
     }
     _ORCA_DOMAIN_DB = os.path.expanduser("~/Library/Application Support/orca/agent-session-domain.db")
+    _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+    _MEDIA_TOKEN_RE = re.compile(r"^[0-9a-f]{24}$")
+    _MEDIA_MAX_FILE_BYTES = 40 * 1024 * 1024
+    _MEDIA_TOKEN_LIMIT = 2048
+    _MEDIA_CACHE_MAX_ITEMS = 128
+    _MEDIA_CACHE_MAX_BYTES = 32 * 1024 * 1024
+    _GIF_MAX_DECODED_BYTES = 20 * 1024 * 1024
 
     def __init__(
         self,
@@ -567,10 +579,16 @@ class DeskOrcaHub:
         self._model_catalog: dict[str, str] = {}
         self._agent_models_catalog: dict[str, dict[str, Any]] = {}
         self._conv_lock = threading.Lock()
-        self._conv_cache_ts = 0.0
-        self._conv_seq = 0
-        self._conv_cache: list[dict[str, Any]] = []
+        self._env_cache_ts = 0.0
+        self._env_cache: list[dict[str, Any]] = []
+        self._conv_caches: dict[str, tuple[float, int, list[dict[str, Any]]]] = {}
         self._helper_sessions: dict[str, tuple[str, str, str]] = {}
+        self._boot_id = secrets.token_hex(4)
+        self._media_secret = secrets.token_bytes(16)
+        self._media_lock = threading.Lock()
+        self._media_tokens: OrderedDict[str, Path] = OrderedDict()
+        self._media_cache: OrderedDict[tuple[str, int, int, str], tuple[bytes, str]] = OrderedDict()
+        self._media_cache_bytes = 0
 
     def is_enabled(self) -> bool:
         return bool(self.cfg.orca_enabled)
@@ -588,7 +606,86 @@ class DeskOrcaHub:
         if not is_active:
             self.suggest.reset()
             with self._conv_lock:
-                self._conv_cache_ts = 0.0
+                self._env_cache_ts = 0.0
+                self._conv_caches.clear()
+
+    @classmethod
+    def _normalize_env(cls, raw_env: str | None) -> tuple[str, str]:
+        clean = str(raw_env or "").strip()
+        if not clean or clean.lower() == "local":
+            return "local", ""
+        if clean.startswith("-") or not cls._ENV_SELECTOR_RE.fullmatch(clean):
+            return "", "Invalid environment"
+        return clean, ""
+
+    @staticmethod
+    def _format_env_short_label(name: str) -> str:
+        clean = str(name or "").strip()
+        if not clean or clean.lower() == "local":
+            return "本机"
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", clean):
+            return clean.rsplit(".", 1)[-1]
+        return clean[:12]
+
+    def _invalidate_conv_cache(self, env: str = "local") -> None:
+        with self._conv_lock:
+            existing = self._conv_caches.get(env)
+            if existing is not None:
+                self._conv_caches[env] = (0.0, existing[1], existing[2])
+
+    def list_environments(self, *, force: bool = False) -> tuple[int, dict[str, Any]]:
+        local_entry: dict[str, Any] = {
+            "id": "local",
+            "name": "本机",
+            "short_label": "本机",
+            "host_platform": "local",
+            "is_local": True,
+        }
+        now = float(self._clock_fn())
+        with self._conv_lock:
+            if not force and self._env_cache_ts > 0.0 and (now - self._env_cache_ts) < 60.0:
+                return 200, {"ok": True, "environments": [dict(x) for x in self._env_cache]}
+
+        ok, result, _err = self._run_orca_json(["environment", "list", "--json"], timeout_sec=5.0)
+        envs: list[dict[str, Any]] = [local_entry]
+        seen = {"local"}
+        if ok and isinstance(result, dict):
+            raw_envs = [e for e in (result.get("environments") or []) if isinstance(e, dict)]
+            raw_envs.sort(
+                key=lambda e: int(e.get("lastUsedAt") or e.get("updatedAt") or 0),
+                reverse=True,
+            )
+            for entry in raw_envs:
+                raw_name = str(entry.get("name") or "").strip()
+                raw_id = str(entry.get("id") or "").strip()
+                selector = ""
+                for raw_cand in (raw_name, raw_id):
+                    if not raw_cand or raw_cand.lower() == "local":
+                        continue
+                    cand, err_msg = self._normalize_env(raw_cand)
+                    if not err_msg and cand:
+                        selector = cand
+                        break
+                if not selector:
+                    continue
+                key = selector.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                display_name = raw_name or selector
+                envs.append(
+                    {
+                        "id": selector,
+                        "name": display_name,
+                        "short_label": self._format_env_short_label(display_name),
+                        "host_platform": str(entry.get("hostPlatform") or "").strip(),
+                        "is_local": False,
+                    }
+                )
+            with self._conv_lock:
+                self._env_cache = envs
+                self._env_cache_ts = float(self._clock_fn())
+        return 200, {"ok": True, "environments": [dict(x) for x in envs]}
 
     def get_suggest_state(
         self,
@@ -889,11 +986,11 @@ class DeskOrcaHub:
         wt = str(worktree_id or "").strip()
         ws = str(raw_workspace or "").strip()
         if "::" in wt:
-            wt_path = wt.split("::", 1)[1].strip().rstrip("/\\")
+            wt_path = wt.split("::", 1)[1].strip().replace("\\", "/").rstrip("/")
             base = os.path.basename(wt_path) if wt_path else ""
             if base:
                 if ws and base.lower() == ws.lower():
-                    if "/worktrees/" in wt_path.replace("\\", "/"):
+                    if "/worktrees/" in wt_path:
                         parent = os.path.basename(os.path.dirname(wt_path))
                         if parent and parent.lower() != "worktrees":
                             return parent, ws
@@ -906,17 +1003,23 @@ class DeskOrcaHub:
         *,
         limit: int = 8,
         force: bool = False,
+        env: str = "local",
     ) -> tuple[int, dict[str, Any]]:
+        norm_env, env_err = self._normalize_env(env)
+        if env_err:
+            return 400, {"ok": False, "error": env_err, "conversations": []}
         clamped = max(1, min(20, int(limit)))
         now = float(self._clock_fn())
         with self._conv_lock:
-            if not force and self._conv_cache_ts > 0.0 and (now - self._conv_cache_ts) < 3.0:
-                cached = list(self._conv_cache)
-                seq = self._conv_seq
+            entry = self._conv_caches.get(norm_env)
+            if entry is not None and not force and entry[0] > 0.0 and (now - entry[0]) < 3.0:
+                cached = list(entry[2])
+                seq = entry[1]
                 waiting_n = sum(1 for c in cached if c["state"] == "waiting")
                 working_n = sum(1 for c in cached if c["state"] == "working")
                 return 200, {
                     "ok": True,
+                    "env": norm_env,
                     "seq": seq,
                     "conversations": cached[:clamped],
                     "waiting_count": waiting_n,
@@ -924,11 +1027,11 @@ class DeskOrcaHub:
                 }
 
         ok, result, err = self._run_orca_json(
-            ["agent", "list", "--environment", "local", "--json"],
+            ["agent", "list", "--environment", norm_env, "--json"],
             timeout_sec=6.0,
         )
         if not ok:
-            return 503, {"ok": False, "error": err, "conversations": []}
+            return 503, {"ok": False, "env": norm_env, "error": err, "conversations": []}
 
         raw_agents = result.get("agents") if isinstance(result, dict) else []
         sids = [
@@ -936,12 +1039,17 @@ class DeskOrcaHub:
             for item in (raw_agents or [])
             if isinstance(item, dict) and str(item.get("orcaSessionId") or "").strip()
         ]
-        try:
-            opts_map = self._session_options_fn(sids) or {}
-        except Exception:
+        if norm_env == "local":
+            try:
+                opts_map = self._session_options_fn(sids) or {}
+            except Exception:
+                opts_map = {}
+            ctx_map = self._batch_read_sqlite_context_percents(sids)
+            catalog = self._get_model_catalog()
+        else:
             opts_map = {}
-        ctx_map = self._batch_read_sqlite_context_percents(sids)
-        catalog = self._get_model_catalog()
+            ctx_map = {}
+            catalog = {}
 
         items: list[dict[str, Any]] = []
         for item in raw_agents or []:
@@ -978,6 +1086,7 @@ class DeskOrcaHub:
                 {
                     "_rank": rank,
                     "id": sid,
+                    "env": norm_env,
                     "kind": str(item.get("kind") or "chat"),
                     "agent": self._AGENT_BADGES.get(agent_raw.lower(), agent_raw or "Agent"),
                     "agent_id": agent_raw.lower(),
@@ -995,30 +1104,43 @@ class DeskOrcaHub:
                 }
             )
         items.sort(key=lambda x: (x["_rank"], -x["updated_at"]))
-        for entry in items:
-            entry.pop("_rank", None)
+        for entry_item in items:
+            entry_item.pop("_rank", None)
 
         with self._conv_lock:
-            if items != self._conv_cache or self._conv_seq == 0:
-                self._conv_seq += 1
-            self._conv_cache = items
-            self._conv_cache_ts = float(self._clock_fn())
-            seq = self._conv_seq
+            prev_entry = self._conv_caches.get(norm_env)
+            prev_seq = prev_entry[1] if prev_entry is not None else 0
+            prev_items = prev_entry[2] if prev_entry is not None else []
+            seq = prev_seq + 1 if (items != prev_items or prev_seq == 0) else prev_seq
+            ts_now = float(self._clock_fn())
+            self._conv_caches[norm_env] = (ts_now, seq, items)
 
         waiting_n = sum(1 for c in items if c["state"] == "waiting")
         working_n = sum(1 for c in items if c["state"] == "working")
         return 200, {
             "ok": True,
+            "env": norm_env,
             "seq": seq,
             "conversations": items[:clamped],
             "waiting_count": waiting_n,
             "working_count": working_n,
         }
 
-    def read_conversation(self, session_id: str, *, limit: int = 16) -> tuple[int, dict[str, Any]]:
+    def read_conversation(
+        self,
+        session_id: str,
+        *,
+        limit: int = 16,
+        env: str = "local",
+        truncate_chars: int | None = 2400,
+        max_messages: int | None = 10,
+    ) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
             return 400, {"ok": False, "error": "Invalid session_id"}
+        norm_env, env_err = self._normalize_env(env)
+        if env_err:
+            return 400, {"ok": False, "error": env_err}
         clamped = max(1, min(100, int(limit)))
         ok, result, err = self._run_orca_json(
             [
@@ -1026,7 +1148,7 @@ class DeskOrcaHub:
                 "read",
                 f"orca_session_id:{clean_id}",
                 "--environment",
-                "local",
+                norm_env,
                 "--limit",
                 str(clamped),
                 "--json",
@@ -1034,7 +1156,7 @@ class DeskOrcaHub:
             timeout_sec=8.0,
         )
         if not ok:
-            return 503, {"ok": False, "error": err, "messages": []}
+            return 503, {"ok": False, "env": norm_env, "error": err, "messages": []}
 
         entries = result.get("entries") if isinstance(result, dict) else []
         messages: list[dict[str, Any]] = []
@@ -1045,28 +1167,36 @@ class DeskOrcaHub:
             if not text:
                 continue
             role = "user" if str(entry.get("role") or "").lower() == "user" else "assistant"
-            truncated = len(text) > 2400
+            truncated = bool(truncate_chars is not None and truncate_chars > 0 and len(text) > truncate_chars)
+            out_text = (text[:truncate_chars] + "…") if truncated else text
             messages.append(
                 {
                     "role": role,
-                    "text": text[:2400] + ("…" if truncated else ""),
+                    "text": out_text,
                     "truncated": truncated,
                 }
             )
-        messages = messages[-10:]
+        if max_messages is not None and max_messages > 0:
+            messages = messages[-max_messages:]
         agent_raw = str((result or {}).get("agent") or "").strip() if isinstance(result, dict) else ""
-        try:
-            sopt = (self._session_options_fn([clean_id]) or {}).get(clean_id) or {}
-        except Exception:
+        if norm_env == "local":
+            try:
+                sopt = (self._session_options_fn([clean_id]) or {}).get(clean_id) or {}
+            except Exception:
+                sopt = {}
+            catalog = self._get_model_catalog()
+        else:
             sopt = {}
+            catalog = {}
         model_fields = self._enrich_model_fields(
             str(sopt.get("model") or ""),
             str(sopt.get("effort") or ""),
-            self._get_model_catalog(),
+            catalog,
         )
         return 200, {
             "ok": True,
             "id": clean_id,
+            "env": norm_env,
             "kind": str((result or {}).get("kind") or "chat") if isinstance(result, dict) else "chat",
             "agent": self._AGENT_BADGES.get(agent_raw.lower(), agent_raw or "Agent"),
             "state": str((result or {}).get("state") or "") if isinstance(result, dict) else "",
@@ -1093,8 +1223,7 @@ class DeskOrcaHub:
             ):
                 code, res = self.suggest.trigger_context_action(str(ctx_action["command"]))
                 if res.get("ok"):
-                    with self._conv_lock:
-                        self._conv_cache_ts = 0.0
+                    self._invalidate_conv_cache("local")
                 return code, res
         return self.send_conversation_reply(clean_id, "/compact")
 
@@ -1111,8 +1240,7 @@ class DeskOrcaHub:
             if snap.get("available") and str(snap.get("activeSessionId") or "") == clean_id:
                 code, res = self.suggest.trigger_context_action("/clear")
                 if res.get("ok"):
-                    with self._conv_lock:
-                        self._conv_cache_ts = 0.0
+                    self._invalidate_conv_cache("local")
                     return code, res
         return self.send_conversation_reply(clean_id, "/clear")
 
@@ -1182,7 +1310,8 @@ class DeskOrcaHub:
         source_model = ""
 
         with self._conv_lock:
-            for item in self._conv_cache:
+            local_items = (self._conv_caches.get("local") or (0.0, 0, []))[2]
+            for item in local_items:
                 if item.get("id") == clean_id:
                     source_worktree = str(item.get("worktree_id") or "").strip()
                     source_agent = str(item.get("agent_id") or "").strip().lower()
@@ -1333,8 +1462,7 @@ class DeskOrcaHub:
             self._extract_launched_session_id(launch_res),
             before_ids,
         )
-        with self._conv_lock:
-            self._conv_cache_ts = 0.0
+        self._invalidate_conv_cache("local")
         return 200, {
             "ok": True,
             "new_session_id": new_sid,
@@ -1402,9 +1530,10 @@ class DeskOrcaHub:
             return []
         self.list_conversations(limit=20, force=True)
         with self._conv_lock:
+            local_items = (self._conv_caches.get("local") or (0.0, 0, []))[2]
             return [
                 dict(item)
-                for item in self._conv_cache
+                for item in local_items
                 if str(item.get("kind") or "chat").lower() == "chat"
                 and self._normalize_worktree_selector(str(item.get("worktree_id") or "")) == selector
             ]
@@ -1594,8 +1723,7 @@ class DeskOrcaHub:
                 before_ids,
             )
             _record_helper(ret_sid)
-            with self._conv_lock:
-                self._conv_cache_ts = 0.0
+            self._invalidate_conv_cache("local")
             return _helper_ok(
                 "suggest_helper",
                 ret_sid,
@@ -1670,14 +1798,22 @@ class DeskOrcaHub:
             before_ids,
         )
         _record_helper(new_sid)
-        with self._conv_lock:
-            self._conv_cache_ts = 0.0
+        self._invalidate_conv_cache("local")
         return _helper_ok("isolated_launch", new_sid, "已独立拉起轻量会话并发送")
 
-    def send_conversation_reply(self, session_id: str, text: str) -> tuple[int, dict[str, Any]]:
+    def send_conversation_reply(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        env: str = "local",
+    ) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
             return 400, {"ok": False, "error": "Invalid session_id"}
+        norm_env, env_err = self._normalize_env(env)
+        if env_err:
+            return 400, {"ok": False, "error": env_err}
         clean_text = (text or "").strip()
         if not clean_text:
             return 400, {"ok": False, "error": "回复内容为空"}
@@ -1690,26 +1826,30 @@ class DeskOrcaHub:
                 "--text",
                 clean_text,
                 "--environment",
-                "local",
+                norm_env,
                 "--json",
             ],
             timeout_sec=15.0,
         )
         if ok:
-            with self._conv_lock:
-                self._conv_cache_ts = 0.0
-            return 200, {"ok": True, "via": "agent_send", "message": "已发送至会话", "id": clean_id}
+            self._invalidate_conv_cache(norm_env)
+            return 200, {
+                "ok": True,
+                "via": "agent_send",
+                "message": "已发送至会话",
+                "id": clean_id,
+                "env": norm_env,
+            }
 
-        if self.cfg.orca_suggest_enabled:
+        if norm_env == "local" and self.cfg.orca_suggest_enabled:
             snap = self.suggest.snapshot()
             if str(snap.get("activeSessionId") or "") == clean_id:
                 s_code, s_res = self.suggest.send_text(clean_text)
                 if s_res.get("ok"):
-                    with self._conv_lock:
-                        self._conv_cache_ts = 0.0
+                    self._invalidate_conv_cache("local")
                     return s_code, s_res
 
-        return 503, {"ok": False, "error": err or "发送失败"}
+        return 503, {"ok": False, "env": norm_env, "error": err or "发送失败"}
 
     @staticmethod
     def _extract_context_percent_from_usage(cu: Any) -> float | None:
@@ -1771,6 +1911,235 @@ class DeskOrcaHub:
             return time.strftime("%H:%M", msg_lt)
         return time.strftime("%m-%d %H:%M", msg_lt)
 
+    def _resolve_chat_media_path(self, raw_ref: str, base_dir: str = "") -> Path | None:
+        ref = str(raw_ref or "").strip()
+        if ref.startswith("<") and ref.endswith(">"):
+            ref = ref[1:-1].strip()
+        if not ref:
+            return None
+        lower_ref = ref.lower()
+        if lower_ref.startswith(("http://", "https://", "data:", "javascript:", "mailto:")):
+            return None
+        if lower_ref.startswith("file:"):
+            parsed = urlparse(ref)
+            if parsed.netloc not in ("", "localhost"):
+                return None
+            path_str = unquote(parsed.path or "")
+        else:
+            path_str = ref.split("?", 1)[0].split("#", 1)[0]
+        if path_str.startswith("~/"):
+            path_str = os.path.expanduser(path_str)
+        if not path_str:
+            return None
+
+        if os.path.isabs(path_str):
+            cand = Path(path_str)
+            if not cand.exists() and "%" in path_str:
+                cand = Path(unquote(path_str))
+            real = cand.resolve(strict=False)
+        else:
+            if not base_dir:
+                return None
+            base = Path(base_dir).resolve(strict=False)
+            cand = (base / path_str).resolve(strict=False)
+            if not cand.exists() and "%" in path_str:
+                cand = (base / unquote(path_str)).resolve(strict=False)
+            if not cand.is_relative_to(base):
+                return None
+            real = cand
+
+        if real.suffix.lower() not in self._IMAGE_EXTS:
+            return None
+        try:
+            if not real.is_file():
+                return None
+            st = real.stat()
+        except OSError:
+            return None
+        if st.st_size <= 0 or st.st_size > self._MEDIA_MAX_FILE_BYTES:
+            return None
+        return real
+
+    def _register_chat_media(self, raw_ref: str, base_dir: str = "") -> dict[str, Any] | None:
+        real = self._resolve_chat_media_path(raw_ref, base_dir=base_dir)
+        if real is None:
+            return None
+        try:
+            mtime_sec = int(real.stat().st_mtime)
+        except OSError:
+            return None
+        token = hmac.new(self._media_secret, str(real).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+        with self._media_lock:
+            self._media_tokens[token] = real
+            self._media_tokens.move_to_end(token)
+            while len(self._media_tokens) > self._MEDIA_TOKEN_LIMIT:
+                self._media_tokens.popitem(last=False)
+        is_gif = real.suffix.lower() == ".gif"
+        view_mode = "gif" if is_gif else "view"
+        return {
+            "thumb_url": f"/api/desk/ipad2/media/{token}?mode=thumb&t={mtime_sec}",
+            "view_url": f"/api/desk/ipad2/media/{token}?mode={view_mode}&t={mtime_sec}",
+            "is_gif": is_gif,
+            "name": real.name,
+        }
+
+    @staticmethod
+    def _flatten_to_rgb(img: Image.Image) -> Image.Image:
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+
+    @classmethod
+    def _render_static_jpeg(cls, im: Image.Image, *, mode: str) -> bytes:
+        if getattr(im, "n_frames", 1) > 1:
+            im.seek(0)
+        transposed = ImageOps.exif_transpose(im)
+        rgb = cls._flatten_to_rgb(transposed)
+        w, h = rgb.size
+        if mode == "thumb":
+            if h > w * 2.5:
+                new_w = max(1, min(w, 360))
+                new_h = max(1, int(round(h * (new_w / float(w)))))
+                if new_w < w:
+                    rgb = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                crop_h = max(1, min(new_h, 420))
+                if crop_h < new_h:
+                    rgb = rgb.crop((0, 0, rgb.size[0], crop_h))
+            else:
+                rgb.thumbnail((420, 460), Image.Resampling.LANCZOS)
+            quality = 80
+        else:
+            if h > w * 2.0:
+                scale = min(1.0, 900.0 / max(1, w), 3000.0 / max(1, h))
+                nw = max(1, int(round(w * scale)))
+                nh = max(1, int(round(h * scale)))
+                if scale < 1.0:
+                    rgb = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+            else:
+                rgb.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            quality = 85
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+        return buf.getvalue()
+
+    def _render_budgeted_gif(self, real_path: Path, file_size: int, im: Image.Image) -> tuple[bytes, str]:
+        n_frames = int(getattr(im, "n_frames", 1) or 1)
+        if n_frames <= 1:
+            return self._render_static_jpeg(im, mode="view"), "image/jpeg"
+        w, h = im.size
+        if (
+            max(w, h) <= 520
+            and (w * h * 4 * n_frames) <= self._GIF_MAX_DECODED_BYTES
+            and file_size <= 1_500_000
+        ):
+            return real_path.read_bytes(), "image/gif"
+
+        max_edge = 520
+        max_frames = 40
+        step = 1 if n_frames <= max_frames else math.ceil(n_frames / max_frames)
+        kept_est = max(1, math.ceil(n_frames / step))
+        scale = min(1.0, float(max_edge) / float(max(1, max(w, h))))
+        est_decoded = (w * scale) * (h * scale) * 4.0 * kept_est
+        if est_decoded > self._GIF_MAX_DECODED_BYTES:
+            scale *= math.sqrt(float(self._GIF_MAX_DECODED_BYTES) / est_decoded)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+
+        frames: list[Image.Image] = []
+        durations: list[int] = []
+        loop = int(im.info.get("loop", 0) or 0)
+        acc_dur = 0
+        for idx, frame in enumerate(ImageSequence.Iterator(im)):
+            try:
+                raw_dur = int(frame.info.get("duration", 100) or 100)
+            except (TypeError, ValueError):
+                raw_dur = 100
+            acc_dur += max(10, raw_dur)
+            if idx % step == 0:
+                rgba = frame.convert("RGBA")
+                if scale < 1.0:
+                    rgba = rgba.resize((nw, nh), Image.Resampling.BILINEAR)
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                pal = bg.quantize(colors=128, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+                frames.append(pal)
+                durations.append(max(40, acc_dur))
+                acc_dur = 0
+        if durations and acc_dur > 0:
+            durations[-1] += acc_dur
+        if not frames:
+            im.seek(0)
+            return self._render_static_jpeg(im, mode="view"), "image/jpeg"
+        buf = io.BytesIO()
+        frames[0].save(
+            buf,
+            format="GIF",
+            save_all=True,
+            append_images=frames[1:],
+            duration=durations,
+            loop=loop,
+            optimize=True,
+        )
+        return buf.getvalue(), "image/gif"
+
+    def read_chat_media(self, token: str, *, mode: str = "thumb") -> tuple[int, bytes | None, str, str]:
+        clean_tok = str(token or "").strip().lower()
+        if not self._MEDIA_TOKEN_RE.fullmatch(clean_tok):
+            return 400, None, "", "Invalid media token"
+        clean_mode = str(mode or "thumb").strip().lower()
+        if clean_mode not in ("thumb", "view", "gif"):
+            return 400, None, "", "Invalid media mode"
+        with self._media_lock:
+            real_path = self._media_tokens.get(clean_tok)
+            if real_path is not None:
+                self._media_tokens.move_to_end(clean_tok)
+        if real_path is None:
+            return 404, None, "", "Media not found"
+        try:
+            if not real_path.is_file():
+                return 404, None, "", "Media not found"
+            st = real_path.stat()
+        except OSError:
+            return 404, None, "", "Media not found"
+        if st.st_size <= 0:
+            return 404, None, "", "Media not found"
+        if st.st_size > self._MEDIA_MAX_FILE_BYTES:
+            return 413, None, "", "Media too large"
+
+        cache_key = (str(real_path), int(st.st_mtime_ns), int(st.st_size), clean_mode)
+        with self._media_lock:
+            cached = self._media_cache.get(cache_key)
+            if cached is not None:
+                self._media_cache.move_to_end(cache_key)
+                return 200, cached[0], cached[1], ""
+
+        try:
+            with Image.open(real_path) as im:
+                if clean_mode == "gif":
+                    out_bytes, ctype = self._render_budgeted_gif(real_path, int(st.st_size), im)
+                else:
+                    out_bytes = self._render_static_jpeg(im, mode=clean_mode)
+                    ctype = "image/jpeg"
+        except Exception:
+            self._logger.debug("Chat media render failed for %s (mode=%s)", real_path, clean_mode, exc_info=True)
+            return 415, None, "", "Unable to decode image"
+
+        if len(out_bytes) <= 6 * 1024 * 1024:
+            with self._media_lock:
+                prev = self._media_cache.pop(cache_key, None)
+                if prev is not None:
+                    self._media_cache_bytes -= len(prev[0])
+                self._media_cache[cache_key] = (out_bytes, ctype)
+                self._media_cache_bytes += len(out_bytes)
+                while (
+                    len(self._media_cache) > self._MEDIA_CACHE_MAX_ITEMS
+                    or self._media_cache_bytes > self._MEDIA_CACHE_MAX_BYTES
+                ):
+                    _old_k, old_v = self._media_cache.popitem(last=False)
+                    self._media_cache_bytes -= len(old_v[0])
+        return 200, out_bytes, ctype, ""
+
     def _read_sqlite_conversation(
         self,
         session_id: str,
@@ -1788,13 +2157,20 @@ class DeskOrcaHub:
         try:
             db_uri = f"file:{quote(str(db_path))}?mode=ro"
             con = sqlite3.connect(db_uri, uri=True, timeout=1.5)
-            head = con.execute(
-                "SELECT epoch FROM journal_chat_state WHERE session_id = ? AND epoch IS NOT NULL",
-                (session_id,),
-            ).fetchone()
+            try:
+                head = con.execute(
+                    "SELECT epoch, workspace_id FROM journal_chat_state WHERE session_id = ? AND epoch IS NOT NULL",
+                    (session_id,),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                head = con.execute(
+                    "SELECT epoch, '' FROM journal_chat_state WHERE session_id = ? AND epoch IS NOT NULL",
+                    (session_id,),
+                ).fetchone()
             if not head or not head[0]:
                 return None
             epoch = str(head[0])
+            head_workspace_id = str(head[1] or "")
 
             is_working = False
             try:
@@ -1822,7 +2198,7 @@ class DeskOrcaHub:
                 tip_sig = f"{int(tip_row[0])}:{int(tip_row[1])}:{int(tip_row[2])}:{int(tip_row[3] or 0)}"
             else:
                 tip_sig = "empty"
-            sync_key = f"{epoch}|{tip_sig}|{1 if is_working else 0}"
+            sync_key = f"{self._boot_id}|{epoch}|{tip_sig}|{1 if is_working else 0}"
             global_activity_at = 0
             other_updated_ids: list[str] = []
             try:
@@ -1859,6 +2235,7 @@ class DeskOrcaHub:
             provider = ""
             title = ""
             workspace = ""
+            base_dir = ""
             raw_model = ""
             raw_effort = ""
             if rec_row and rec_row[0]:
@@ -1870,7 +2247,17 @@ class DeskOrcaHub:
                     provider = str(rec.get("provider") or "").strip()
                     title = str(rec.get("conversationName") or "").strip()
                     launch_dir = str(rec.get("launchDirectory") or "").strip().rstrip("/\\")
-                    workspace = os.path.basename(launch_dir) if launch_dir else ""
+                    base_dir = launch_dir
+                    if not base_dir:
+                        loc = rec.get("location") if isinstance(rec.get("location"), dict) else {}
+                        for ws_raw in (loc.get("workspaceId"), head_workspace_id):
+                            ws_str = str(ws_raw or "").strip()
+                            if "::" in ws_str:
+                                cand_dir = ws_str.split("::", 1)[1].strip().rstrip("/\\")
+                                if cand_dir and os.path.isabs(cand_dir):
+                                    base_dir = cand_dir
+                                    break
+                    workspace = os.path.basename(base_dir) if base_dir else ""
                     opts = rec.get("options") if isinstance(rec.get("options"), dict) else {}
                     raw_model = self._parse_model_option(opts.get("model"))
                     raw_effort = str(
@@ -1879,6 +2266,12 @@ class DeskOrcaHub:
                         or opts.get("thinkingLevel")
                         or ""
                     ).strip().lower()
+            if not base_dir and "::" in head_workspace_id:
+                cand_dir = head_workspace_id.split("::", 1)[1].strip().rstrip("/\\")
+                if cand_dir and os.path.isabs(cand_dir):
+                    base_dir = cand_dir
+                    if not workspace:
+                        workspace = os.path.basename(base_dir)
 
             ctx_pct: float | None = None
             cw_row = con.execute(
@@ -1932,6 +2325,9 @@ class DeskOrcaHub:
             sliced = rows[:limit]
             sliced.reverse()
 
+            def _media_resolver(ref: str) -> dict[str, Any] | None:
+                return self._register_chat_media(ref, base_dir=base_dir)
+
             messages: list[dict[str, Any]] = []
             for item_id, seq, seq_idx, ordinal, msg_role, payload_raw in sliced:
                 try:
@@ -1941,7 +2337,11 @@ class DeskOrcaHub:
                 body = payload.get("body") if isinstance(payload, dict) and isinstance(payload.get("body"), dict) else {}
                 blocks = body.get("blocks") if isinstance(body.get("blocks"), list) else None
                 fallback_text = str(body.get("text") or "") if isinstance(body, dict) else ""
-                rendered_html = render_message_blocks_html(blocks, fallback_text=fallback_text)
+                rendered_html = render_message_blocks_html(
+                    blocks,
+                    fallback_text=fallback_text,
+                    media_resolver=_media_resolver,
+                )
                 if not rendered_html:
                     continue
                 seq_key = f"{int(seq)}:{int(seq_idx)}:{int(ordinal)}"
@@ -1998,10 +2398,14 @@ class DeskOrcaHub:
         before: str | None = None,
         if_key: str | None = None,
         list_ts: int | None = None,
+        env: str = "local",
     ) -> tuple[int, dict[str, Any]]:
         clean_id = self._clean_session_id(session_id)
         if not self._SESSION_ID_RE.fullmatch(clean_id):
             return 400, {"ok": False, "error": "Invalid session_id"}
+        norm_env, env_err = self._normalize_env(env)
+        if env_err:
+            return 400, {"ok": False, "error": env_err}
         clamped = max(10, min(200, int(limit)))
 
         def _fallback_suggest_ctx_pct() -> Any:
@@ -2012,71 +2416,120 @@ class DeskOrcaHub:
                 return snap.get("contextPercent")
             return None
 
-        sql_res = self._read_sqlite_conversation(
-            clean_id,
-            limit=clamped,
-            before=before,
-            if_key=if_key,
-            list_ts=list_ts,
-        )
-        if sql_res is not None:
-            if sql_res.get("unchanged"):
-                return 200, {"ok": True, **sql_res}
-            catalog = self._get_model_catalog()
-            model_fields = self._enrich_model_fields(
-                str(sql_res.get("model") or ""),
-                str(sql_res.get("effort") or ""),
-                catalog,
+        if norm_env == "local":
+            sql_res = self._read_sqlite_conversation(
+                clean_id,
+                limit=clamped,
+                before=before,
+                if_key=if_key,
+                list_ts=list_ts,
             )
-            ctx_pct = sql_res.get("context_percent")
-            if ctx_pct is None:
-                ctx_pct = _fallback_suggest_ctx_pct()
-            sql_res.update(model_fields)
-            sql_res["context_percent"] = ctx_pct
-            return 200, {"ok": True, **sql_res}
+            if sql_res is not None:
+                if sql_res.get("unchanged"):
+                    return 200, {"ok": True, "env": "local", **sql_res}
+                catalog = self._get_model_catalog()
+                model_fields = self._enrich_model_fields(
+                    str(sql_res.get("model") or ""),
+                    str(sql_res.get("effort") or ""),
+                    catalog,
+                )
+                ctx_pct = sql_res.get("context_percent")
+                if ctx_pct is None:
+                    ctx_pct = _fallback_suggest_ctx_pct()
+                sql_res.update(model_fields)
+                sql_res["context_percent"] = ctx_pct
+                return 200, {"ok": True, "env": "local", **sql_res}
 
-        # Graceful fallback to CLI read when SQLite DB is absent or session not indexed
-        code, cli_res = self.read_conversation(clean_id, limit=min(100, clamped))
+        # Remote hosts or unindexed local sessions read via Orca CLI without truncation
+        cli_limit = 100 if norm_env != "local" else min(100, clamped)
+        code, cli_res = self.read_conversation(
+            clean_id,
+            limit=cli_limit,
+            env=norm_env,
+            truncate_chars=None,
+            max_messages=None,
+        )
         if code != 200 or not cli_res.get("ok"):
             return code, cli_res
+        cli_media_resolver = (
+            (lambda ref: self._register_chat_media(ref, base_dir=""))
+            if norm_env == "local"
+            else None
+        )
         fb_msgs: list[dict[str, Any]] = []
+        raw_pairs: list[tuple[str, str]] = []
         for idx, msg in enumerate(cli_res.get("messages") or []):
             text = str(msg.get("text") or "")
-            rendered = render_markdown_to_html(text)
+            rendered = render_markdown_to_html(text, media_resolver=cli_media_resolver)
             if not rendered:
                 continue
+            role = "user" if msg.get("role") == "user" else "assistant"
             seq_key = f"0:0:{idx}"
             fb_msgs.append(
                 {
                     "id": f"cli_{idx}",
-                    "role": "user" if msg.get("role") == "user" else "assistant",
+                    "role": role,
                     "time_label": "",
                     "html": rendered,
                     "seq_key": seq_key,
                 }
             )
+            raw_pairs.append((role, text))
+        if len(fb_msgs) > clamped:
+            fb_msgs = fb_msgs[-clamped:]
+            raw_pairs = raw_pairs[-clamped:]
+
+        all_hasher = hashlib.sha1()
+        for role, text in raw_pairs:
+            all_hasher.update(role.encode("utf-8", "ignore"))
+            all_hasher.update(b"\x00")
+            all_hasher.update(text.encode("utf-8", "ignore"))
+            all_hasher.update(b"\x01")
+        if raw_pairs:
+            last_role, last_text = raw_pairs[-1]
+            last_hash = hashlib.sha1(f"{last_role}\x00{last_text}".encode("utf-8", "ignore")).hexdigest()[:10]
+            latest_key = f"cli:{len(fb_msgs)}:{last_hash}"
+            all_hash = all_hasher.hexdigest()[:10]
+        else:
+            latest_key = ""
+            all_hash = "empty"
+
         is_working = str(cli_res.get("state") or "").lower() == "working"
-        latest_key = fb_msgs[-1]["seq_key"] if fb_msgs else ""
-        sync_key = f"cli|{latest_key}|{len(fb_msgs)}|{1 if is_working else 0}"
+        source_tag = "remote_cli" if norm_env != "local" else "cli_fallback"
+        sync_key = f"cli|{self._boot_id}|{norm_env}|{latest_key}|{all_hash}|{1 if is_working else 0}"
         if not before and if_key and if_key.strip() == sync_key:
             return 200, {
                 "ok": True,
                 "id": clean_id,
+                "env": norm_env,
                 "unchanged": True,
                 "sync_key": sync_key,
                 "is_working": is_working,
                 "global_activity_at": 0,
                 "other_updated_count": 0,
                 "other_updated_ids": [],
-                "source": "cli_fallback",
+                "source": source_tag,
             }
-        ctx_pct = _fallback_suggest_ctx_pct()
+
+        cached_title = ""
+        cached_workspace = ""
+        with self._conv_lock:
+            cache_entry = self._conv_caches.get(norm_env)
+            if cache_entry is not None:
+                for item in cache_entry[2]:
+                    if item.get("id") == clean_id:
+                        cached_title = str(item.get("title") or "")
+                        cached_workspace = str(item.get("workspace") or "")
+                        break
+
+        ctx_pct = _fallback_suggest_ctx_pct() if norm_env == "local" else None
         return 200, {
             "ok": True,
             "id": clean_id,
+            "env": norm_env,
             "agent": cli_res.get("agent") or "Agent",
-            "title": "",
-            "workspace": "",
+            "title": cached_title,
+            "workspace": cached_workspace,
             "model": cli_res.get("model") or "",
             "model_label": cli_res.get("model_label") or "",
             "effort": cli_res.get("effort") or "",
@@ -2094,7 +2547,7 @@ class DeskOrcaHub:
             "other_updated_count": 0,
             "other_updated_ids": [],
             "messages": fb_msgs,
-            "source": "cli_fallback",
+            "source": source_tag,
         }
 
     def save_and_send_annotation(
