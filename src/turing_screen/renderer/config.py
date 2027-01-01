@@ -157,6 +157,7 @@ class HaVoiceConfig:
     tts_engine_id: str = "tts.openai"
     mac_play: bool = True
     output_mode: str = "mac"  # mac | xiaoai | off
+    xiaoai_enabled: bool = False
     xiaoai_label: str = ""
     xiaoai_play_notify_entity_id: str = ""
     xiaoai_stop_notify_entity_id: str = ""
@@ -287,6 +288,21 @@ class NoticeConfig:
 
 
 @dataclass(slots=True)
+class PixelCatBridgeConfig:
+    enabled: bool = False
+    event_topic: str = "pixel_cat/event"
+    ai_enabled: bool = True
+    system_enabled: bool = True
+    media_enabled: bool = True
+    cpu_threshold_percent: float = 80.0
+    cpu_sustain_sec: float = 10.0
+    download_threshold_kbps: float = 5120.0
+    download_sustain_sec: float = 8.0
+    refresh_interval_sec: float = 240.0
+    min_publish_gap_sec: float = 1.5
+
+
+@dataclass(slots=True)
 class AppConfig:
     display: DisplayConfig = field(default_factory=DisplayConfig)
     theme: ThemeConfig = field(default_factory=ThemeConfig)
@@ -302,6 +318,7 @@ class AppConfig:
     dsh_hud: DshHudConfig = field(default_factory=DshHudConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
     notice: NoticeConfig = field(default_factory=NoticeConfig)
+    pixel_cat_bridge: PixelCatBridgeConfig = field(default_factory=PixelCatBridgeConfig)
     source_path: Path | None = None
 
 
@@ -643,6 +660,36 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         duration_sec=max(1.0, min(300.0, float(notice_raw.get("duration_sec", 10.0)))),
     )
 
+    plugins_raw_any = raw_data.get("plugins")
+    plugins_raw = plugins_raw_any if isinstance(plugins_raw_any, dict) else {}
+
+    def _merge_plugin_section(legacy_key: str, plugin_key: str) -> dict[str, Any]:
+        legacy = raw_data.get(legacy_key)
+        scoped = plugins_raw.get(plugin_key)
+        merged: dict[str, Any] = {}
+        if isinstance(legacy, dict):
+            merged.update(legacy)
+        if isinstance(scoped, dict):
+            merged.update(scoped)
+        return merged
+
+    pcb_raw = _merge_plugin_section("pixel_cat_bridge", "pixel_cat")
+    pixel_cat_bridge = PixelCatBridgeConfig(
+        enabled=bool(pcb_raw.get("enabled", False)),
+        event_topic=str(pcb_raw.get("event_topic", "pixel_cat/event") or "pixel_cat/event").strip().strip("/"),
+        ai_enabled=bool(pcb_raw.get("ai_enabled", True)),
+        system_enabled=bool(pcb_raw.get("system_enabled", True)),
+        media_enabled=bool(pcb_raw.get("media_enabled", True)),
+        cpu_threshold_percent=max(10.0, min(100.0, float(pcb_raw.get("cpu_threshold_percent", 80.0)))),
+        cpu_sustain_sec=max(1.0, min(120.0, float(pcb_raw.get("cpu_sustain_sec", 10.0)))),
+        download_threshold_kbps=max(100.0, min(100000.0, float(pcb_raw.get("download_threshold_kbps", 5120.0)))),
+        download_sustain_sec=max(1.0, min(120.0, float(pcb_raw.get("download_sustain_sec", 8.0)))),
+        refresh_interval_sec=max(15.0, min(3600.0, float(pcb_raw.get("refresh_interval_sec", 240.0)))),
+        min_publish_gap_sec=max(0.2, min(30.0, float(pcb_raw.get("min_publish_gap_sec", 1.5)))),
+    )
+
+    desk_raw = _merge_plugin_section("desk_console", "desk_console")
+
     voice_raw = raw_data.get("ha_voice", {}) or {}
     raw_mac_play = bool(voice_raw.get("mac_play", True))
     raw_output_mode = str(voice_raw.get("output_mode", "") or "").strip().lower()
@@ -652,6 +699,17 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
     else:
         eff_output_mode = "mac" if raw_mac_play else "off"
         eff_mac_play = raw_mac_play
+    hv_label = str(voice_raw.get("xiaoai_label", "") or "").strip()
+    hv_play = str(voice_raw.get("xiaoai_play_notify_entity_id", "") or "").strip()
+    hv_stop = str(voice_raw.get("xiaoai_stop_notify_entity_id", "") or "").strip()
+    hv_mp = str(voice_raw.get("xiaoai_media_player_entity_id", "") or "").strip()
+    hv_tts = str(voice_raw.get("xiaoai_use_tts_entity_id", "") or "").strip()
+    if "xiaoai_enabled" in voice_raw:
+        hv_xiaoai_enabled = bool(voice_raw.get("xiaoai_enabled"))
+    elif hv_play or hv_mp:
+        hv_xiaoai_enabled = True
+    else:
+        hv_xiaoai_enabled = bool(desk_raw.get("xiaoai_enabled", False))
     ha_voice = HaVoiceConfig(
         enabled=bool(voice_raw.get("enabled", False)),
         language=str(voice_raw.get("language", "zh-CN") or "zh-CN").strip(),
@@ -660,18 +718,19 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         tts_engine_id=str(voice_raw.get("tts_engine_id", "tts.openai") or "tts.openai").strip(),
         mac_play=eff_mac_play,
         output_mode=eff_output_mode,
-        xiaoai_label=str(voice_raw.get("xiaoai_label", "") or "").strip(),
-        xiaoai_play_notify_entity_id=str(
-            voice_raw.get("xiaoai_play_notify_entity_id", "") or ""
+        xiaoai_enabled=hv_xiaoai_enabled,
+        xiaoai_label=hv_label or str(desk_raw.get("xiaoai_label", "") or "").strip(),
+        xiaoai_play_notify_entity_id=hv_play or str(
+            desk_raw.get("xiaoai_play_notify_entity_id", "") or ""
         ).strip(),
-        xiaoai_stop_notify_entity_id=str(
-            voice_raw.get("xiaoai_stop_notify_entity_id", "") or ""
+        xiaoai_stop_notify_entity_id=hv_stop or str(
+            desk_raw.get("xiaoai_stop_notify_entity_id", "") or ""
         ).strip(),
-        xiaoai_media_player_entity_id=str(
-            voice_raw.get("xiaoai_media_player_entity_id", "") or ""
+        xiaoai_media_player_entity_id=hv_mp or str(
+            desk_raw.get("xiaoai_media_player_entity_id", "") or ""
         ).strip(),
-        xiaoai_use_tts_entity_id=str(
-            voice_raw.get("xiaoai_use_tts_entity_id", "") or ""
+        xiaoai_use_tts_entity_id=hv_tts or str(
+            desk_raw.get("xiaoai_use_tts_entity_id", "") or ""
         ).strip(),
         auto_overlay=bool(voice_raw.get("auto_overlay", True)),
         reply_duration_sec=max(
@@ -756,8 +815,6 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
             ),
         ),
     )
-
-    desk_raw = raw_data.get("desk_console", {}) or {}
 
     def _str_list(raw_val: Any) -> list[str]:
         if isinstance(raw_val, str):
@@ -861,6 +918,7 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
         dsh_hud=dsh_hud,
         camera=camera,
         notice=notice,
+        pixel_cat_bridge=pixel_cat_bridge,
         source_path=target,
     )
 
@@ -960,17 +1018,129 @@ def _set_yaml_scalar(text: str, section: str, key: str, raw_value: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def update_yaml_config_text(text: str, updates: dict[tuple[str, str], Any]) -> str:
-    """Update top-level section scalar values while preserving comments and ordering."""
+def _set_yaml_nested_scalar(
+    text: str, section: str, subsection: str, key: str, raw_value: str
+) -> str:
+    lines = text.splitlines()
+    sec_idx: int | None = None
+    section_re = re.compile(rf"^{re.escape(section)}\s*:\s*(\{{\s*\}})?\s*(#.*)?$")
+    section_empty_braces = False
+    section_comment = ""
+    for idx, line in enumerate(lines):
+        m = section_re.match(line)
+        if m:
+            sec_idx = idx
+            section_empty_braces = bool(m.group(1))
+            section_comment = m.group(2) or ""
+            break
+    if sec_idx is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(f"{section}:")
+        lines.append(f"  {subsection}:")
+        lines.append(f"    {key}: {raw_value}")
+        return "\n".join(lines) + "\n"
+
+    if section_empty_braces:
+        lines[sec_idx] = f"{section}:" + (f" {section_comment}" if section_comment else "")
+
+    sec_end = len(lines)
+    for idx in range(sec_idx + 1, len(lines)):
+        stripped = lines[idx]
+        if stripped and not stripped[0].isspace() and not stripped.startswith("#"):
+            sec_end = idx
+            break
+
+    sub_indent = "  "
+    for idx in range(sec_idx + 1, sec_end):
+        line = lines[idx]
+        if line.strip() and not line.lstrip().startswith("#"):
+            leading = re.match(r"^(\s+)", line)
+            if leading:
+                sub_indent = leading.group(1)
+            break
+
+    sub_idx: int | None = None
+    sub_empty_braces = False
+    sub_comment = ""
+    sub_re = re.compile(
+        rf"^{re.escape(sub_indent)}{re.escape(subsection)}\s*:\s*(\{{\s*\}})?\s*(#.*)?$"
+    )
+    for idx in range(sec_idx + 1, sec_end):
+        m = sub_re.match(lines[idx])
+        if m:
+            sub_idx = idx
+            sub_empty_braces = bool(m.group(1))
+            sub_comment = m.group(2) or ""
+            break
+
+    if sub_idx is None:
+        insert_at = sec_end
+        while insert_at > sec_idx + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines.insert(insert_at, f"{sub_indent}{subsection}:")
+        lines.insert(insert_at + 1, f"{sub_indent}  {key}: {raw_value}")
+        return "\n".join(lines) + "\n"
+
+    if sub_empty_braces:
+        lines[sub_idx] = f"{sub_indent}{subsection}:" + (f" {sub_comment}" if sub_comment else "")
+
+    sub_end = sec_end
+    sub_indent_len = len(sub_indent)
+    for idx in range(sub_idx + 1, sec_end):
+        line = lines[idx]
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        leading_len = len(line) - len(line.lstrip(" "))
+        if leading_len <= sub_indent_len:
+            sub_end = idx
+            break
+
+    key_indent = sub_indent + "  "
+    for idx in range(sub_idx + 1, sub_end):
+        line = lines[idx]
+        if line.strip() and not line.lstrip().startswith("#"):
+            leading = re.match(r"^(\s+)", line)
+            if leading:
+                key_indent = leading.group(1)
+            break
+
+    key_re = re.compile(rf"^{re.escape(key_indent)}{re.escape(key)}\s*:\s*(.*)$")
+    for idx in range(sub_idx + 1, sub_end):
+        match = key_re.match(lines[idx])
+        if match:
+            comment = _extract_yaml_inline_comment(match.group(1))
+            lines[idx] = f"{key_indent}{key}: {raw_value}{comment}"
+            return "\n".join(lines) + "\n"
+
+    insert_at = sub_end
+    while insert_at > sub_idx + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    lines.insert(insert_at, f"{key_indent}{key}: {raw_value}")
+    return "\n".join(lines) + "\n"
+
+
+def update_yaml_config_text(
+    text: str, updates: dict[tuple[str, ...], Any]
+) -> str:
+    """Update top-level or one-level-nested YAML scalar values while preserving comments."""
     result = text
-    for (section, key), value in updates.items():
-        result = _set_yaml_scalar(result, section, key, _format_yaml_scalar(value))
+    for path, value in updates.items():
+        formatted = _format_yaml_scalar(value)
+        if len(path) == 2:
+            section, key = path
+            result = _set_yaml_scalar(result, section, key, formatted)
+        elif len(path) == 3:
+            section, subsection, key = path
+            result = _set_yaml_nested_scalar(result, section, subsection, key, formatted)
+        else:
+            raise ValueError(f"Unsupported YAML update path depth: {path!r}")
     return result
 
 
 def update_yaml_config_file(
     path: str | Path,
-    updates: dict[tuple[str, str], Any],
+    updates: dict[tuple[str, ...], Any],
     *,
     seed_from: str | Path | None = None,
 ) -> Path:

@@ -32,7 +32,7 @@ def test_virtual_preview_and_public_api_endpoints():
 
     resp_settings = client.get("/settings")
     assert resp_settings.status_code == 200
-    assert "功能设置" in resp_settings.text
+    assert "设置" in resp_settings.text
     assert "音乐播放自动插屏" in resp_settings.text
     assert "摄像头自动插屏" in resp_settings.text
     assert "AI HUD 自动插屏" in resp_settings.text
@@ -1093,7 +1093,7 @@ ai_hud:
     settings_html = client.get("/settings").text
     assert "AI HUD 自动插屏" in settings_html
     assert "opt-ai_hud_auto_switch" in settings_html
-    assert ".item.sub-item" in settings_html
+    assert "row sub-row" in settings_html
     assert "AGY 会话监控" in settings_html
     assert "opt-ai_hud_enabled" in settings_html
     assert "DSH 会话监控" in settings_html

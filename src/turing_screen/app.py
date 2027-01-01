@@ -34,8 +34,8 @@ from .collectors.streamdeck_recovery import (
     streamdeck_log_needs_reset,
 )
 from .collectors.system import SystemCollector
-from .desk import DeskOrcaHub, DeskRoomsStore, DeskVoiceBridge
 from .driver import TuringScreen
+from .plugins import DeskConsolePlugin, PixelCatPlugin, PluginHostContext, PluginManager
 from .renderer.config import AppConfig, load_config
 from .renderer.engine import PageRenderer
 from .renderer.widgets import normalize_chart_theme_name
@@ -201,48 +201,6 @@ class DisplayRuntime:
             if self.enable_ha_voice
             else None
         )
-        self._desk_rooms: DeskRoomsStore | None = (
-            DeskRoomsStore(
-                self.config.ha_api,
-                self.config.desk_console,
-                fetch_states_fn=(
-                    self._ha_collector.fetch_states_list if self._ha_collector is not None else None
-                ),
-                fetch_camera_fn=(
-                    self._ha_collector.fetch_camera_snapshot if self._ha_collector is not None else None
-                ),
-                camera_cache_dir=(
-                    os.path.expanduser("~/.cache/turing-screen/desk_cameras")
-                    if self.enable_ha_api
-                    else None
-                ),
-            )
-            if self.enable_desk_console
-            else None
-        )
-        self._desk_orca_hub: DeskOrcaHub | None = (
-            DeskOrcaHub(self.config.desk_console)
-            if self.enable_desk_console
-            else None
-        )
-        self._desk_voice: DeskVoiceBridge | None = (
-            DeskVoiceBridge(
-                self.config.ha_api,
-                self.config.ha_voice,
-                self.config.desk_console,
-                external_mic_busy_fn=lambda: bool(
-                    self._ha_voice_service is not None
-                    and self._ha_voice_service.get_status().get("recording")
-                ),
-                on_stop_external_playback=lambda: (
-                    bool(self._ha_voice_service.stop_playback().get("stopped"))
-                    if self._ha_voice_service is not None
-                    else False
-                ),
-            )
-            if self.enable_desk_console
-            else None
-        )
         self._host_sleeping: bool = False
         self._power_before_host_sleep: bool | None = None
         self._dark_sync_deadline: float = 0.0
@@ -267,6 +225,50 @@ class DisplayRuntime:
             else None
         )
         self._mqtt_bridge = None
+        self._plugin_manager = PluginManager(
+            PluginHostContext(
+                config=self.config,
+                get_ai_context=self.state.get_ai_context,
+                get_codex_context=self.state.get_codex_context,
+                get_dsh_context=self.state.get_dsh_context,
+                get_system_metrics=lambda: self.state.system,
+                get_media_state=self.state.get_media,
+                is_mqtt_enabled=lambda: bool(self.enable_mqtt and self.config.mqtt.enabled),
+                is_mqtt_connected=lambda: bool(
+                    self._mqtt_bridge is not None and self._mqtt_bridge.is_connected()
+                ),
+                publish_mqtt=lambda topic, payload, qos=0, retain=False: (
+                    self._mqtt_bridge.publish_raw(topic, payload, qos=qos, retain=retain)
+                    if self._mqtt_bridge is not None
+                    else False
+                ),
+                is_ha_api_enabled=lambda: bool(self.enable_ha_api),
+                is_ha_api_configured=lambda: bool(
+                    self.config.ha_api.enabled and self.config.ha_api.token
+                ),
+                fetch_ha_states=(
+                    self._ha_collector.fetch_states_list if self._ha_collector is not None else None
+                ),
+                fetch_ha_camera=(
+                    self._ha_collector.fetch_camera_snapshot if self._ha_collector is not None else None
+                ),
+                is_host_mic_busy=lambda: bool(
+                    self._ha_voice_service is not None
+                    and self._ha_voice_service.get_status().get("recording")
+                ),
+                stop_host_playback=lambda: (
+                    bool(self._ha_voice_service.stop_playback().get("stopped"))
+                    if self._ha_voice_service is not None
+                    else False
+                ),
+                get_host_xiaoai_cfg=self._build_ha_voice_xiaoai_cfg,
+                wake_loop=self.wake_loop,
+            )
+        )
+        self._plugin_manager.register(
+            DeskConsolePlugin(init_services=self.enable_desk_console)
+        )
+        self._plugin_manager.register(PixelCatPlugin())
         self._state_listeners: list[Callable[[], None]] = []
         self.desk_home_peek_timeout_sec: float = 30.0
 
@@ -2021,8 +2023,7 @@ class DisplayRuntime:
                     self._dsh_thread.start()
         if self._sleep_watcher is not None:
             self._sleep_watcher.start()
-        if self._desk_orca_hub is not None and self.config.desk_console.enabled:
-            self._desk_orca_hub.start()
+        self._plugin_manager.start_all()
         self._schedule_streamdeck_recovery(
             min_offset=None,
             initial_delay_sec=3.0,
@@ -2080,21 +2081,7 @@ class DisplayRuntime:
                 self._ha_voice_service.shutdown()
             except Exception:
                 pass
-        if self._desk_voice is not None:
-            try:
-                self._desk_voice.shutdown()
-            except Exception:
-                pass
-        if self._desk_orca_hub is not None:
-            try:
-                self._desk_orca_hub.stop()
-            except Exception:
-                pass
-        if self._desk_rooms is not None:
-            try:
-                self._desk_rooms.close()
-            except Exception:
-                pass
+        self._plugin_manager.stop_all()
         self.stop_mqtt()
         self.disconnect_hardware()
 
@@ -2231,6 +2218,8 @@ class DisplayRuntime:
                     self._dsh_idle_start_at = 0.0
                     self._clear_auto_trends_if_type(DshTrendsOverlay)
             self.maybe_expire_peek(now_mono=t0)
+            if not self._host_sleeping:
+                self._plugin_manager.tick_all(t0)
             if self.state.screen_on:
                 try:
                     self.render_once(
@@ -2638,6 +2627,7 @@ class DisplayRuntime:
         if self._host_sleeping:
             return
         self._host_sleeping = True
+        self._plugin_manager.on_host_sleep(time.monotonic())
         self._clear_dark_hardware_sync()
         self._power_before_host_sleep = self.state.screen_on
         if self.enable_sleep_sync and sys.platform == "darwin":
@@ -2893,16 +2883,12 @@ class DisplayRuntime:
 
     def _build_ha_voice_xiaoai_cfg(self) -> XiaoaiSpeakerConfig:
         hv = self.config.ha_voice
-        dc = self.config.desk_console
-        play_notify = (hv.xiaoai_play_notify_entity_id or dc.xiaoai_play_notify_entity_id or "").strip()
-        stop_notify = (hv.xiaoai_stop_notify_entity_id or dc.xiaoai_stop_notify_entity_id or "").strip()
-        media_player = (hv.xiaoai_media_player_entity_id or dc.xiaoai_media_player_entity_id or "").strip()
-        use_tts = (hv.xiaoai_use_tts_entity_id or dc.xiaoai_use_tts_entity_id or "").strip()
-        label = (hv.xiaoai_label or dc.xiaoai_label or "小爱Pro").strip() or "小爱Pro"
-        enabled = bool(play_notify or media_player) and (
-            bool(dc.xiaoai_enabled)
-            or bool(hv.xiaoai_play_notify_entity_id or hv.xiaoai_media_player_entity_id)
-        )
+        play_notify = (hv.xiaoai_play_notify_entity_id or "").strip()
+        stop_notify = (hv.xiaoai_stop_notify_entity_id or "").strip()
+        media_player = (hv.xiaoai_media_player_entity_id or "").strip()
+        use_tts = (hv.xiaoai_use_tts_entity_id or "").strip()
+        label = (hv.xiaoai_label or "小爱Pro").strip() or "小爱Pro"
+        enabled = bool(hv.xiaoai_enabled and (play_notify or media_player))
         return XiaoaiSpeakerConfig(
             enabled=enabled,
             label=label,
@@ -2975,36 +2961,73 @@ class DisplayRuntime:
         if not enabled and self._ha_voice_service is not None:
             self._ha_voice_service.cancel()
 
-    def get_desk_rooms(self) -> DeskRoomsStore | None:
-        return self._desk_rooms
+    def get_plugin_manager(self) -> PluginManager:
+        return self._plugin_manager
 
-    def get_desk_orca_hub(self) -> DeskOrcaHub | None:
-        return self._desk_orca_hub
+    def _get_desk_plugin(self) -> DeskConsolePlugin | None:
+        plugin = self._plugin_manager.get("desk_console")
+        return plugin if isinstance(plugin, DeskConsolePlugin) else None
 
-    def get_desk_voice(self) -> DeskVoiceBridge | None:
-        return self._desk_voice
+    @property
+    def _desk_rooms(self):
+        plugin = self._get_desk_plugin()
+        return plugin.rooms if plugin is not None else None
+
+    @_desk_rooms.setter
+    def _desk_rooms(self, value) -> None:
+        plugin = self._get_desk_plugin()
+        if plugin is not None:
+            plugin.rooms = value
+
+    @property
+    def _desk_orca_hub(self):
+        plugin = self._get_desk_plugin()
+        return plugin.orca_hub if plugin is not None else None
+
+    @_desk_orca_hub.setter
+    def _desk_orca_hub(self, value) -> None:
+        plugin = self._get_desk_plugin()
+        if plugin is not None:
+            plugin.orca_hub = value
+
+    @property
+    def _desk_voice(self):
+        plugin = self._get_desk_plugin()
+        return plugin.voice if plugin is not None else None
+
+    @_desk_voice.setter
+    def _desk_voice(self, value) -> None:
+        plugin = self._get_desk_plugin()
+        if plugin is not None:
+            plugin.voice = value
+
+    def get_desk_rooms(self):
+        plugin = self._get_desk_plugin()
+        return plugin.get_rooms() if plugin is not None else None
+
+    def get_desk_orca_hub(self):
+        plugin = self._get_desk_plugin()
+        return plugin.get_orca_hub() if plugin is not None else None
+
+    def get_desk_voice(self):
+        plugin = self._get_desk_plugin()
+        return plugin.get_voice() if plugin is not None else None
 
     def set_desk_console_enabled(self, enabled: bool) -> None:
         """Enable or disable /desk live; clears Orca caches and stops desk voice when disabled."""
-        desired = bool(enabled)
-        self.config.desk_console.enabled = desired
-        if not desired and self._desk_voice is not None:
-            self._desk_voice.stop_all()
-        if self._desk_orca_hub is not None:
-            self._desk_orca_hub.set_enabled(
-                self.config.desk_console.orca_enabled,
-                active=bool(desired and self.config.desk_console.orca_enabled),
-            )
+        plugin = self._get_desk_plugin()
+        if plugin is not None:
+            plugin.set_enabled(enabled)
+        else:
+            self.config.desk_console.enabled = bool(enabled)
 
     def set_desk_orca_enabled(self, enabled: bool) -> None:
         """Hot-toggle the optional Orca hub for /desk."""
-        desired = bool(enabled)
-        self.config.desk_console.orca_enabled = desired
-        if self._desk_orca_hub is not None:
-            self._desk_orca_hub.set_enabled(
-                desired,
-                active=bool(desired and self.config.desk_console.enabled),
-            )
+        plugin = self._get_desk_plugin()
+        if plugin is not None:
+            plugin.set_orca_enabled(enabled)
+        else:
+            self.config.desk_console.orca_enabled = bool(enabled)
 
     def apply_to_black_patch(self, enabled: bool) -> None:
         self.config.display.to_black_patch = bool(enabled)

@@ -102,13 +102,31 @@ class DeskVoiceBridge:
         return bool((self.voice_cfg.tts_engine_id or "").strip())
 
     def _xiaoai_speaker_cfg(self) -> XiaoaiSpeakerConfig:
+        play_notify = str(self.desk_cfg.xiaoai_play_notify_entity_id or "").strip() or str(
+            self.voice_cfg.xiaoai_play_notify_entity_id or ""
+        ).strip()
+        stop_notify = str(self.desk_cfg.xiaoai_stop_notify_entity_id or "").strip() or str(
+            self.voice_cfg.xiaoai_stop_notify_entity_id or ""
+        ).strip()
+        media_player = str(self.desk_cfg.xiaoai_media_player_entity_id or "").strip() or str(
+            self.voice_cfg.xiaoai_media_player_entity_id or ""
+        ).strip()
+        use_tts = str(self.desk_cfg.xiaoai_use_tts_entity_id or "").strip() or str(
+            self.voice_cfg.xiaoai_use_tts_entity_id or ""
+        ).strip()
+        label = (
+            str(self.desk_cfg.xiaoai_label or "").strip()
+            or str(self.voice_cfg.xiaoai_label or "").strip()
+            or "小爱Pro"
+        )
+        enabled = bool(self.desk_cfg.xiaoai_enabled or self.voice_cfg.xiaoai_enabled)
         return XiaoaiSpeakerConfig(
-            enabled=bool(self.desk_cfg.xiaoai_enabled),
-            label=str(self.desk_cfg.xiaoai_label or "小爱Pro").strip() or "小爱Pro",
-            play_notify_entity_id=str(self.desk_cfg.xiaoai_play_notify_entity_id or "").strip(),
-            stop_notify_entity_id=str(self.desk_cfg.xiaoai_stop_notify_entity_id or "").strip(),
-            media_player_entity_id=str(self.desk_cfg.xiaoai_media_player_entity_id or "").strip(),
-            use_tts_entity_id=str(self.desk_cfg.xiaoai_use_tts_entity_id or "").strip(),
+            enabled=enabled,
+            label=label,
+            play_notify_entity_id=play_notify,
+            stop_notify_entity_id=stop_notify,
+            media_player_entity_id=media_player,
+            use_tts_entity_id=use_tts,
         )
 
     def _xiaoai_label(self) -> str:

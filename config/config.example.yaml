@@ -113,7 +113,14 @@ ha_voice:
   stt_engine_id: "stt.openai"
   tts_engine_id: "tts.openai"
   mac_play: true
-  # output_mode: "mac"  # mac | xiaoai | off (xiaoai reuses desk_console.xiaoai_* entity IDs unless overridden here)
+  # output_mode: "mac"  # mac | xiaoai | off
+  # Optional Home Assistant speaker output shared by ha_voice and /desk plugin.
+  # xiaoai_enabled: false
+  # xiaoai_label: "小爱Pro"
+  # xiaoai_play_notify_entity_id: "notify.your_speaker_play_text"
+  # xiaoai_stop_notify_entity_id: "notify.your_speaker_execute_text_directive"
+  # xiaoai_media_player_entity_id: "media_player.your_speaker_play_control"
+  # xiaoai_use_tts_entity_id: "input_boolean.your_speaker_use_tts"
   auto_overlay: true
   reply_duration_sec: 15.0
   mic_device: ":default"
@@ -124,7 +131,8 @@ ha_voice:
   allow_lan: false  # true allows private LAN / Tailscale devices (e.g. Android /ipad) without api_token
   # api_token: "replace-with-random-token"  # when set, always enforced for non-loopback LAN access
 
-# Optional LAN touch desk console served at /desk (no PIN auth; reuses ha_api + ha_voice).
+# Optional LAN touch desk console plugin served at /desk (also accepted under plugins.desk_console).
+# Reuses ha_api + ha_voice (including xiaoai_* speaker entities unless overridden here).
 desk_console:
   enabled: true
   monitor_ttl_sec: 10.0
@@ -151,3 +159,19 @@ desk_console:
   # xiaoai_stop_notify_entity_id: "notify.your_speaker_execute_text_directive"
   # xiaoai_media_player_entity_id: "media_player.your_speaker_play_control"
   # xiaoai_use_tts_entity_id: "input_boolean.your_speaker_use_tts"
+
+# In-process plugins configuration.
+# Legacy top-level `pixel_cat_bridge:` and `desk_console:` sections remain supported as fallbacks.
+plugins:
+  pixel_cat:
+    enabled: false
+    event_topic: "pixel_cat/event"
+    ai_enabled: true
+    system_enabled: true
+    media_enabled: true
+    cpu_threshold_percent: 80.0
+    cpu_sustain_sec: 10.0
+    download_threshold_kbps: 5120.0
+    download_sustain_sec: 8.0
+    refresh_interval_sec: 240.0
+    min_publish_gap_sec: 1.5

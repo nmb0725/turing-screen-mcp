@@ -20,9 +20,10 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from .app import DisplayRuntime
-from .desk import create_desk_router
 from .mcp_server import LocalRuntimeBackend, create_mcp_server
+from .plugins import PluginValidationError
 from .renderer.config import DEFAULT_CONFIG_PATH, LOCAL_CONFIG_PATH, update_yaml_config_file
+from .settings_ui import render_plugin_nav_html, render_settings_html
 from .state import CardItem
 from .voice import HaVoiceService
 from .voice.ha_client import MAX_STT_AUDIO_BYTES
@@ -144,6 +145,7 @@ class SettingsRequest(BaseModel):
     desk_console_enabled: bool | None = None
     desk_console_orca_enabled: bool | None = None
     notice_duration_sec: int | None = Field(default=None, ge=1, le=300)
+    plugins: dict[str, dict[str, Any]] | None = None
 
 
 class VoiceAskRequest(BaseModel):
@@ -265,11 +267,38 @@ def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
     }
 
 
-def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[str, object]:
+def _apply_settings(
+    runtime: DisplayRuntime, values: dict[str, object]
+) -> tuple[dict[str, object], list[dict[str, Any]]]:
     cfg = runtime.config
-    updates: dict[tuple[str, str], object] = {}
+    updates: dict[tuple[str, ...], object] = {}
     needs_render = False
     needs_wake = False
+
+    raw_plugins = values.get("plugins")
+    plugin_patches: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_plugins, dict):
+        for pid, patch in raw_plugins.items():
+            if not isinstance(patch, dict):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"plugin_id": str(pid), "field": "", "message": f"插件 {pid} 的设置必须为对象"},
+                )
+            plugin_patches[str(pid)] = dict(patch)
+    if "desk_console_enabled" in values:
+        plugin_patches.setdefault("desk_console", {}).setdefault(
+            "enabled", bool(values["desk_console_enabled"])
+        )
+    if "desk_console_orca_enabled" in values:
+        plugin_patches.setdefault("desk_console", {}).setdefault(
+            "orca_enabled", bool(values["desk_console_orca_enabled"])
+        )
+
+    pm = runtime.get_plugin_manager()
+    try:
+        validated_plugins = pm.validate_updates(plugin_patches) if plugin_patches else {}
+    except PluginValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
 
     appearance = {key: values[key] for key in ("theme_mode", "light_hour", "dark_hour") if key in values}
     for key, value in appearance.items():
@@ -418,18 +447,13 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         val = max(3, min(120, int(values["ha_voice_reply_duration_sec"])))
         cfg.ha_voice.reply_duration_sec = float(val)
         updates[("ha_voice", "reply_duration_sec")] = float(val)
-    if "desk_console_enabled" in values:
-        val = bool(values["desk_console_enabled"])
-        cfg.desk_console.enabled = val
-        updates[("desk_console", "enabled")] = val
-    if "desk_console_orca_enabled" in values:
-        val = bool(values["desk_console_orca_enabled"])
-        cfg.desk_console.orca_enabled = val
-        updates[("desk_console", "orca_enabled")] = val
     if "notice_duration_sec" in values:
         val = max(1, min(300, int(values["notice_duration_sec"])))
         cfg.notice.duration_sec = float(val)
         updates[("notice", "duration_sec")] = float(val)
+
+    if validated_plugins:
+        updates.update(pm.apply_updates(validated_plugins))
 
     if updates:
         target = cfg.source_path
@@ -456,10 +480,6 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
         runtime.set_dsh_bot_mode(str(values["dsh_hud_bot_mode"]))
     if "ha_voice_enabled" in values:
         runtime.set_ha_voice_enabled(bool(values["ha_voice_enabled"]))
-    if "desk_console_enabled" in values:
-        runtime.set_desk_console_enabled(bool(values["desk_console_enabled"]))
-    if "desk_console_orca_enabled" in values:
-        runtime.set_desk_orca_enabled(bool(values["desk_console_orca_enabled"]))
     if "to_black_patch" in values:
         runtime.apply_to_black_patch(bool(values["to_black_patch"]))
     if "brightness" in values:
@@ -472,7 +492,7 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
     if needs_wake:
         runtime.wake_loop()
 
-    return _settings_payload(runtime)
+    return _settings_payload(runtime), pm.describe_all()
 
 
 class HaChartSeriesRequest(BaseModel):
@@ -710,7 +730,7 @@ _INDEX_HTML = """<!doctype html>
         <span class="pill" id="conn-pill">连接中</span>
       </div>
       <div class="nav-links">
-        <a class="nav-pill" href="/desk">桌面中控</a>
+        __PLUGIN_NAV_HTML__
         <a class="nav-pill" href="/ipad">iPad 副屏</a>
         <a class="nav-pill" href="/settings">功能设置</a>
       </div>
@@ -908,775 +928,6 @@ _INDEX_HTML = """<!doctype html>
       };
 
       pollStatus();
-    })();
-  </script>
-</body>
-</html>
-"""
-
-_SETTINGS_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Turing 3.5" · 功能设置</title>
-  <style>
-    :root { color-scheme: dark; }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 24px 16px 36px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      background: #0D111C;
-      color: #F8FAFC;
-      display: flex;
-      justify-content: center;
-    }
-    .wrap { width: 100%; max-width: 680px; }
-    .header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 14px;
-      flex-wrap: wrap;
-    }
-    .title-row { display: flex; align-items: center; gap: 10px; }
-    h1 { margin: 0; font-size: 20px; font-weight: 700; color: #F8FAFC; letter-spacing: -0.01em; }
-    .status-pill {
-      font-size: 11px;
-      font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      color: #34D399;
-      background: rgba(52, 211, 153, 0.12);
-      border: 1px solid rgba(52, 211, 153, 0.32);
-    }
-    .status-pill.dirty {
-      color: #FBBF24;
-      background: rgba(251, 191, 36, 0.12);
-      border-color: rgba(251, 191, 36, 0.36);
-    }
-    .nav-links { display: flex; align-items: center; gap: 8px; }
-    .nav-pill {
-      color: #CBD5E1;
-      text-decoration: none;
-      font-size: 12px;
-      font-weight: 600;
-      background: #151B2B;
-      border: 1px solid #26324E;
-      border-radius: 999px;
-      padding: 6px 12px;
-      white-space: nowrap;
-      transition: background .15s, border-color .15s, opacity .15s;
-    }
-    .nav-pill:hover { background: #1E293B; border-color: #38BDF8; color: #F8FAFC; }
-    .nav-pill.dimmed { opacity: 0.4; pointer-events: none; }
-    .card {
-      background: #151B2B;
-      border: 1px solid #26324E;
-      border-radius: 10px;
-      overflow: hidden;
-    }
-    .card.accent-cyan { border-left: 3px solid #38BDF8; }
-    .card.accent-emerald { border-left: 3px solid #34D399; }
-    .card + .card { margin-top: 12px; }
-    .card-title {
-      padding: 9px 16px;
-      font-size: 12px;
-      font-weight: 700;
-      color: #CBD5E1;
-      letter-spacing: 0.04em;
-      background: #101626;
-      border-bottom: 1px solid #1D273E;
-    }
-    .item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      padding: 12px 16px;
-    }
-    .item.sub-item {
-      position: relative;
-      padding-left: 38px;
-      background: rgba(13, 17, 28, 0.35);
-    }
-    .item.sub-item::before {
-      content: "";
-      position: absolute;
-      left: 22px;
-      top: 10px;
-      bottom: 10px;
-      width: 2px;
-      border-radius: 2px;
-      background: #26324E;
-    }
-    .item + .item { border-top: 1px solid #1D273E; }
-    .info { min-width: 0; flex: 1; }
-    .name {
-      font-size: 14px;
-      font-weight: 600;
-      color: #F8FAFC;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      flex: 0 0 auto;
-    }
-    .desc {
-      margin-top: 3px;
-      font-size: 12px;
-      color: #94A3B8;
-      line-height: 1.4;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .controls { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
-    .num-field {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      background: #0D111C;
-      border: 1px solid #26324E;
-      border-radius: 8px;
-      padding: 4px 8px;
-      font-size: 12px;
-      color: #94A3B8;
-      transition: border-color .15s, opacity .15s;
-    }
-    .num-field:focus-within { border-color: #38BDF8; }
-    .num-field.invalid { border-color: #F87171; }
-    .num-field input {
-      width: 48px;
-      border: 0;
-      outline: 0;
-      background: transparent;
-      color: #F8FAFC;
-      font-size: 13px;
-      font-weight: 600;
-      text-align: right;
-      font-family: inherit;
-      font-variant-numeric: tabular-nums;
-      padding: 0;
-    }
-    .num-field input::-webkit-outer-spin-button,
-    .num-field input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
-    .num-field input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
-    .num-field.disabled { opacity: 0.4; }
-    .num-field.disabled input { pointer-events: none; }
-    .select-field {
-      display: inline-flex;
-      align-items: center;
-      background: #0D111C;
-      border: 1px solid #26324E;
-      border-radius: 8px;
-      padding: 4px 8px;
-      transition: border-color .15s, opacity .15s;
-    }
-    .select-field:focus-within { border-color: #38BDF8; }
-    .select-field select {
-      border: 0;
-      outline: 0;
-      background: transparent;
-      color: #F8FAFC;
-      font-size: 12px;
-      font-weight: 600;
-      font-family: inherit;
-      cursor: pointer;
-    }
-    .select-field select option { background: #151B2B; color: #F8FAFC; }
-    .select-field.disabled { opacity: 0.45; }
-    .select-field.disabled select { pointer-events: none; }
-    .range-wrap { display: flex; align-items: center; gap: 10px; }
-    .range-wrap input[type="range"] {
-      width: 136px;
-      accent-color: #38BDF8;
-      cursor: pointer;
-    }
-    .range-val {
-      min-width: 38px;
-      text-align: right;
-      font-size: 13px;
-      font-weight: 700;
-      color: #F8FAFC;
-      font-variant-numeric: tabular-nums;
-    }
-    .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex: 0 0 auto; cursor: pointer; }
-    .switch.disabled { opacity: 0.4; pointer-events: none; }
-    .switch input { opacity: 0; width: 0; height: 0; position: absolute; }
-    .track {
-      position: absolute;
-      inset: 0;
-      border-radius: 999px;
-      background: #24304A;
-      border: 1px solid #26324E;
-      transition: background .15s, border-color .15s;
-    }
-    .thumb {
-      position: absolute;
-      top: 2px;
-      left: 2px;
-      width: 18px;
-      height: 18px;
-      border-radius: 50%;
-      background: #94A3B8;
-      transition: transform .15s, background .15s;
-    }
-    .switch input:checked + .track { background: #0284C7; border-color: #38BDF8; }
-    .switch input:checked + .track .thumb { transform: translateX(18px); background: #F8FAFC; }
-    .action-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-top: 14px;
-      padding: 0 2px;
-    }
-    .change-hint { font-size: 12px; color: #94A3B8; }
-    .actions { display: flex; gap: 8px; }
-    button {
-      background: #151B2B;
-      color: #CBD5E1;
-      border: 1px solid #26324E;
-      border-radius: 8px;
-      padding: 7px 14px;
-      cursor: pointer;
-      font-size: 12.5px;
-      font-weight: 600;
-      font-family: inherit;
-      transition: background .15s, border-color .15s, opacity .15s;
-    }
-    button:hover:not(:disabled) { background: #1E293B; color: #F8FAFC; }
-    button:disabled { opacity: 0.45; cursor: default; }
-    button.primary { background: #0284C7; border-color: #38BDF8; color: #F8FAFC; }
-    button.primary:hover:not(:disabled) { background: #0369A1; }
-    .toast {
-      position: fixed;
-      left: 50%;
-      bottom: 24px;
-      transform: translateX(-50%);
-      background: #151B2B;
-      border: 1px solid #38BDF8;
-      color: #F8FAFC;
-      padding: 9px 15px;
-      border-radius: 10px;
-      font-size: 12.5px;
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity .18s;
-    }
-    .toast.show { opacity: 1; }
-    @media (max-width: 560px) {
-      .item { flex-direction: column; align-items: stretch; gap: 10px; }
-      .controls { justify-content: flex-end; }
-      .desc { white-space: normal; }
-      .action-bar { flex-direction: column; align-items: stretch; }
-      .actions { justify-content: flex-end; }
-    }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="header">
-      <div class="title-row">
-        <h1>功能设置</h1>
-        <span class="status-pill" id="status-pill">已同步</span>
-      </div>
-      <div class="nav-links">
-        <a class="nav-pill" href="/">← 预览</a>
-        <a class="nav-pill" href="/desk">桌面中控</a>
-        <a class="nav-pill" id="ipad-link" href="/ipad">iPad 副屏</a>
-      </div>
-    </div>
-
-    <div class="card accent-cyan">
-      <div class="card-title">自动联动</div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#EF4444"></span>音乐播放自动插屏</div>
-          <div class="desc">播歌自动切入，停播后按设定秒数退回主页</div>
-        </div>
-        <div class="controls">
-          <label class="num-field" id="field-media_return_delay_sec">
-            <input type="number" id="opt-media_return_delay_sec" min="0" max="300" step="1" data-enable-by="media_auto_switch" />
-            <span>秒</span>
-          </label>
-          <label class="switch">
-            <input type="checkbox" id="opt-media_auto_switch" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#FBBF24"></span>摄像头自动插屏</div>
-          <div class="desc">收到 HA 推送时自动弹出抓拍画面</div>
-        </div>
-        <div class="controls">
-          <label class="num-field" id="field-camera_overlay_duration_sec">
-            <input type="number" id="opt-camera_overlay_duration_sec" min="3" max="300" step="1" data-enable-by="camera_auto_overlay" />
-            <span>秒</span>
-          </label>
-          <label class="switch">
-            <input type="checkbox" id="opt-camera_auto_overlay" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#A78BFA"></span>AI HUD 自动插屏（总开关）</div>
-          <div class="desc">允许 AGY / DSH 执行时自动接管主屏，任务结束后按设定秒数展示柱状复盘页并退回主页</div>
-        </div>
-        <div class="controls">
-          <label class="num-field" id="field-ai_hud_idle_return_sec">
-            <input type="number" id="opt-ai_hud_idle_return_sec" min="0" max="3600" step="5" data-enable-by="ai_hud_auto_switch" />
-            <span>秒</span>
-          </label>
-          <label class="switch">
-            <input type="checkbox" id="opt-ai_hud_auto_switch" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#38BDF8"></span>AGY 会话监控（独立开关）</div>
-          <div class="desc">监控 Antigravity 会话状态，关闭后零采集且清空状态</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-ai_hud_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#E2E8F0"></span>Codex 会话监控（独立开关）</div>
-          <div class="desc">增量读取 ~/.codex/sessions，关闭后零扫描且清空状态</div>
-        </div>
-        <div class="controls">
-          <label class="select-field" id="field-codex_hud_bot_mode" title="Bot 会话显示策略">
-            <select id="opt-codex_hud_bot_mode" data-enable-by="codex_hud_enabled">
-              <option value="deprioritize">Bot 降权</option>
-              <option value="ignore">忽略全部 Bot</option>
-              <option value="include">显示全部 Bot</option>
-            </select>
-          </label>
-          <label class="switch">
-            <input type="checkbox" id="opt-codex_hud_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#7C8CFF"></span>DSH 会话监控（独立开关）</div>
-          <div class="desc">独立读取 ~/.dsh/sessions，关闭后零后台扫描且清空状态</div>
-        </div>
-        <div class="controls">
-          <label class="select-field" id="field-dsh_hud_bot_mode" title="Bot 会话显示策略">
-            <select id="opt-dsh_hud_bot_mode" data-enable-by="dsh_hud_enabled">
-              <option value="deprioritize">仅主任务 Bot</option>
-              <option value="ignore">忽略全部 Bot</option>
-              <option value="include">显示全部 Bot</option>
-            </select>
-          </label>
-          <label class="switch">
-            <input type="checkbox" id="opt-dsh_hud_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#A5B4FC"></span>任务结束自动显示趋势图</div>
-          <div class="desc">任务完成后先显示增长趋势图，再展示柱状复盘页；关闭则直接展示柱状图</div>
-        </div>
-        <div class="controls">
-          <label class="num-field" id="field-ai_hud_auto_trends_duration_sec">
-            <input type="number" id="opt-ai_hud_auto_trends_duration_sec" min="3" max="300" step="1" data-enable-by="ai_hud_auto_show_trends" />
-            <span>秒</span>
-          </label>
-          <label class="switch">
-            <input type="checkbox" id="opt-ai_hud_auto_show_trends" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#38BDF8"></span>Stream Deck 自动唤醒</div>
-          <div class="desc">Mac 唤醒后自动检测并恢复异常连接</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-stream_auto_wake" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#34D399"></span>iPad 页面功能</div>
-          <div class="desc">开放 /ipad 全屏副屏（兼容 iPad 2 Safari）</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-ipad_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-    </div>
-
-    <div class="card accent-emerald">
-      <div class="card-title">显示与通知</div>
-      <div class="item">
-        <div class="info"><div class="name">实体屏主题</div>
-          <div class="desc">系统外观不可用时按下方时段切换。夜钟保持低亮。</div></div>
-        <div class="controls"><label class="select-field">
-          <select id="opt-theme_mode" aria-label="实体屏主题">
-            <option value="classic">经典</option><option value="light">暖白</option><option value="dark">深色</option>
-            <option value="auto">自动定时</option><option value="system">跟随 macOS</option>
-          </select></label></div>
-      </div>
-      <div class="item">
-        <div class="info"><div class="name">暖白 / 深色开始时间</div>
-          <div class="desc">本机整点，0 至 23 时。相同时使用 6 时和 19 时。</div></div>
-        <div class="controls">
-          <label class="num-field" id="field-light_hour"><input aria-label="暖白开始小时" type="number" id="opt-light_hour" min="0" max="23" />暖</label>
-          <label class="num-field" id="field-dark_hour"><input aria-label="深色开始小时" type="number" id="opt-dark_hour" min="0" max="23" />深</label>
-        </div>
-      </div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name">默认亮度</div>
-          <div class="desc">启动、唤醒及当前屏幕背光亮度</div>
-        </div>
-        <div class="controls">
-          <div class="range-wrap">
-            <input type="range" id="opt-brightness" min="0" max="100" step="1" />
-            <span class="range-val" id="val-brightness">50%</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name">系统通知默认时长</div>
-          <div class="desc">通知未指定时长时的默认停留秒数</div>
-        </div>
-        <div class="controls">
-          <label class="num-field" id="field-notice_duration_sec">
-            <input type="number" id="opt-notice_duration_sec" min="1" max="300" step="1" />
-            <span>秒</span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name">息屏硬件快清</div>
-          <div class="desc">开启使用硬件快清 + 160×320 黑条；关闭改用保守整帧黑图</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-to_black_patch" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-    </div>
-
-    <div class="card accent-cyan">
-      <div class="card-title">HA 语音助手</div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#38BDF8"></span>启用 HA 语音助手</div>
-          <div class="desc">复用 ha_api 连接 HA 原生 STT/Assist/固定声线 TTS（Stream Deck：/api/sd/voice/toggle）</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-ha_voice_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name">语音播报出口</div>
-          <div class="desc">小屏/Stream Deck 收到回复后默认播报设备（小爱Pro 自动跟随 HA 自定义声线开关）</div>
-        </div>
-        <div class="controls">
-          <label class="select-field" id="field-ha_voice_output_mode">
-            <select id="opt-ha_voice_output_mode" data-enable-by="ha_voice_enabled">
-              <option value="xiaoai">小爱音箱 Pro (HA)</option>
-              <option value="mac">Mac 音箱 (afplay)</option>
-              <option value="off">静音（仅小屏显示）</option>
-            </select>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name">小屏语音反馈卡片</div>
-          <div class="desc">聆听中、思考中及 HA 回复自动弹出到小屏</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-ha_voice_auto_overlay" data-enable-by="ha_voice_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name">允许局域网语音访问</div>
-          <div class="desc">允许内网 Android / iPad 副屏触发语音与收听播报（配置 api_token 时仍强制鉴权）</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-ha_voice_allow_lan" data-enable-by="ha_voice_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name">回复卡片停留时长</div>
-          <div class="desc">HA 语音回复卡片在小屏上的显示秒数</div>
-        </div>
-        <div class="controls">
-          <label class="num-field" id="field-ha_voice_reply_duration_sec">
-            <input type="number" id="opt-ha_voice_reply_duration_sec" min="3" max="120" step="1" data-enable-by="ha_voice_enabled" />
-            <span>秒</span>
-          </label>
-        </div>
-      </div>
-    </div>
-
-    <div class="card accent-cyan">
-      <div class="card-title">桌面中控台 (/desk)</div>
-
-      <div class="item">
-        <div class="info">
-          <div class="name"><span class="dot" style="background:#ED926A"></span>启用桌面中控页 (/desk)</div>
-          <div class="desc">小米 5 / 手机陶土橙触控中控页（免 PIN 直连，复用 ha_api 与 ha_voice）</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-desk_console_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="item sub-item">
-        <div class="info">
-          <div class="name">启用 Orca 遥控插件</div>
-          <div class="desc">临时体验用的 Orca 会话与 Local Suggest Tab，Mosaico 到货后可随时关闭</div>
-        </div>
-        <div class="controls">
-          <label class="switch">
-            <input type="checkbox" id="opt-desk_console_orca_enabled" data-enable-by="desk_console_enabled" />
-            <span class="track"><span class="thumb"></span></span>
-          </label>
-        </div>
-      </div>
-    </div>
-
-    <div class="action-bar">
-      <span class="change-hint" id="change-hint">写入 config.yaml 并实时生效</span>
-      <div class="actions">
-        <button type="button" id="btn-reset" disabled>重置</button>
-        <button type="button" id="btn-save" class="primary" disabled>保存设置</button>
-      </div>
-    </div>
-  </div>
-  <div class="toast" id="toast"></div>
-
-  <script>
-    (function () {
-      var INITIAL = __INITIAL_SETTINGS__;
-      var keys = Object.keys(INITIAL);
-      var hintEl = document.getElementById('change-hint');
-      var pillEl = document.getElementById('status-pill');
-      var ipadLinkEl = document.getElementById('ipad-link');
-      var brValEl = document.getElementById('val-brightness');
-      var resetBtn = document.getElementById('btn-reset');
-      var saveBtn = document.getElementById('btn-save');
-      var toastEl = document.getElementById('toast');
-      var toastTimer = null;
-      var saving = false;
-      var dirtyCount = 0;
-
-      function showToast(text) {
-        toastEl.textContent = text;
-        toastEl.classList.add('show');
-        if (toastTimer) clearTimeout(toastTimer);
-        toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2200);
-      }
-
-      function refreshFieldStates() {
-        keys.forEach(function (key) {
-          var input = document.getElementById('opt-' + key);
-          if (!input) return;
-          if (key === 'brightness' && brValEl) {
-            brValEl.textContent = input.value + '%';
-          }
-          if (key === 'ipad_enabled' && ipadLinkEl) {
-            ipadLinkEl.classList.toggle('dimmed', !input.checked);
-          }
-          if (input.dataset.enableBy) {
-            var master = document.getElementById('opt-' + input.dataset.enableBy);
-            var field = document.getElementById('field-' + key);
-            var disabled = Boolean(master && !master.checked);
-            input.disabled = disabled;
-            if (field) field.classList.toggle('disabled', disabled);
-          }
-          var fieldBox = document.getElementById('field-' + key);
-          if (fieldBox) fieldBox.classList.remove('invalid');
-        });
-      }
-
-      function refreshChanges() {
-        var changed = 0;
-        keys.forEach(function (key) {
-          var input = document.getElementById('opt-' + key);
-          if (!input) return;
-          if (typeof INITIAL[key] === 'boolean') {
-            if (input.checked !== Boolean(INITIAL[key])) changed += 1;
-          } else if (typeof INITIAL[key] === 'string') {
-            if (String(input.value || '') !== String(INITIAL[key])) changed += 1;
-          } else {
-            var raw = String(input.value || '').trim();
-            if (raw === '' || Number(raw) !== Number(INITIAL[key])) changed += 1;
-          }
-        });
-        dirtyCount = changed;
-        if (!saving) {
-          resetBtn.disabled = changed === 0;
-          saveBtn.disabled = changed === 0;
-          pillEl.textContent = changed ? ('未保存 · ' + changed + ' 项') : '已同步';
-          pillEl.className = 'status-pill' + (changed ? ' dirty' : '');
-          hintEl.textContent = changed ? ('已修改 ' + changed + ' 项（Ctrl/Cmd+S 保存）') : '写入 config.yaml 并实时生效';
-        }
-      }
-
-      function applyInitial() {
-        keys.forEach(function (key) {
-          var input = document.getElementById('opt-' + key);
-          if (!input) return;
-          if (typeof INITIAL[key] === 'boolean') {
-            input.checked = Boolean(INITIAL[key]);
-          } else {
-            input.value = INITIAL[key];
-          }
-        });
-        refreshFieldStates();
-        refreshChanges();
-      }
-
-      function saveSettings() {
-        if (saving || dirtyCount === 0) return;
-        var payload = {};
-        for (var i = 0; i < keys.length; i++) {
-          var key = keys[i];
-          var input = document.getElementById('opt-' + key);
-          if (!input) continue;
-          if (typeof INITIAL[key] === 'boolean') {
-            if (input.checked !== INITIAL[key]) payload[key] = input.checked;
-            continue;
-          }
-          if (typeof INITIAL[key] === 'string') {
-            if (input.value !== INITIAL[key]) payload[key] = String(input.value || '');
-            continue;
-          }
-          var raw = String(input.value || '').trim();
-          var num = Number(raw);
-          var min = input.min !== '' ? Number(input.min) : -Infinity;
-          var max = input.max !== '' ? Number(input.max) : Infinity;
-          if (raw === '' || isNaN(num) || num < min || num > max) {
-            var fieldBox = document.getElementById('field-' + key);
-            if (fieldBox) fieldBox.classList.add('invalid');
-            if (!input.disabled) input.focus();
-            showToast('请检查数值范围（' + min + ' ~ ' + max + '）');
-            return;
-          }
-          if (Math.round(num) !== INITIAL[key]) payload[key] = Math.round(num);
-        }
-
-        saving = true;
-        saveBtn.disabled = true;
-        resetBtn.disabled = true;
-        hintEl.textContent = '保存中...';
-        fetch('/api/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        }).then(function (resp) {
-          if (!resp.ok) throw new Error('HTTP ' + resp.status);
-          return resp.json();
-        }).then(function (data) {
-          if (data.settings) INITIAL = data.settings;
-          saving = false;
-          applyInitial();
-          showToast('设置已保存并生效');
-        }).catch(function (err) {
-          saving = false;
-          refreshChanges();
-          showToast('保存失败：' + err.message);
-        });
-      }
-
-      keys.forEach(function (key) {
-        var input = document.getElementById('opt-' + key);
-        if (!input) return;
-        var evt = (typeof INITIAL[key] === 'boolean' || typeof INITIAL[key] === 'string') ? 'change' : 'input';
-        input.addEventListener(evt, function () {
-          refreshFieldStates();
-          refreshChanges();
-        });
-      });
-
-      resetBtn.addEventListener('click', function () {
-        applyInitial();
-        showToast('已恢复初始状态');
-      });
-
-      saveBtn.addEventListener('click', saveSettings);
-
-      document.addEventListener('keydown', function (e) {
-        if ((e.metaKey || e.ctrlKey) && (e.key === 's' || e.key === 'S')) {
-          e.preventDefault();
-          saveSettings();
-        }
-      });
-
-      applyInitial();
     })();
   </script>
 </body>
@@ -2241,7 +1492,11 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
-        return HTMLResponse(_INDEX_HTML)
+        html = _INDEX_HTML.replace(
+            "__PLUGIN_NAV_HTML__",
+            render_plugin_nav_html(runtime.get_plugin_manager().collect_nav_links()),
+        )
+        return HTMLResponse(html)
 
     @app.get("/ipad", response_class=HTMLResponse)
     def ipad() -> HTMLResponse:
@@ -2251,24 +1506,36 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page() -> HTMLResponse:
-        html = _SETTINGS_HTML.replace(
-            "__INITIAL_SETTINGS__",
-            json.dumps(_settings_payload(runtime), ensure_ascii=False),
+        pm = runtime.get_plugin_manager()
+        html = render_settings_html(
+            _settings_payload(runtime),
+            pm.describe_all(),
+            pm.collect_nav_links(),
         )
-        return HTMLResponse(html)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/settings")
     def get_settings() -> dict[str, object]:
-        return {"settings": _settings_payload(runtime)}
+        pm = runtime.get_plugin_manager()
+        return {"settings": _settings_payload(runtime), "plugins": pm.describe_all()}
+
+    @app.get("/api/plugins/status")
+    def get_plugins_status() -> JSONResponse:
+        return JSONResponse(
+            {"plugins": runtime.get_plugin_manager().statuses_all()},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/settings")
     def save_settings(req: SettingsRequest) -> dict[str, object]:
         values = req.model_dump(exclude_none=True)
         try:
-            settings = _apply_settings(runtime, values)
+            settings, plugins = _apply_settings(runtime, values)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to save settings: {exc}") from exc
-        return {"ok": True, "settings": settings}
+        return {"ok": True, "settings": settings, "plugins": plugins}
 
     @app.get("/api/frame/meta")
     def get_frame_meta(request: Request, audio: int | None = None) -> JSONResponse:
@@ -2986,7 +2253,8 @@ def create_app(runtime: DisplayRuntime, manage_lifecycle: bool = True) -> FastAP
         svc = _require_voice_service(runtime, require_enabled=True)
         return svc.cancel()
 
-    app.include_router(create_desk_router(runtime))
+    for plugin_router in runtime.get_plugin_manager().collect_routers():
+        app.include_router(plugin_router)
 
     # Mount Streamable HTTP MCP server at /mcp (aligned with Stream Deck MCP http://127.0.0.1:29001/mcp)
     app.mount("/", mcp_subapp)

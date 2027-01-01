@@ -196,6 +196,16 @@ class MqttHaBridge:
             retain=True,
         )
 
+    def is_connected(self) -> bool:
+        return bool(self._client.is_connected())
+
+    def publish_raw(self, topic: str, payload: str, *, qos: int = 0, retain: bool = False) -> bool:
+        """Publish an arbitrary message on the shared MQTT connection without touching screen topics."""
+        if not topic or not self._client.is_connected():
+            return False
+        info = self._client.publish(topic, payload=payload, qos=qos, retain=retain)
+        return getattr(info, "rc", 0) == mqtt.MQTT_ERR_SUCCESS
+
     def _on_message(self, client, userdata, msg) -> None:
         self.handle_message(
             msg.topic,

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from ..voice.audio import find_ffmpeg_bin
 from ..voice.ha_client import MAX_STT_AUDIO_BYTES
-from .ha_rooms import DEFAULT_QUICK_QUERIES, DeskRoomsStore
+from .ha_rooms import DeskRoomsStore
 from .html import (
     render_desk_console_html,
     render_desk_ipad2_html,
@@ -23,7 +23,7 @@ from .orca_hub import DeskOrcaHub
 from .voice_bridge import DeskVoiceBridge
 
 if TYPE_CHECKING:
-    from ..app import DisplayRuntime
+    from ..plugins.desk_console import DeskConsolePlugin
 
 
 class DeskAssistRequest(BaseModel):
@@ -95,63 +95,63 @@ class DeskHaToggleRequest(BaseModel):
     action: Literal["toggle", "turn_on", "turn_off"] = "toggle"
 
 
-def _require_desk_enabled(runtime: DisplayRuntime) -> None:
-    if not runtime.config.desk_console.enabled:
+def _resolve_desk_plugin(source: Any) -> DeskConsolePlugin:
+    if hasattr(source, "get_plugin_manager"):
+        plugin = source.get_plugin_manager().get("desk_console")
+        if plugin is None:
+            raise RuntimeError("desk_console plugin is not registered")
+        return plugin
+    return source
+
+
+def _require_desk_enabled(plugin: DeskConsolePlugin) -> None:
+    if not plugin.is_enabled():
         raise HTTPException(status_code=404, detail="Desk console is disabled in settings")
 
 
-def _require_desk_rooms(runtime: DisplayRuntime) -> DeskRoomsStore:
-    _require_desk_enabled(runtime)
-    rooms = runtime.get_desk_rooms()
+def _require_desk_rooms(plugin: DeskConsolePlugin) -> DeskRoomsStore:
+    _require_desk_enabled(plugin)
+    rooms = plugin.get_rooms()
     if rooms is None:
         raise HTTPException(status_code=503, detail="Desk rooms store unavailable")
     return rooms
 
 
-def _require_desk_orca_hub(runtime: DisplayRuntime) -> DeskOrcaHub:
-    _require_desk_enabled(runtime)
-    if not runtime.config.desk_console.orca_enabled:
+def _require_desk_orca_hub(plugin: DeskConsolePlugin) -> DeskOrcaHub:
+    _require_desk_enabled(plugin)
+    if not plugin.is_orca_enabled():
         raise HTTPException(
             status_code=503,
             detail="Orca remote plugin is disabled (enable desk_console.orca_enabled in /settings)",
         )
-    hub = runtime.get_desk_orca_hub()
+    hub = plugin.get_orca_hub()
     if hub is None:
         raise HTTPException(status_code=503, detail="Orca hub unavailable")
     return hub
 
 
-def _require_desk_voice(runtime: DisplayRuntime) -> DeskVoiceBridge:
-    _require_desk_enabled(runtime)
-    voice = runtime.get_desk_voice()
+def _require_desk_voice(plugin: DeskConsolePlugin) -> DeskVoiceBridge:
+    _require_desk_enabled(plugin)
+    voice = plugin.get_voice()
     if voice is None:
         raise HTTPException(status_code=503, detail="Desk voice bridge unavailable")
     return voice
 
 
-def _desk_quick_queries(runtime: DisplayRuntime) -> list[dict[str, str]]:
-    configured = runtime.config.desk_console.quick_queries
-    return list(configured) if configured else list(DEFAULT_QUICK_QUERIES)
-
-
-def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
+def create_desk_router(source: DeskConsolePlugin | Any) -> APIRouter:
     """Create the open LAN touch desk console router (/desk, /api/desk/*)."""
+    runtime = _resolve_desk_plugin(source)
     router = APIRouter()
 
     @router.get("/desk", response_class=HTMLResponse)
     def desk_page() -> HTMLResponse:
         _require_desk_enabled(runtime)
+        xiaoai_enabled, xiaoai_label = runtime.get_xiaoai_display()
         html = render_desk_console_html(
-            orca_enabled=bool(runtime.config.desk_console.orca_enabled),
-            quick_queries=_desk_quick_queries(runtime),
-            xiaoai_enabled=bool(
-                runtime.config.desk_console.xiaoai_enabled
-                and (
-                    (runtime.config.desk_console.xiaoai_play_notify_entity_id or "").strip()
-                    or (runtime.config.desk_console.xiaoai_media_player_entity_id or "").strip()
-                )
-            ),
-            xiaoai_label=str(runtime.config.desk_console.xiaoai_label or "小爱Pro").strip() or "小爱Pro",
+            orca_enabled=runtime.is_orca_enabled(),
+            quick_queries=runtime.get_quick_queries(),
+            xiaoai_enabled=xiaoai_enabled,
+            xiaoai_label=xiaoai_label,
         )
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
@@ -167,7 +167,7 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
     def desk_ipad2_page() -> HTMLResponse:
         _require_desk_enabled(runtime)
         return HTMLResponse(
-            render_desk_ipad2_html(orca_enabled=bool(runtime.config.desk_console.orca_enabled)),
+            render_desk_ipad2_html(orca_enabled=runtime.is_orca_enabled()),
             headers={"Cache-Control": "no-store"},
         )
 
@@ -222,13 +222,12 @@ def create_desk_router(runtime: DisplayRuntime) -> APIRouter:
 
     @router.get("/api/desk/health")
     def api_desk_health() -> dict[str, object]:
-        ha_configured = bool(runtime.config.ha_api.enabled and runtime.config.ha_api.token)
-        voice = runtime.get_desk_voice()
+        voice = runtime.get_voice()
         return {
             "ok": True,
-            "ha_configured": ha_configured,
-            "desk_enabled": bool(runtime.config.desk_console.enabled),
-            "orca_enabled": bool(runtime.config.desk_console.orca_enabled),
+            "ha_configured": runtime.is_ha_configured(),
+            "desk_enabled": runtime.is_enabled(),
+            "orca_enabled": runtime.is_orca_enabled(),
             "voice_available": voice is not None,
             "ffmpeg_available": bool(find_ffmpeg_bin()),
             "voice": voice.capabilities() if voice is not None else None,
