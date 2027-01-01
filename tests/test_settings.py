@@ -93,6 +93,9 @@ def test_settings_api_persists_and_applies_live(tmp_path):
 
     initial = client.get("/api/settings").json()["settings"]
     assert initial == {
+        "theme_mode": "classic",
+        "light_hour": 6,
+        "dark_hour": 19,
         "stream_auto_wake": True,
         "to_black_patch": True,
         "brightness": 25,
@@ -358,3 +361,95 @@ def test_settings_live_wake_and_screen_off_brightness_guard(tmp_path):
     mock_screen.set_brightness.assert_not_called()
     mock_screen.present.assert_not_called()
     assert runtime._wake_event.is_set() is True
+
+
+def test_appearance_settings_persist_and_change_frame_once(tmp_path, monkeypatch):
+    from turing_screen.renderer import appearance
+
+    monkeypatch.setattr(appearance, "_mac_appearance", lambda: "dark")
+    path = tmp_path / "config.yaml"
+    path.write_text(_BASE_CONFIG, encoding="utf-8")
+    runtime = DisplayRuntime(
+        config=load_config(path), enable_hardware=False, enable_mqtt=False,
+        enable_ha_api=False, enable_media=False, enable_sleep_sync=False,
+    )
+    client = TestClient(create_app(runtime, manage_lifecycle=False))
+    html = client.get("/settings").text
+    for key in ("theme_mode", "light_hour", "dark_hour"):
+        assert f'id="opt-{key}"' in html
+    runtime._screen = MagicMock()
+    runtime.state.hardware_connected = True
+    frames = []
+    def enqueue(img, *, force_full):
+        frames.append((img.getpixel((0, 0)), force_full))
+        return True
+
+    monkeypatch.setattr(runtime, "_enqueue_latest_frame", enqueue)
+    runtime.render_once(sample_system=False)
+    for mode in ("light", "classic", "auto", "system", "dark"):
+        payload = {"theme_mode": mode, "light_hour": 7, "dark_hour": 21}
+        assert client.post("/api/settings", json=payload).status_code == 200
+        display = load_config(path).display
+        assert (display.theme_mode, display.light_hour, display.dark_hour) == (mode, 7, 21)
+        assert "# keep brightness comment" in path.read_text()
+    assert frames[1] == ((255, 247, 232), True)
+    assert frames[-1] == ((8, 24, 41), False)
+    runtime.config.display.theme_mode = "light"
+    runtime.render_once(sample_system=False, push_hardware=False)
+    runtime.render_once(sample_system=False)
+    assert frames[-1][1] is True
+    for invalid in ({"theme_mode": "unknown"}, {"light_hour": -1}, {"dark_hour": 24}):
+        assert client.post("/api/settings", json=invalid).status_code == 422
+
+
+def test_appearance_boundaries_and_cached_system_fallback(monkeypatch):
+    from datetime import datetime
+    from turing_screen.renderer import appearance
+    from turing_screen.renderer.config import DisplayConfig
+
+    cfg = DisplayConfig(theme_mode="auto", light_hour=22, dark_hour=7)
+    resolver = appearance.Appearance()
+
+    def at(hour):
+        return resolver.resolve(cfg, datetime(2026, 1, 1, hour))
+
+    assert [at(h) for h in (21, 22, 0, 6, 7)] == ["dark", "light", "light", "light", "dark"]
+    cfg.light_hour = cfg.dark_hour = 8
+    assert [at(h) for h in (5, 6, 18, 19)] == ["dark", "light", "light", "dark"]
+    cfg.theme_mode = "system"
+    read = MagicMock(side_effect=["dark", None, "light"])
+    monkeypatch.setattr(appearance, "_mac_appearance", read)
+    clock = MagicMock(return_value=100)
+    monkeypatch.setattr(appearance, "time", MagicMock(monotonic=clock))
+    assert at(12) == at(13) == "dark"
+    read.assert_called_once()
+    clock.return_value = 131
+    assert at(12) == "light" and at(23) == "dark"
+    clock.return_value = 162
+    assert at(23) == "light"
+
+
+def test_classic_default_and_round_trip_preserve_cache_and_settings(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(_BASE_CONFIG, encoding="utf-8")
+    runtime = DisplayRuntime(
+        config=load_config(path), enable_hardware=False, enable_mqtt=False,
+        enable_ha_api=False, enable_media=False, enable_sleep_sync=False,
+    )
+    client = TestClient(create_app(runtime, manage_lifecycle=False))
+    assert runtime.config.display.theme_mode == "classic"
+    assert 'value="classic">经典' in client.get("/settings").text
+    from datetime import datetime
+    now = datetime(2026, 12, 20, 18, 40)
+    def render():
+        return runtime.render_once(push_hardware=False, sample_system=False, now=now).tobytes()
+
+    original = render()
+    seq = runtime.get_frame_seq()
+    assert render() == original and runtime.get_frame_seq() == seq
+    for mode in ("light", "dark", "classic"):
+        assert client.post("/api/settings", json={"theme_mode": mode}).status_code == 200
+        assert load_config(path).display.theme_mode == mode
+        assert (render() == original) == (mode == "classic")
+    assert runtime.config.display.brightness == 25
+    assert runtime.get_frame_seq() >= seq + 3

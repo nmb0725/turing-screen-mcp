@@ -34,21 +34,40 @@ class ChartPalette:
     fill_alpha_3: int = 14
 
 
+CLASSIC_PHOSPHOR = ChartPalette(
+    name="phosphor",
+    bg="#040D0A",
+    top_bg="#081712",
+    card_bg="#0C2019",
+    border="#1F4A3B",
+    axis_border="#1F4A3B",
+    guide="#16382C",
+    title="#ECFDF5",
+    primary="#ECFDF5",
+    muted="#A7F3D0",
+    x_tick="#D1FAE5",
+    shared_y="#D1FAE5",
+    pill_bg="#4ADE80",
+    pill_fg="#05190E",
+    fill_alpha_2=34,
+    fill_alpha_3=14,
+)
+
 CHART_PALETTES: dict[str, ChartPalette] = {
     "phosphor": ChartPalette(
         name="phosphor",
-        bg="#040D0A",
-        top_bg="#081712",
-        card_bg="#0C2019",
-        border="#1F4A3B",
-        axis_border="#1F4A3B",
-        guide="#16382C",
+        bg="#08182C",
+        top_bg="#102740",
+        card_bg="#112A46",
+        border="#295071",
+        axis_border="#295071",
+        guide="#234360",
         title="#ECFDF5",
         primary="#ECFDF5",
         muted="#A7F3D0",
         x_tick="#D1FAE5",
         shared_y="#D1FAE5",
-        pill_bg="#4ADE80",
+        pill_bg="#79EFCE",
         pill_fg="#05190E",
         fill_alpha_2=34,
         fill_alpha_3=14,
@@ -263,7 +282,7 @@ def draw_top_bar(
         pill_w = bw + 12
         bg_col = badge_color or parse_color(theme.accent)
         draw.rounded_rectangle((bx0, 5, bx0 + pill_w, 22), radius=4, fill=bg_col)
-        draw_centered_text(draw, bx0 + pill_w / 2, 13.5, badge_text, font_small, (11, 16, 32))
+        draw_centered_text(draw, bx0 + pill_w / 2, 13.5, badge_text, font_small, (11, 16, 32) if theme.classic else parse_color(theme.bg))
 
     rw, _ = text_size(draw, right_text, font_small)
     draw.text((width - rw - 12, 7), right_text, font=font_small, fill=parse_color(theme.text_muted))
@@ -452,7 +471,7 @@ def draw_mini_music_bar(
     rem_w = max_song_area - ftw
     if art_suffix and rem_w > 24:
         fit_art = _truncate_widget_text(draw, art_suffix, f_art, rem_w)
-        draw_text_exact(draw, 50 + ftw, y0 + 15, fit_art, f_art, parse_color("#CBD5E1"), anchor="lm")
+        draw_text_exact(draw, 50 + ftw, y0 + 15, fit_art, f_art, parse_color(theme.text_secondary), anchor="lm")
 
     pb_x0, pb_y0, pb_x1, pb_y1 = 22, y0 + 29, width - 20, y0 + 31
     draw.rounded_rectangle((pb_x0, pb_y0, pb_x1, pb_y1), radius=1, fill=parse_color(theme.track_bg))

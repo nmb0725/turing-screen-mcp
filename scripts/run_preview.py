@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 import sys
 import time
 
@@ -122,6 +124,17 @@ def main() -> int:
     args = parser.parse_args()
 
     _configure_logging(args.verbose)
+    if sys.platform == "darwin" and not args.no_hardware:
+        # Log only completed theme transitions, never frame contents or session data.
+        try:
+            path = Path.home() / "Library/Logs/turing-screen-themes.log"
+            handler = RotatingFileHandler(path, maxBytes=32768, backupCount=1, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            logger = logging.getLogger("turing_screen.appearance")
+            logger.addHandler(handler)
+            logger.propagate = False
+        except OSError:
+            logging.warning("Theme log unavailable, using standard logging")
 
     cfg = load_config(args.config, prefer_local=True)
     runtime = DisplayRuntime(

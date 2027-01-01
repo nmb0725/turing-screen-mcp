@@ -33,6 +33,9 @@ class DisplayConfig:
     to_black_patch: bool = True
     streamdeck_auto_wake: bool = True
     ipad_enabled: bool = True
+    theme_mode: str = "classic"
+    light_hour: int = 6
+    dark_hour: int = 19
 
 
 @dataclass(slots=True)
@@ -60,6 +63,15 @@ class ThemeConfig:
     ok_bg: str = "#10301F"
     info_bg: str = "#0E2A3A"
     ai_bg: str = "#231C3F"
+    classic: bool = True
+
+    @property
+    def divider(self) -> str:
+        return "#1D273E" if self.classic else self.card_border
+
+    @property
+    def subdued(self) -> str:
+        return "#64748B" if self.classic else self.text_muted
 
 
 @dataclass(slots=True)
@@ -332,7 +344,15 @@ def load_config(path: str | Path | None = None, prefer_local: bool = False) -> A
             raw_data = loaded
 
     disp_raw = raw_data.get("display", {}) or {}
+    def hour(key: str, default: int) -> int:
+        raw = str(disp_raw.get(key, ""))
+        return int(raw) if raw.isdecimal() and len(raw) <= 2 and int(raw) < 24 else default
+
+    mode = str(disp_raw.get("theme_mode", "classic")).strip().lower()
     display = DisplayConfig(
+        theme_mode=mode if mode in ("classic", "light", "dark", "system", "auto") else "classic",
+        light_hour=hour("light_hour", 6),
+        dark_hour=hour("dark_hour", 19),
         port=str(disp_raw.get("port", "auto")),
         transport=_parse_transport(disp_raw.get("transport", "auto")),
         orientation=_parse_orientation(disp_raw.get("orientation", "landscape")),

@@ -114,6 +114,9 @@ class SettingsRequest(BaseModel):
     stream_auto_wake: bool | None = None
     to_black_patch: bool | None = None
     brightness: int | None = Field(default=None, ge=0, le=100)
+    theme_mode: Literal["classic", "light", "dark", "auto", "system"] | None = None
+    light_hour: int | None = Field(default=None, ge=0, le=23)
+    dark_hour: int | None = Field(default=None, ge=0, le=23)
     ipad_enabled: bool | None = None
     media_auto_switch: bool | None = None
     media_return_delay_sec: int | None = Field(default=None, ge=0, le=300)
@@ -225,6 +228,9 @@ def _settings_payload(runtime: DisplayRuntime) -> dict[str, object]:
         "stream_auto_wake": bool(cfg.display.streamdeck_auto_wake),
         "to_black_patch": bool(cfg.display.to_black_patch),
         "brightness": int(cfg.display.brightness),
+        "theme_mode": cfg.display.theme_mode,
+        "light_hour": cfg.display.light_hour,
+        "dark_hour": cfg.display.dark_hour,
         "ipad_enabled": bool(cfg.display.ipad_enabled),
         "media_auto_switch": bool(cfg.media.auto_switch),
         "media_return_delay_sec": int(round(float(cfg.media.return_delay_sec))),
@@ -264,6 +270,10 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
     updates: dict[tuple[str, str], object] = {}
     needs_render = False
     needs_wake = False
+
+    appearance = {key: values[key] for key in ("theme_mode", "light_hour", "dark_hour") if key in values}
+    for key, value in appearance.items():
+        updates[("display", key)] = value
 
     if "stream_auto_wake" in values:
         val = bool(values["stream_auto_wake"])
@@ -429,6 +439,10 @@ def _apply_settings(runtime: DisplayRuntime, values: dict[str, object]) -> dict[
             seed_from = DEFAULT_CONFIG_PATH
         update_yaml_config_file(target, updates, seed_from=seed_from)
         cfg.source_path = Path(target)
+        if appearance:
+            for key, value in appearance.items():
+                setattr(cfg.display, key, value)
+            needs_render = needs_wake = True
 
     if "ai_hud_enabled" in values:
         runtime.set_ai_hud_enabled(bool(values["ai_hud_enabled"]))
@@ -1334,6 +1348,23 @@ _SETTINGS_HTML = """<!doctype html>
 
     <div class="card accent-emerald">
       <div class="card-title">显示与通知</div>
+      <div class="item">
+        <div class="info"><div class="name">实体屏主题</div>
+          <div class="desc">系统外观不可用时按下方时段切换。夜钟保持低亮。</div></div>
+        <div class="controls"><label class="select-field">
+          <select id="opt-theme_mode" aria-label="实体屏主题">
+            <option value="classic">经典</option><option value="light">暖白</option><option value="dark">深色</option>
+            <option value="auto">自动定时</option><option value="system">跟随 macOS</option>
+          </select></label></div>
+      </div>
+      <div class="item">
+        <div class="info"><div class="name">暖白 / 深色开始时间</div>
+          <div class="desc">本机整点，0 至 23 时。相同时使用 6 时和 19 时。</div></div>
+        <div class="controls">
+          <label class="num-field" id="field-light_hour"><input aria-label="暖白开始小时" type="number" id="opt-light_hour" min="0" max="23" />暖</label>
+          <label class="num-field" id="field-dark_hour"><input aria-label="深色开始小时" type="number" id="opt-dark_hour" min="0" max="23" />深</label>
+        </div>
+      </div>
 
       <div class="item">
         <div class="info">
@@ -1577,11 +1608,11 @@ _SETTINGS_HTML = """<!doctype html>
           var input = document.getElementById('opt-' + key);
           if (!input) continue;
           if (typeof INITIAL[key] === 'boolean') {
-            payload[key] = input.checked;
+            if (input.checked !== INITIAL[key]) payload[key] = input.checked;
             continue;
           }
           if (typeof INITIAL[key] === 'string') {
-            payload[key] = String(input.value || '');
+            if (input.value !== INITIAL[key]) payload[key] = String(input.value || '');
             continue;
           }
           var raw = String(input.value || '').trim();
@@ -1595,7 +1626,7 @@ _SETTINGS_HTML = """<!doctype html>
             showToast('请检查数值范围（' + min + ' ~ ' + max + '）');
             return;
           }
-          payload[key] = Math.round(num);
+          if (Math.round(num) !== INITIAL[key]) payload[key] = Math.round(num);
         }
 
         saving = true;

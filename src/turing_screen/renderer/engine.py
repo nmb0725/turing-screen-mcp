@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime
 import math
 import time
@@ -25,7 +26,10 @@ from ..state import (
 )
 from .config import AppConfig, PageConfig, SensorSlotConfig
 from .fonts import get_font
+from .appearance import Appearance, palette
+from .illustrations import draw_bot, window_scene
 from .widgets import (
+    CLASSIC_PHOSPHOR,
     draw_card,
     draw_centered_text,
     draw_dual_axis_time_chart,
@@ -44,6 +48,19 @@ from .widgets import (
 )
 
 _WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _draw_clock(draw: ImageDraw.ImageDraw, cx: float, cy: float, dt: datetime, size: int, color: str) -> None:
+    """Keep each digit in its own cell so a minute tick cannot shift the hours."""
+    font = get_font(size, bold=True)
+    rgb = parse_color(color)
+    digit = round(size * 0.61)
+    gap = round(size * 0.27)
+    for offset, char in enumerate(dt.strftime("%H:%M"), start=-2):
+        x = cx
+        if offset:
+            x += math.copysign((abs(offset) - 0.5) * digit + gap / 2, offset)
+        draw_centered_text(draw, x, cy, char, font, rgb)
 
 
 def _format_rate_kbps(kbps: float) -> str:
@@ -186,10 +203,14 @@ class PageRenderer:
     def _ai_brand(self, source: str) -> tuple[str, str, str]:
         if (source or "agy").strip().lower() == "codex":
             return ("CDX", self._CODEX_BRAND, "Codex")
-        return ("AGY", self.config.theme.accent, "Antigravity")
+        return ("AGY", self.config.theme.accent if self.appearance == "dark" else self._theme.accent, "Antigravity")
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self.chart_override = False
+        self._appearance = Appearance()
+        self.appearance = "classic"
+        self._theme = config.theme
         self._pages_by_id: dict[str, PageConfig] = {p.id: p for p in config.pages}
         self._hud_last_source: str | None = None
         self._hud_source_switched_at: float = 0.0
@@ -324,8 +345,23 @@ class PageRenderer:
             return None
         return f"{'·'.join(waiting_names)} 等待中"
 
+    def resolve_appearance(self, dt: datetime) -> None:
+        self.appearance = self._appearance.resolve(self.config.display, dt)
+        light = self.appearance == "light"
+        self._theme = palette(self.config.theme, self.appearance)
+        self._CODEX_BRAND = "#434F66" if light else type(self)._CODEX_BRAND
+        self._DSH_BRAND = "#4845A0" if light else type(self)._DSH_BRAND
+        self._DSH_BRAND_SOFT = "#554D94" if light else type(self)._DSH_BRAND_SOFT
+        self._DSH_TOOL_TIME = self._DSH_BRAND_SOFT
+        self._DSH_OK = self._theme.ok
+        self._DSH_WARN = self._theme.warn
+        self._DSH_DANGER = self._theme.danger
+        self._DSH_COMPLETE_TEXT = self._theme.text_muted
+        self._DSH_COMPLETE_ICON = self._theme.subdued
+
     def render(self, state: AppState, now: datetime | None = None) -> Image.Image:
         dt = now or datetime.now()
+        self.resolve_appearance(dt)
         width, height = self.config.display.orientation.dimensions
 
         overlay = state.get_active_overlay()
@@ -340,7 +376,7 @@ class PageRenderer:
                 overlay,
                 width,
                 height,
-                default_theme=state.chart_theme or self.config.theme.chart_theme,
+                default_theme=state.chart_theme or self._theme.chart_theme,
             )
         if isinstance(overlay, AiTrendsOverlay):
             return self._render_ai_trends_overlay(overlay, width, height)
@@ -396,7 +432,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -494,7 +530,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -597,7 +633,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -652,7 +688,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -705,16 +741,23 @@ class PageRenderer:
         height: int,
     ) -> Image.Image:
         # Ultra-low-glare pure black night clock (Option 1: extra-large numerals + single-line outdoor weather)
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), (0, 0, 0))
         draw = ImageDraw.Draw(img)
 
         night_primary_rgb = parse_color(theme.night_primary)
-        night_muted_rgb = (100, 116, 139)
-        night_sep_rgb = (64, 78, 96)
+        if theme.classic:
+            night_muted_rgb = (100, 116, 139)
+            night_sep_rgb = (64, 78, 96)
+        else:
+            night_muted_rgb = (151, 122, 104)
+            night_sep_rgb = (92, 65, 56)
 
-        hhmm = dt.strftime("%H:%M")
-        draw_centered_text(draw, width / 2, 92, hhmm, get_font(124, bold=True), night_primary_rgb)
+        if theme.classic:
+            hhmm = dt.strftime("%H:%M")
+            draw_centered_text(draw, width / 2, 92, hhmm, get_font(124, bold=True), night_primary_rgb)
+        else:
+            _draw_clock(draw, width / 2, 92, dt, 124, theme.night_primary)
 
         weekday = _WEEKDAYS_ZH[dt.weekday()]
         date_txt = f"{dt.month}月{dt.day}日  {weekday}"
@@ -726,8 +769,12 @@ class PageRenderer:
         temp_txt = f"{w_temp}°C" if w_temp != "--" else "--"
         hum_txt = f"湿度 {w_hum}%" if w_hum != "--" else "湿度 --"
 
+        if not theme.classic:
+            w_desc = _truncate_text_to_width(draw, w_desc, get_font(18, bold=True), 144)
+            temp_txt = _truncate_text_to_width(draw, temp_txt, get_font(18, bold=True), 108)
+            hum_txt = _truncate_text_to_width(draw, hum_txt, get_font(18), 128)
         segments = [
-            (w_desc, parse_color("#5E87B8"), True),
+            (w_desc, parse_color("#5E87B8" if theme.classic else "#BD7756"), True),
             ("  ·  ", night_sep_rgb, False),
             (temp_txt, night_primary_rgb, True),
             ("  ·  ", night_sep_rgb, False),
@@ -759,7 +806,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -843,7 +890,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
         draw_top_bar(draw, width, page.title, f"{dt.strftime('%H:%M')}  {self._page_indicator(page)}", theme)
@@ -871,7 +918,7 @@ class PageRenderer:
         return img
 
     def _render_notice_overlay(self, overlay: NoticeOverlay, width: int, height: int) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         has_enhanced = any(
             [
                 bool(overlay.source_badge),
@@ -910,7 +957,7 @@ class PageRenderer:
         pill_x1 = pill_x0 + tw_tag + 26
         pill_y1 = pill_y0 + 34
         draw.rounded_rectangle((pill_x0, pill_y0, pill_x1, pill_y1), radius=10, fill=accent)
-        draw_centered_text(draw, (pill_x0 + pill_x1) / 2, (pill_y0 + pill_y1) / 2, tag, f_tag, (11, 16, 32))
+        draw_centered_text(draw, (pill_x0 + pill_x1) / 2, (pill_y0 + pill_y1) / 2, tag, f_tag, (11, 16, 32) if theme.classic else parse_color(theme.bg))
 
         now_ts = time.time()
         has_expiry = overlay.expires_at is not None
@@ -946,7 +993,7 @@ class PageRenderer:
         for line in body_lines:
             if by + sz_body > body_bottom_limit:
                 break
-            draw_text_exact(draw, 30, by, line, f_body, parse_color("#CBD5E1"), anchor="lt")
+            draw_text_exact(draw, 30, by, line, f_body, parse_color(theme.text_secondary), anchor="lt")
             by += line_step_b
 
         if has_expiry:
@@ -962,7 +1009,7 @@ class PageRenderer:
 
     def _render_enhanced_notice_overlay(self, overlay: NoticeOverlay, width: int, height: int) -> Image.Image:
         """Render A3 AI alert / completion feedback overlay matching the reference prototype."""
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -993,21 +1040,27 @@ class PageRenderer:
         pill_txt = overlay.source_badge or default_pill
         badge_up = pill_txt.strip().upper()
         if badge_up == "DSH":
-            badge_bg = parse_color(self._DSH_BRAND)
-            badge_fg = (11, 16, 32)
+            if theme.classic:
+                badge_bg = parse_color(self._DSH_BRAND)
+                badge_fg = (11, 16, 32)
+            else:
+                badge_bg = parse_color("#4845A0")
+                badge_fg = (255, 255, 255)
         elif badge_up in ("CDX", "CODEX"):
             badge_bg = parse_color(self._CODEX_BRAND)
-            badge_fg = (13, 17, 28)
+            badge_fg = (13, 17, 28) if theme.classic else parse_color(theme.bg)
         elif badge_up in ("AGY", "ANTIGRAVITY"):
             badge_bg = parse_color(theme.accent)
-            badge_fg = (11, 16, 32)
+            badge_fg = (11, 16, 32) if theme.classic else parse_color(theme.bg)
         elif level in ("alert", "error", "danger"):
             badge_bg = parse_color(theme.danger_solid)
             badge_fg = (255, 255, 255)
         else:
             badge_bg = accent
-            badge_fg = (11, 16, 32)
+            badge_fg = (11, 16, 32) if theme.classic else parse_color(theme.bg)
         f_pill = get_font(17, bold=True)
+        if not theme.classic:
+            pill_txt = _truncate_text_to_width(draw, pill_txt, f_pill, 155)
         pw, _ = text_size(draw, pill_txt, f_pill)
         px0, py0 = 30, 22
         px1 = px0 + pw + 24
@@ -1017,7 +1070,7 @@ class PageRenderer:
 
         if overlay.sub_tag:
             f_tag = get_font(15, bold=True)
-            tag_txt = _truncate_text_to_width(draw, overlay.sub_tag, f_tag, max(60.0, float(width - px1 - 154)))
+            tag_txt = _truncate_text_to_width(draw, overlay.sub_tag, f_tag, max(60.0, float(width - px1 - (154 if theme.classic else 208))))
             tw, _ = text_size(draw, tag_txt, f_tag)
             tx0 = px1 + 10
             tx1 = tx0 + tw + 20
@@ -1042,6 +1095,9 @@ class PageRenderer:
         if right_num:
             f_rem = get_font(24, bold=True)
             f_rem_sub = get_font(14, bold=True)
+            if not theme.classic:
+                right_num = _truncate_text_to_width(draw, right_num, f_rem, 92)
+                right_sub = _truncate_text_to_width(draw, right_sub, f_rem_sub, 48)
             rsw, _ = text_size(draw, right_sub, f_rem_sub) if right_sub else (0, 0)
             if right_sub:
                 draw_text_exact(draw, width - 26, 41, right_sub, f_rem_sub, parse_color(theme.text_muted), anchor="rm")
@@ -1076,7 +1132,7 @@ class PageRenderer:
         for line in body_lines:
             if by + body_sz + 3 > body_bottom:
                 break
-            draw_text_exact(draw, 30, by, line, f_body, parse_color("#CBD5E1"), anchor="lt")
+            draw_text_exact(draw, 30, by, line, f_body, parse_color(theme.text_secondary), anchor="lt")
             by += line_step
 
         if overlay.meta_text:
@@ -1162,7 +1218,7 @@ class PageRenderer:
         return canvas
 
     def _render_card_overlay(self, overlay: CardOverlay, width: int, height: int) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -1170,7 +1226,7 @@ class PageRenderer:
         draw_top_bar(
             draw,
             width,
-            overlay.title,
+            overlay.title if theme.classic else _truncate_text_to_width(draw, overlay.title, get_font(13, bold=True), width - 126),
             (
                 f"{max(0, int(round(overlay.expires_at - time.time())))}s"
                 if overlay.expires_at is not None
@@ -1207,18 +1263,33 @@ class PageRenderer:
                 y1 = min(grid_bottom, y0 + card_h)
                 item_accent = parse_color(item.color) if item.color else accent
                 draw_card(draw, (x0, y0, x1, y1), theme, accent_color=item_accent)
-                draw.text((x0 + 14, y0 + 10), item.label[:18], font=font_label, fill=parse_color(theme.text_muted))
-                val_y = y0 + (34 if card_h >= 68 else 26)
-                draw.text((x0 + 14, val_y), item.value[:14], font=font_val, fill=parse_color(theme.text_primary))
-                if item.unit:
-                    vw, _ = text_size(draw, item.value[:14], font_val)
-                    if x0 + 18 + vw < x1 - 12:
-                        draw.text(
-                            (x0 + 18 + vw, val_y + 6),
-                            item.unit,
-                            font=font_unit,
-                            fill=parse_color(theme.text_secondary),
-                        )
+                if theme.classic:
+                    draw.text((x0 + 14, y0 + 10), item.label[:18], font=font_label, fill=parse_color(theme.text_muted))
+                    val_y = y0 + (34 if card_h >= 68 else 26)
+                    draw.text((x0 + 14, val_y), item.value[:14], font=font_val, fill=parse_color(theme.text_primary))
+                    if item.unit:
+                        vw, _ = text_size(draw, item.value[:14], font_val)
+                        if x0 + 18 + vw < x1 - 12:
+                            draw.text(
+                                (x0 + 18 + vw, val_y + 6),
+                                item.unit,
+                                font=font_unit,
+                                fill=parse_color(theme.text_secondary),
+                            )
+                else:
+                    available = card_w - 24
+                    label = _truncate_text_to_width(draw, item.label, font_label, available)
+                    draw_text_exact(draw, x0 + 14, y0 + 12, label, font_label, parse_color(theme.text_muted), anchor="lt")
+                    val_y = y0 + (36 if card_h >= 68 else 27)
+                    unit = _truncate_text_to_width(draw, item.unit, font_unit, available // 3)
+                    unit_w = text_size(draw, unit, font_unit)[0] + 4 if unit else 0
+                    value_w = available - unit_w
+                    font = font_val if text_size(draw, item.value, font_val)[0] <= value_w else get_font(17, bold=True)
+                    value = _truncate_text_to_width(draw, item.value, font, value_w)
+                    draw_text_exact(draw, x0 + 14, val_y, value, font, parse_color(theme.text_primary), anchor="lt")
+                    if unit:
+                        unit_x = x0 + 18 + text_size(draw, value, font)[0]
+                        draw_text_exact(draw, unit_x, val_y + 5, unit, font_unit, parse_color(theme.text_secondary), anchor="lt")
 
         if has_chart:
             cy0 = grid_bottom + 8
@@ -1271,7 +1342,11 @@ class PageRenderer:
                     )
 
         if overlay.footer:
-            draw.text((14, height - 24), overlay.footer[:54], font=get_font(13, bold=False), fill=parse_color(theme.text_muted))
+            if theme.classic:
+                draw.text((14, height - 24), overlay.footer[:54], font=get_font(13, bold=False), fill=parse_color(theme.text_muted))
+            else:
+                footer = _truncate_text_to_width(draw, overlay.footer, get_font(13), width - 28)
+                draw_text_exact(draw, 14, height - 17, footer, get_font(13), parse_color(theme.text_muted), anchor="lm")
 
         return img
 
@@ -1324,8 +1399,18 @@ class PageRenderer:
         height: int,
         default_theme: str = "phosphor",
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         pal = get_chart_palette(overlay.theme or default_theme or theme.chart_theme)
+        if theme.classic and pal.name == "phosphor":
+            pal = CLASSIC_PHOSPHOR
+        elif not overlay.theme and pal.name == "phosphor" and not self.chart_override:
+            pal = replace(
+                get_chart_palette("inverted" if self.appearance == "light" else "phosphor"),
+                bg=theme.bg, card_bg=theme.card_bg, top_bg=theme.top_bar_bg, border=theme.card_border,
+                axis_border=theme.card_border, guide=theme.track_bg, title=theme.text_primary,
+                primary=theme.text_primary, muted=theme.text_muted, x_tick=theme.text_secondary,
+                shared_y=theme.text_secondary, pill_bg=theme.accent, pill_fg=theme.bg,
+            )
         bg_rgb = parse_color(pal.bg)
         top_bg_rgb = parse_color(pal.top_bg)
         card_bg_rgb = parse_color(pal.card_bg)
@@ -1540,7 +1625,7 @@ class PageRenderer:
 
     def _collect_active_alerts(self, state: AppState) -> list[tuple[str, str, str]]:
         """Collect active appliances and threshold alerts as (label, kind, dot_hex)."""
-        theme = self.config.theme
+        theme = self._theme
         alerts: list[tuple[str, str, str]] = []
 
         washer = state.get_sensor_str("washer_left", "--").strip()
@@ -1590,7 +1675,7 @@ class PageRenderer:
         pad_x: int = 10,
         height: int = 28,
     ) -> int:
-        theme = self.config.theme
+        theme = self._theme
         palette_map = {
             "info": (theme.info_bg, "#E0F2FE", "#0284C7", theme.accent),
             "warn": (theme.warn_bg, "#FEF3C7", "#D97706", theme.warn),
@@ -1598,6 +1683,14 @@ class PageRenderer:
             "ok": (theme.ok_bg, "#A7F3D0", "#059669", theme.ok),
             "muted": ("#171F30", "#CBD5E1", "#334155", theme.text_muted),
         }
+        if not theme.classic:
+            palette_map = {
+                "info": (theme.info_bg, theme.accent, "#0284C7", theme.accent),
+                "warn": (theme.warn_bg, theme.warn, "#D97706", theme.warn),
+                "danger": (theme.danger_bg, theme.danger, theme.danger_solid, theme.danger),
+                "ok": (theme.ok_bg, theme.ok, "#059669", theme.ok),
+                "muted": (theme.card_hi, theme.text_secondary, theme.card_border, theme.text_muted),
+            }
         bg_hex, fg_hex, border_hex, default_dot = palette_map.get(kind, palette_map["info"])
         dot_col = dot_hex or default_dot
         font = get_font(font_size, bold=True)
@@ -1645,7 +1738,7 @@ class PageRenderer:
     def _resolve_now_playing_right_cue(
         self, page: PageConfig, state: AppState
     ) -> tuple[str, str, str | None] | None:
-        theme = self.config.theme
+        theme = self._theme
         agy_auto_mode = bool(self.config.ai_hud.enabled and self.config.ai_hud.auto_switch)
         codex_auto_mode = bool(
             self.config.codex_hud.enabled
@@ -1688,7 +1781,7 @@ class PageRenderer:
             or (dsh_auto_mode and state.get_dsh_context().status == "running")
         )
         if state.return_snapshot is not None and state.return_target_page_id == page.id:
-            return ("临时查看", self.config.theme.ok if (any_auto_mode and any_running) else None)
+            return ("临时查看", self._theme.ok if (any_auto_mode and any_running) else None)
         return None
 
     @staticmethod
@@ -1763,6 +1856,8 @@ class PageRenderer:
                     val_font = get_font(20, bold=True)
                     if text_size(draw, primary_v, val_font)[0] > col_w - 6:
                         val_font = get_font(18, bold=True)
+                if not theme.classic:
+                    primary_v = _truncate_text_to_width(draw, primary_v, val_font, col_w - 6)
                 draw_centered_text(draw, cx_col, 282, primary_v, val_font, val_col)
             else:
                 t_str = f"{primary_v}°" if primary_v != "--" else "--"
@@ -1789,58 +1884,80 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
-        # Option C: full-height upper cards without top bar; float compact OFFLINE badge only if disconnected
-        left_x1 = 278
-        upper_y1 = 216
+        # Keep the sky independent of ticks, alerts and sensor changes.
+        left_x1, upper_y1 = 278, 216
         draw_card(draw, (10, 10, left_x1, upper_y1), theme)
+        w_temp, w_desc, _, _ = self._weather_summary_lines(state, page)
+        if not theme.classic:
+            raining = "雨" in w_desc or "rain" in w_desc.lower()
+            if dt.hour < 6 or dt.hour >= 19:
+                scene = 2
+            elif raining:
+                scene = 3
+            elif "晴" in w_desc or w_desc.lower() in {"sunny", "clear"}:
+                scene = 0
+            else:
+                scene = 1
+            img.paste(window_scene(scene, self.appearance == "dark", scene == 2 and raining), (12, 12))
         cx_left = (10 + left_x1) / 2
-        hhmm = dt.strftime("%H:%M")
-        f_clk = get_font(100, bold=True)
-        if text_size(draw, hhmm, f_clk)[0] > (left_x1 - 10) - 16:
-            f_clk = get_font(92, bold=True)
-        draw_centered_text(draw, cx_left, 88, hhmm, f_clk, parse_color(theme.text_primary))
+        if theme.classic:
+            hhmm = dt.strftime("%H:%M")
+            f_clk = get_font(100, bold=True)
+            if text_size(draw, hhmm, f_clk)[0] > (left_x1 - 10) - 16:
+                f_clk = get_font(92, bold=True)
+            draw_centered_text(draw, cx_left, 88, hhmm, f_clk, parse_color(theme.text_primary))
+        else:
+            _draw_clock(draw, cx_left, 141, dt, 76, theme.text_primary)
         weekday_zh = _WEEKDAYS_ZH[dt.weekday()]
         draw_centered_text(
             draw,
             cx_left,
-            170,
+            170 if theme.classic else 181,
             f"{dt.month}月{dt.day}日  星期{weekday_zh[-1]}",
-            get_font(20, bold=True),
-            parse_color("#CBD5E1"),
+            get_font(20 if theme.classic else 17, bold=True),
+            parse_color(theme.text_secondary),
         )
         motion_time = state.get_sensor_str("door_motion_time", "").strip()
         motion_txt = f"门前 {motion_time}" if (motion_time and motion_time != "--") else ""
         suffix = self._resolve_desk_home_status_suffix(page, state)
         f_cap = get_font(13, bold=False)
+        if not theme.classic:
+            motion_txt = _truncate_text_to_width(draw, motion_txt, f_cap, 150 if suffix else 242)
+        caption_y = 198 if theme.classic else 201
         if suffix is None:
             if motion_txt:
-                draw_centered_text(draw, cx_left, 198, motion_txt, f_cap, parse_color(theme.text_muted))
+                draw_centered_text(draw, cx_left, caption_y, motion_txt, f_cap, parse_color(theme.text_muted))
         else:
             tag_label, dot_hex = suffix
             caption = f"{motion_txt} · {tag_label}" if motion_txt else tag_label
             if dot_hex is None:
-                draw_centered_text(draw, cx_left, 198, caption, f_cap, parse_color(theme.text_muted))
+                draw_centered_text(draw, cx_left, caption_y, caption, f_cap, parse_color(theme.text_muted))
             else:
                 cw, _ = text_size(draw, caption, f_cap)
                 start_x = cx_left - (cw + 11.0) / 2.0
-                draw_text_exact(draw, start_x, 198, caption, f_cap, parse_color(theme.text_muted), anchor="lm")
+                draw_text_exact(draw, start_x, caption_y, caption, f_cap, parse_color(theme.text_muted), anchor="lm")
                 dot_cx = start_x + cw + 8.0
-                draw.ellipse((dot_cx - 3.0, 195.0, dot_cx + 3.0, 201.0), fill=parse_color(dot_hex))
+                draw.ellipse((dot_cx - 3.0, caption_y - 3, dot_cx + 3.0, caption_y + 3), fill=parse_color(dot_hex))
         if not state.ha_connected:
-            draw.rounded_rectangle((18, 18, 76, 36), radius=5, fill=parse_color(theme.warn))
+            draw.rounded_rectangle((18, 18, 76, 36), radius=5, fill=parse_color(theme.warn if theme.classic else "#FFC568"))
             draw_centered_text(draw, 47, 27, "OFFLINE", get_font(11, bold=True), (15, 23, 42))
 
         # Upper right: large current weather + spacious 3-day HA forecast
         right_x0 = 286
         draw_card(draw, (right_x0, 10, width - 10, upper_y1), theme, top_accent_color=parse_color(theme.accent))
-        w_temp, w_desc, _, _ = self._weather_summary_lines(state, page)
         w_hum = state.get_sensor_str("weather_hum", "--")
         temp_label = f"{w_temp}°" if w_temp != "--" else "--"
-        f_cur_temp = get_font(38, bold=True)
+        if theme.classic:
+            f_cur_temp = get_font(38, bold=True)
+        else:
+            f_cur_temp = get_font(36, bold=True)
+            if text_size(draw, temp_label, f_cur_temp)[0] > 104:
+                f_cur_temp = get_font(27, bold=True)
+            temp_label = _truncate_text_to_width(draw, temp_label, f_cur_temp, 104)
         tw_cur, _ = text_size(draw, temp_label, f_cur_temp)
         draw_text_exact(
             draw,
@@ -1851,7 +1968,7 @@ class PageRenderer:
             parse_color(theme.text_primary),
             anchor="lt",
         )
-        f_desc = get_font(20, bold=True)
+        f_desc = get_font(20 if theme.classic else 17, bold=True)
         max_desc_w = max(36.0, float((width - 20) - (right_x0 + 12 + tw_cur + 6)))
         desc_fit = _truncate_text_to_width(draw, w_desc, f_desc, max_desc_w)
         draw_text_exact(
@@ -1872,8 +1989,8 @@ class PageRenderer:
         draw_text_exact(
             draw,
             width - 20,
-            56,
-            today_rng,
+            56 if theme.classic else 63,
+            today_rng if theme.classic else _truncate_text_to_width(draw, today_rng, get_font(14), 158),
             get_font(14, bold=False),
             parse_color(theme.text_muted),
             anchor="rt",
@@ -1886,15 +2003,23 @@ class PageRenderer:
             f_cond = get_font(16, bold=True)
             f_rng = get_font(15, bold=True)
             for d in days[:3]:
-                cond_col = theme.accent if "雨" in d.condition or "雪" in d.condition else "#CBD5E1"
+                cond_col = theme.accent if "雨" in d.condition or "雪" in d.condition else theme.text_secondary
                 rng_txt = (
                     f"{d.temp_low:.0f}/{d.temp_high:.0f}°"
                     if d.temp_low is not None and d.temp_high is not None
                     else "--"
                 )
-                draw_text_exact(draw, right_x0 + 12, fy, d.label, f_day, parse_color(theme.text_primary), anchor="lm")
-                draw_text_exact(draw, right_x0 + 54, fy, d.condition[:3], f_cond, parse_color(cond_col), anchor="lm")
-                draw_text_exact(draw, width - 20, fy, rng_txt, f_rng, parse_color(theme.text_muted), anchor="rm")
+                if theme.classic:
+                    draw_text_exact(draw, right_x0 + 12, fy, d.label, f_day, parse_color(theme.text_primary), anchor="lm")
+                    draw_text_exact(draw, right_x0 + 54, fy, d.condition[:3], f_cond, parse_color(cond_col), anchor="lm")
+                    draw_text_exact(draw, width - 20, fy, rng_txt, f_rng, parse_color(theme.text_muted), anchor="rm")
+                else:
+                    label = _truncate_text_to_width(draw, d.label.replace("星期", "周"), f_day, 39)
+                    cond = _truncate_text_to_width(draw, d.condition[:3], f_cond, 49)
+                    rng = _truncate_text_to_width(draw, rng_txt, f_rng, 68)
+                    draw_text_exact(draw, right_x0 + 12, fy, label, f_day, parse_color(theme.text_primary), anchor="lm")
+                    draw_text_exact(draw, right_x0 + 54, fy, cond, f_cond, parse_color(cond_col), anchor="lm")
+                    draw_text_exact(draw, width - 20, fy, rng, f_rng, parse_color(theme.text_muted), anchor="rm")
                 fy += 38
         else:
             draw_centered_text(
@@ -1988,20 +2113,23 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
         # Option 4: top-left clock/weather + top-right latest hero event + bottom 3-item timeline
         draw_card(draw, (10, 10, 186, 146), theme)
-        draw_centered_text(draw, 98, 52, dt.strftime("%H:%M"), get_font(54, bold=True), parse_color(theme.text_primary))
+        if theme.classic:
+            draw_centered_text(draw, 98, 52, dt.strftime("%H:%M"), get_font(54, bold=True), parse_color(theme.text_primary))
+        else:
+            _draw_clock(draw, 98, 57, dt, 51, theme.text_primary)
         draw_centered_text(
             draw,
             98,
             94,
             f"{dt.month}月{dt.day}日  {_WEEKDAYS_ZH[dt.weekday()]}",
             get_font(16, bold=True),
-            parse_color("#CBD5E1"),
+            parse_color(theme.text_secondary),
         )
         w_temp, w_desc, _, _ = self._weather_summary_lines(state, page)
         wx_str = f"{w_temp}°  {w_desc}" if w_temp != "--" else w_desc
@@ -2009,12 +2137,13 @@ class PageRenderer:
         wx_fit = _truncate_text_to_width(draw, wx_str, f_wx, 162.0)
         draw_centered_text(draw, 98, 124, wx_fit, f_wx, parse_color(theme.accent))
         if not state.ha_connected:
-            draw.rounded_rectangle((16, 16, 74, 34), radius=5, fill=parse_color(theme.warn))
+            draw.rounded_rectangle((16, 16, 74, 34), radius=5, fill=parse_color(theme.warn if theme.classic else "#FFC568"))
             draw_centered_text(draw, 45, 25, "OFFLINE", get_font(11, bold=True), (15, 23, 42))
 
         events = state.get_recent_events(limit=4)
         level_colors = {
             "warn": theme.warn,
+            **({} if theme.classic else {"danger": theme.danger, "alert": theme.danger, "error": theme.danger}),
             "info": theme.accent,
             "ok": theme.ok,
             "muted": theme.text_muted,
@@ -2046,12 +2175,12 @@ class PageRenderer:
                     80,
                     _truncate_text_to_width(draw, action, f_act, max_hero_w),
                     f_act,
-                    parse_color("#E2E8F0"),
+                    parse_color("#E2E8F0" if theme.classic else theme.text_secondary),
                     anchor="lt",
                 )
             else:
                 f_hero = get_font(20, bold=True)
-                hero_lines = wrap_text(draw, ev0.title, f_hero, max_width=max_hero_w)[:2]
+                hero_lines = wrap_text(draw, ev0.title, f_hero, max_width=max_hero_w, max_lines=5 if theme.classic else 2)[:2]
                 hy = 52
                 for ln in hero_lines:
                     draw_text_exact(draw, 212, hy, ln, f_hero, parse_color(theme.text_primary), anchor="lt")
@@ -2071,7 +2200,7 @@ class PageRenderer:
             draw_card(draw, (194, 10, width - 10, 146), theme, top_accent_color=parse_color(theme.accent))
             cx_hero = (194 + width - 10) / 2
             draw_centered_text(draw, cx_hero, 66, "暂无近期动态", get_font(18, bold=True), parse_color(theme.text_muted))
-            draw_centered_text(draw, cx_hero, 98, "门前/家电动作会显示在此", get_font(13, bold=False), parse_color("#64748B"))
+            draw_centered_text(draw, cx_hero, 98, "门前/家电动作会显示在此", get_font(13, bold=False), parse_color(theme.subdued))
 
         draw_card(draw, (10, 154, width - 10, height - 10), theme)
         if len(events) > 1:
@@ -2083,7 +2212,7 @@ class PageRenderer:
                 col_rgb = parse_color(level_colors.get(ev.level, theme.accent))
                 ts_str = datetime.fromtimestamp(ev.timestamp).astimezone().strftime("%H:%M")
                 if idx > 0:
-                    draw.line((24, ey - 25, width - 24, ey - 25), fill=parse_color("#1D273E"), width=1)
+                    draw.line((24, ey - 25, width - 24, ey - 25), fill=parse_color(theme.divider), width=1)
                 draw.ellipse((24, ey - 5, 34, ey + 5), fill=col_rgb)
                 draw_text_exact(draw, 44, ey, ts_str, f_ts, col_rgb, anchor="lm")
                 draw_text_exact(
@@ -2097,7 +2226,7 @@ class PageRenderer:
                 )
                 ey += 50
         else:
-            draw_centered_text(draw, width / 2, 232, "更多动态将按时间线排列在此", get_font(15, bold=False), parse_color("#64748B"))
+            draw_centered_text(draw, width / 2, 232, "更多动态将按时间线排列在此", get_font(15, bold=False), parse_color(theme.subdued))
 
         return img
 
@@ -2109,7 +2238,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -2117,22 +2246,25 @@ class PageRenderer:
 
         # Option 1: top large clock + weather bar, bottom 164px cover + large track info
         draw_card(draw, (10, 10, width - 10, 96), theme)
-        draw_text_exact(
-            draw,
-            24,
-            53,
-            dt.strftime("%H:%M"),
-            get_font(64, bold=True),
-            parse_color(theme.text_primary),
-            anchor="lm",
-        )
+        if theme.classic:
+            draw_text_exact(
+                draw,
+                24,
+                53,
+                dt.strftime("%H:%M"),
+                get_font(64, bold=True),
+                parse_color(theme.text_primary),
+                anchor="lm",
+            )
+        else:
+            _draw_clock(draw, 106, 53, dt, 62, theme.text_primary)
         draw_text_exact(
             draw,
             206,
             40,
             f"{dt.month}月{dt.day}日",
             get_font(18, bold=True),
-            parse_color("#CBD5E1"),
+            parse_color(theme.text_secondary),
             anchor="lm",
         )
         draw_text_exact(
@@ -2150,6 +2282,10 @@ class PageRenderer:
         w_hum = state.get_sensor_str("weather_hum", "--")
         temp_label = f"{w_temp}°" if w_temp != "--" else "--"
         f_cur_temp = get_font(32, bold=True)
+        if not theme.classic:
+            if text_size(draw, temp_label, f_cur_temp)[0] > 75:
+                f_cur_temp = get_font(24, bold=True)
+            temp_label = _truncate_text_to_width(draw, temp_label, f_cur_temp, 82)
         tw_cur, _ = text_size(draw, temp_label, f_cur_temp)
         draw_text_exact(draw, 304, 53, temp_label, f_cur_temp, parse_color(theme.text_primary), anchor="lm")
         f_desc = get_font(18, bold=True)
@@ -2173,7 +2309,7 @@ class PageRenderer:
             draw,
             width - 24,
             65,
-            today_rng,
+            today_rng if theme.classic else _truncate_text_to_width(draw, today_rng, get_font(14), 148 - tw_cur),
             get_font(14, bold=False),
             parse_color(theme.text_muted),
             anchor="rm",
@@ -2198,7 +2334,13 @@ class PageRenderer:
                 cover = Image.new("RGB", (164, 164), (22, 32, 54))
                 cd = ImageDraw.Draw(cover)
                 cd.ellipse((20, 20, 144, 144), fill=(15, 23, 42), outline=parse_color(theme.accent), width=4)
-                cd.ellipse((68, 68, 96, 96), fill=parse_color("#EF4444"))
+                if theme.classic:
+                    cd.ellipse((68, 68, 96, 96), fill=parse_color("#EF4444"))
+                else:
+                    for radius in range(25, 60, 5):
+                        cd.ellipse((82-radius, 82-radius, 82+radius, 82+radius), outline="#514249")
+                    cd.ellipse((62, 62, 102, 102), fill="#E27142")
+                    cd.ellipse((78, 78, 86, 86), fill="#FFF5E6")
             mask = Image.new("L", (164, 164), 0)
             ImageDraw.Draw(mask).rounded_rectangle((0, 0, 163, 163), radius=12, fill=255)
             img.paste(cover, (art_box[0], art_box[1]), mask)
@@ -2207,7 +2349,7 @@ class PageRenderer:
             dot_col = "#EF4444" if media.is_playing else theme.warn
             src = media.source or "系统媒体"
             tag_text = f"{'正在播放' if media.is_playing else '已暂停'} · {src}"
-            tag_col = "#FCA5A5" if media.is_playing else "#FDE68A"
+            tag_col = ("#FCA5A5" if media.is_playing else "#FDE68A") if theme.classic else (theme.danger if media.is_playing else theme.warn)
             max_right_w = float((width - 26) - 208)
             right_reserve = 0.0
             if right_cue is not None:
@@ -2237,7 +2379,7 @@ class PageRenderer:
                 )
                 fit_w, _ = text_size(draw, fit_tag, f_tag)
                 draw_text_exact(draw, 224, 138, fit_tag, f_tag, parse_color(tag_col), anchor="lm")
-                draw_text_exact(draw, 224 + fit_w, 138, pin_suffix, f_pin, parse_color("#94A3B8"), anchor="lm")
+                draw_text_exact(draw, 224 + fit_w, 138, pin_suffix, f_pin, parse_color(theme.text_muted), anchor="lm")
             else:
                 draw_text_exact(
                     draw,
@@ -2250,9 +2392,12 @@ class PageRenderer:
                 )
 
             f_track = get_font(24, bold=True)
-            lines = wrap_text(draw, media.title, f_track, max_width=max_right_w)[:2]
+            lines = wrap_text(draw, media.title, f_track, max_width=max_right_w, max_lines=5 if theme.classic else 2)[:2]
             if len(lines) == 2 and len("".join(lines).replace(" ", "")) < len(media.title.replace(" ", "")):
-                lines[1] = lines[1][:-1].rstrip() + "…"
+                if theme.classic:
+                    lines[1] = lines[1][:-1].rstrip() + "…"
+                else:
+                    lines[1] = _truncate_text_to_width(draw, lines[1].rstrip() + "…", f_track, max_right_w)
             if len(lines) <= 1:
                 if lines:
                     draw_text_exact(draw, 208, 162, lines[0], f_track, parse_color(theme.text_primary), anchor="lt")
@@ -2271,7 +2416,7 @@ class PageRenderer:
                 meta_y,
                 _truncate_text_to_width(draw, meta_txt, f_meta, max_right_w),
                 f_meta,
-                parse_color("#CBD5E1"),
+                parse_color(theme.text_secondary),
                 anchor="lt",
             )
 
@@ -2306,7 +2451,7 @@ class PageRenderer:
                         width - 26 - cue_w - 10,
                         138,
                         "固定",
-                        "#94A3B8",
+                        theme.text_muted,
                         font_size=13,
                         bold=False,
                     )
@@ -2316,7 +2461,7 @@ class PageRenderer:
                         width - 26,
                         138,
                         "固定",
-                        "#94A3B8",
+                        theme.text_muted,
                         font_size=13,
                         bold=False,
                     )
@@ -2378,7 +2523,7 @@ class PageRenderer:
         """Draw crisp vector checkmark/dot icons (PingFang SC lacks U+2713 glyph)."""
         st = (status or "pending").lower()
         if st in ("complete", "done"):
-            col = parse_color("#64748B")
+            col = parse_color(theme.subdued)
             draw.line(
                 [(cx - 5, cy), (cx - 1, cy + 4), (cx + 6, cy - 4)],
                 fill=col,
@@ -2422,7 +2567,7 @@ class PageRenderer:
         ratio = (elapsed / media.duration_sec) if media.duration_sec > 0 else 0.0
         draw_mini_music_bar(
             draw,
-            self.config.theme,
+            self._theme,
             title=media.title,
             artist=media.artist,
             time_txt=time_txt,
@@ -2430,8 +2575,8 @@ class PageRenderer:
             width=width,
             y0=height - 46,
             y1=height - 10,
-            accent_hex=self.config.theme.media,
-            badge_bg_hex=self.config.theme.media_bg,
+            accent_hex=self._theme.media,
+            badge_bg_hex=self._theme.media_bg,
         )
         return True
 
@@ -2577,7 +2722,7 @@ class PageRenderer:
         *,
         source: str = "agy",
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         norm_src = (source or ai.source or "agy").strip().lower()
         badge_txt_src, brand_hex, default_name = self._ai_brand(norm_src)
         collector_ok = state.codex_collector_ok if norm_src == "codex" else state.ai_collector_ok
@@ -2604,7 +2749,7 @@ class PageRenderer:
                 cy_mid + 18,
                 "0 Token 本地采集已就绪，发起对话后自动展示",
                 get_font(15, bold=False),
-                parse_color("#CBD5E1"),
+                parse_color(theme.text_secondary),
             )
             return img
 
@@ -2674,7 +2819,7 @@ class PageRenderer:
             status_pill_bg_hex=status_pill_bg_hex,
         )
 
-        soft_brand = "#CBD5E1" if norm_src == "codex" else "#7DD3FC"
+        soft_brand = theme.text_secondary if norm_src == "codex" else ("#7DD3FC" if theme.classic else theme.accent)
         ctx_sub = f"{ai.used_percent:.1f}% / {max_str}" if ai.used_percent is not None else "容量未知"
         ctx_val_col = parse_color(theme.warn if is_ctx_warn else theme.text_primary)
 
@@ -2735,20 +2880,20 @@ class PageRenderer:
                     draw, kx, ky + 7.5, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
                 )
                 draw_text_exact(draw, kx, ky + 27, _truncate_text_to_width(draw, kv, f_kv, float(cw - 4)), f_kv, val_col, anchor="lm")
-                draw_text_exact(draw, kx, ky + 47, _truncate_text_to_width(draw, ks, f_ks, float(cw - 4)), f_ks, parse_color("#CBD5E1"), anchor="lm")
+                draw_text_exact(draw, kx, ky + 47, _truncate_text_to_width(draw, ks, f_ks, float(cw - 4)), f_ks, parse_color(theme.text_secondary), anchor="lm")
         else:
             inner_w = width - 44
             col_w = inner_w // 4
             for idx, (kl, kv, ks, dot_hex, is_chk, val_col) in enumerate(kpis):
                 kx = 22 + idx * col_w
                 if idx > 0:
-                    draw.line((kx - 6, 47, kx - 6, 105), fill=parse_color("#1D273E"), width=1)
+                    draw.line((kx - 6, 47, kx - 6, 105), fill=parse_color(theme.divider), width=1)
                 self._draw_kpi_label_with_marker(
                     draw, kx, 54, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
                 )
                 f_kv_fit = f_kv if text_size(draw, kv, f_kv)[0] <= col_w - 10 else get_font(17, bold=True)
                 draw_text_exact(draw, kx, 77, _truncate_text_to_width(draw, kv, f_kv_fit, float(col_w - 8)), f_kv_fit, val_col, anchor="lm")
-                sub_col = parse_color(soft_brand if idx == 0 else "#CBD5E1")
+                sub_col = parse_color(soft_brand if idx == 0 else theme.text_secondary)
                 draw_text_exact(draw, kx, 99, _truncate_text_to_width(draw, ks, f_ks, float(col_w - 8)), f_ks, sub_col, anchor="lm")
 
         buckets = list(ai.categories[:4])
@@ -2759,7 +2904,7 @@ class PageRenderer:
         pad_top = 13 if (narrow or not show_music) else 10
         y_lbl = lower_y0 + pad_top + 6
         y_split = int(y_lbl + 13)
-        split_tool_hex = "#64748B" if norm_src == "codex" else "#BAE6FD"
+        split_tool_hex = "#64748B" if norm_src == "codex" else ("#BAE6FD" if self.appearance != "light" else "#AE694C")
         self._draw_dsh_split_time_bar(
             draw,
             22,
@@ -2776,7 +2921,7 @@ class PageRenderer:
         )
 
         div_y = y_split + (18 if (narrow or not show_music) else 14)
-        draw.line((22, div_y, width - 22, div_y), fill=parse_color("#1D273E"), width=1)
+        draw.line((22, div_y, width - 22, div_y), fill=parse_color(theme.divider), width=1)
 
         if not buckets:
             draw_centered_text(
@@ -2813,7 +2958,7 @@ class PageRenderer:
                     parse_color(theme.text_primary),
                     anchor="lm",
                 )
-                draw_text_exact(draw, width - 22, cy, tok_str, f_bval, parse_color("#CBD5E1"), anchor="rm")
+                draw_text_exact(draw, width - 22, cy, tok_str, f_bval, parse_color(theme.text_secondary), anchor="rm")
                 pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
                 draw_progress_bar(draw, (22, int(cy + 14), width - 22, int(cy + 20)), pct_val, col, theme, radius=3)
         else:
@@ -2841,7 +2986,7 @@ class PageRenderer:
                     parse_color(theme.text_primary),
                     anchor="lm",
                 )
-                draw_text_exact(draw, cx1, cy, tok_str, f_bval, parse_color("#CBD5E1"), anchor="rm")
+                draw_text_exact(draw, cx1, cy, tok_str, f_bval, parse_color(theme.text_secondary), anchor="rm")
                 bar_y = int(cy + (14 if show_music else 16))
                 pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
                 draw_progress_bar(draw, (cx0, bar_y, cx1, bar_y + 6), pct_val, col, theme, radius=3)
@@ -2857,7 +3002,7 @@ class PageRenderer:
         *,
         source: str = "agy",
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         norm_src = (source or ai.source or "agy").strip().lower()
         badge_txt_src, brand_hex, default_name = self._ai_brand(norm_src)
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
@@ -2929,7 +3074,7 @@ class PageRenderer:
             cy = (y0 + y1) / 2
             st = (item.status or "pending").lower()
             if st == "running":
-                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color("#1E293B"))
+                draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color("#1E293B" if theme.classic else theme.card_hi))
                 draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(brand_hex))
                 lcol, rcol, lfont, right_txt = (
                     parse_color(theme.text_primary),
@@ -2940,7 +3085,7 @@ class PageRenderer:
             elif st in ("complete", "done"):
                 lcol, rcol, lfont, right_txt = (
                     parse_color(theme.text_muted),
-                    parse_color("#64748B"),
+                    parse_color(theme.subdued),
                     f_step,
                     "已完成",
                 )
@@ -2953,15 +3098,15 @@ class PageRenderer:
                 )
             elif st == "skipped":
                 lcol, rcol, lfont, right_txt = (
-                    parse_color("#64748B"),
-                    parse_color("#64748B"),
+                    parse_color(theme.subdued),
+                    parse_color(theme.subdued),
                     f_step,
                     "已跳过",
                 )
             else:
                 lcol, rcol, lfont, right_txt = (
-                    parse_color("#64748B"),
-                    parse_color("#64748B"),
+                    parse_color(theme.subdued),
+                    parse_color(theme.subdued),
                     f_step,
                     "待执行",
                 )
@@ -3043,7 +3188,7 @@ class PageRenderer:
             draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
             draw.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=col)
         elif st in ("complete", "done"):
-            col = parse_color("#64748B")
+            col = parse_color(theme.subdued)
             draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), outline=col, width=2)
             draw.line([(cx - 3.5, cy), (cx - 1.0, cy + 2.8), (cx + 4.0, cy - 2.6)], fill=col, width=2)
         elif st in ("failed", "error", "killed"):
@@ -3064,7 +3209,7 @@ class PageRenderer:
         *,
         source: str = "agy",
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         norm_src = (source or ai.source or "agy").strip().lower()
         badge_txt_src, brand_hex, default_name = self._ai_brand(norm_src)
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
@@ -3124,7 +3269,7 @@ class PageRenderer:
             anchor="lm",
         )
         if phase_right:
-            pr_col = parse_color("#CBD5E1" if norm_src == "codex" else "#7DD3FC")
+            pr_col = parse_color(theme.text_secondary if norm_src == "codex" else ("#7DD3FC" if theme.classic else theme.accent))
             draw_text_exact(draw, width - 22, 58, phase_right, f_pr, pr_col, anchor="rm")
 
         has_split_bar = (ai.llm_ms + ai.tool_ms) > 0
@@ -3147,14 +3292,14 @@ class PageRenderer:
             pct_str = f"{ai.used_percent:.1f}%" if ai.used_percent is not None else "--"
             right_meta = f"{used_str} ({pct_str})"
             rm_col = parse_color(
-                theme.warn if (ai.used_percent is not None and ai.used_percent >= ctx_warn_th) else "#CBD5E1"
+                theme.warn if (ai.used_percent is not None and ai.used_percent >= ctx_warn_th) else theme.text_secondary
             )
         elif ai.request_count > 0:
             right_meta = f"{ai.request_count} 请求"
-            rm_col = parse_color("#CBD5E1")
+            rm_col = parse_color(theme.text_secondary)
         else:
             right_meta = ""
-            rm_col = parse_color("#CBD5E1")
+            rm_col = parse_color(theme.text_secondary)
 
         rm_w = text_size(draw, right_meta, f_meta)[0] if right_meta else 0
         if right_meta:
@@ -3171,7 +3316,7 @@ class PageRenderer:
         )
         if has_split_bar:
             bar_y0 = upper_y1 - 9
-            tool_bar_hex = "#64748B" if norm_src == "codex" else "#BAE6FD"
+            tool_bar_hex = "#64748B" if norm_src == "codex" else ("#BAE6FD" if self.appearance != "light" else "#AE694C")
             draw_segmented_bar(
                 draw,
                 (22, bar_y0, width - 22, bar_y0 + 4),
@@ -3314,23 +3459,23 @@ class PageRenderer:
                     if meta_tone == "slow":
                         r_hex = brand_hex
                     else:
-                        r_hex = "#CBD5E1" if norm_src == "codex" else "#7DD3FC"
+                        r_hex = theme.text_secondary if norm_src == "codex" else ("#7DD3FC" if theme.classic else theme.accent)
                 draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.card_hi))
                 draw.rounded_rectangle((20, y0 + 6, 24, y1 - 6), radius=2, fill=parse_color(run_hex))
                 lcol, rcol, lf = parse_color(theme.text_primary), parse_color(r_hex), f_row_b
             elif st_low == "failed":
                 draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.danger_bg))
-                lcol, rcol, lf = parse_color("#FCA5A5"), parse_color(theme.danger), f_row_b
+                lcol, rcol, lf = parse_color("#FCA5A5" if theme.classic else theme.danger), parse_color(theme.danger), f_row_b
                 run_hex = theme.danger
             elif st_low == "complete":
                 if idx > 0 and rows_spec[idx - 1][2] not in ("running", "failed"):
-                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color(theme.divider), width=1)
                 lcol, rcol, lf = parse_color(self._DSH_COMPLETE_TEXT), parse_color(self._DSH_COMPLETE_ICON), f_row
-                run_hex = "#64748B"
+                run_hex = theme.subdued
             else:
                 if idx > 0 and rows_spec[idx - 1][2] not in ("running", "failed"):
-                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
-                lcol, rcol, lf = parse_color("#64748B"), parse_color("#64748B"), f_row
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color(theme.divider), width=1)
+                lcol, rcol, lf = parse_color(theme.subdued), parse_color(theme.subdued), f_row
                 run_hex = "#475569"
 
             self._draw_ai_activity_icon(draw, 37, cy, st_low, running_hex=run_hex, theme=theme)
@@ -3353,7 +3498,7 @@ class PageRenderer:
 
     def _render_ai_trends_overlay(self, overlay: AiTrendsOverlay, width: int, height: int) -> Image.Image:
         """Render Demo 8 session health KPI tiles + context growth sparkline matching Screens 1-3."""
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -3364,7 +3509,7 @@ class PageRenderer:
 
         norm_src = (overlay.source or "agy").strip().lower()
         badge_txt_src, brand_hex, _ = self._ai_brand(norm_src)
-        hi_text_hex = "#E2E8F0" if norm_src == "codex" else "#7DD3FC"
+        hi_text_hex = ("#E2E8F0" if theme.classic else theme.text_secondary) if norm_src == "codex" else ("#7DD3FC" if theme.classic else theme.accent)
         cache_warn_th = float(
             self.config.codex_hud.cache_warn_threshold
             if norm_src == "codex"
@@ -3435,7 +3580,7 @@ class PageRenderer:
         f_ct = get_font(15, bold=True)
         title_y = card_y0 + 22
         cx = 22
-        agy_w = self._draw_solid_badge(draw, cx, title_y, badge_txt_src, parse_color(brand_hex), font_size=12, pad_x=7, height=22)
+        agy_w = self._draw_solid_badge(draw, cx, title_y, badge_txt_src, parse_color(brand_hex), fg_rgb=parse_color(theme.bg))
         cx += agy_w + 7
         self._draw_aligned_text(draw, cx, title_y, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
         ct_w, _ = text_size(draw, card_title, f_ct)
@@ -3580,15 +3725,14 @@ class PageRenderer:
         cls._draw_aligned_text(draw, x0 + (w - 1) / 2.0, mid_y, text, f_pill, fg_rgb, anchor="mm")
         return w
 
-    @classmethod
     def _draw_neutral_pill(
-        cls,
+        self,
         draw: ImageDraw.ImageDraw,
         x: float,
         cy: float,
         text: str,
         *,
-        fg_hex: str = "#CBD5E1",
+        fg_hex: str | None = None,
         font_size: int = 12,
         pad_x: int = 7,
         height: int = 22,
@@ -3604,16 +3748,15 @@ class PageRenderer:
         draw.rounded_rectangle(
             (x0, y0, x0 + w - 1, y1),
             radius=radius,
-            fill=parse_color("#1E293B"),
-            outline=parse_color("#334155"),
+            fill=parse_color(self._theme.card_hi),
+            outline=parse_color("#334155" if self._theme.classic else self._theme.card_border),
             width=1,
         )
-        cls._draw_aligned_text(draw, x0 + (w - 1) / 2.0, mid_y, text, f_pill, parse_color(fg_hex), anchor="mm")
+        self._draw_aligned_text(draw, x0 + (w - 1) / 2.0, mid_y, text, f_pill, parse_color(fg_hex or self._theme.text_secondary), anchor="mm")
         return w
 
-    @classmethod
     def _draw_dot_pill(
-        cls,
+        self,
         draw: ImageDraw.ImageDraw,
         x: float,
         cy: float,
@@ -3638,20 +3781,20 @@ class PageRenderer:
         draw.rounded_rectangle(
             (x0, y0, x0 + w - 1, y1),
             radius=radius,
-            fill=parse_color("#1E293B"),
-            outline=parse_color("#334155"),
+            fill=parse_color(self._theme.card_hi),
+            outline=parse_color("#334155" if self._theme.classic else self._theme.card_border),
             width=1,
         )
         dot_cx = x0 + pad_x + dot_r
         dot_cy = int(round(mid_y))
         draw.ellipse((dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r), fill=parse_color(dot_hex))
-        cls._draw_aligned_text(
+        self._draw_aligned_text(
             draw,
             x0 + pad_x + dot_block,
             mid_y,
             text,
             f_pill,
-            parse_color("#E2E8F0"),
+            parse_color("#E2E8F0" if self._theme.classic else self._theme.text_primary),
             anchor="lm",
         )
         return w
@@ -3762,7 +3905,7 @@ class PageRenderer:
             draw.line([(cx - 3.5, cy), (cx - 1.0, cy + 2.8), (cx + 4.0, cy - 2.6)], fill=col, width=2)
         elif st in ("failed", "killed"):
             col = parse_color(self._DSH_DANGER)
-            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=(41, 25, 38), outline=col, width=2)
+            draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=(41, 25, 38) if self._theme.classic else parse_color(self._theme.danger_bg), outline=col, width=2)
             draw.line([(cx - 3, cy - 3), (cx + 3, cy + 3)], fill=col, width=2)
             draw.line([(cx + 3, cy - 3), (cx - 3, cy + 3)], fill=col, width=2)
         else:
@@ -3800,7 +3943,7 @@ class PageRenderer:
         f_lbl = get_font(font_size, bold=True)
         model_col = parse_color(model_hex or self._DSH_BRAND)
         tool_col = parse_color(tool_hex or self._DSH_TOOL_TIME)
-        text_col = parse_color("#E2E8F0")
+        text_col = parse_color("#E2E8F0" if theme.classic else theme.text_secondary)
 
         draw.ellipse((x0, y_label - 3.5, x0 + 7, y_label + 3.5), fill=model_col)
         draw_text_exact(draw, x0 + 12, y_label, llm_txt, f_lbl, text_col, anchor="lm")
@@ -3897,7 +4040,8 @@ class PageRenderer:
 
         cx = 22
         cx += self._draw_solid_badge(
-            draw, cx, cy, source_badge, parse_color(brand_hex), font_size=12, pad_x=7, height=22
+            draw, cx, cy, source_badge, parse_color(brand_hex), font_size=12, pad_x=7, height=22,
+            fg_rgb=parse_color(self._theme.bg),
         ) + 6
 
         if status_pill:
@@ -3952,6 +4096,10 @@ class PageRenderer:
 
         f_repo = get_font(14, bold=True)
         raw_repo = repo_label or source_badge
+        # Decoration only uses genuinely spare space after priority selection.
+        if not self._theme.classic and right_bound - cx - used_pills - text_size(draw, raw_repo, f_repo)[0] >= 44:
+            draw_bot(draw, int(cx), int(cy), "#FFBC66" if extra_warn_pill else "#79EFCE")
+            cx += 42
         if width < 400 and " · " in raw_repo:
             raw_repo = raw_repo.split(" · ")[0].strip() or raw_repo
         max_repo_w = max(24.0, right_bound - cx - used_pills)
@@ -3967,7 +4115,7 @@ class PageRenderer:
                 repo_fit = _truncate_middle_to_width(draw, raw_repo, f_repo, max_repo_w)
         else:
             repo_fit = _truncate_text_to_width(draw, raw_repo, f_repo, max_repo_w)
-        self._draw_aligned_text(draw, cx, mid_y, repo_fit, f_repo, parse_color("#CBD5E1"), anchor="lm")
+        self._draw_aligned_text(draw, cx, mid_y, repo_fit, f_repo, parse_color(self._theme.text_secondary), anchor="lm")
         repo_w, _ = text_size(draw, repo_fit, f_repo)
         cx += repo_w + 6
 
@@ -3987,7 +4135,7 @@ class PageRenderer:
                     cy,
                     status_pill[0],
                     status_pill[1],
-                    bg_hex=status_pill_bg_hex or "#1E293B",
+                    bg_hex=status_pill_bg_hex or self._theme.card_hi,
                     font_size=13,
                     pad_x=7,
                     height=22,
@@ -4000,7 +4148,7 @@ class PageRenderer:
                 cy,
                 extra_warn_pill,
                 self._DSH_WARN,
-                bg_hex=self.config.theme.warn_bg,
+                bg_hex=self._theme.warn_bg,
                 font_size=12,
                 pad_x=7,
                 height=22,
@@ -4034,7 +4182,7 @@ class PageRenderer:
             status_pill=status_pill,
             extra_warn_pill=extra_warn_pill,
             right_text=right_text,
-            right_color=parse_color("#F8FAFC"),
+            right_color=parse_color(self._theme.text_primary),
             right_size=right_size,
             status_pill_solid=status_pill_solid,
             status_pill_bg_hex=status_pill_bg_hex,
@@ -4090,7 +4238,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -4170,7 +4318,7 @@ class PageRenderer:
                 else ctx_mid
             )
             rm_w = text_size(draw, right_meta, f_meta)[0]
-            draw_text_exact(draw, width - 22, 83, right_meta, f_meta, parse_color("#CBD5E1"), anchor="rm")
+            draw_text_exact(draw, width - 22, 83, right_meta, f_meta, parse_color(theme.text_secondary), anchor="rm")
             draw_text_exact(
                 draw,
                 22,
@@ -4194,14 +4342,14 @@ class PageRenderer:
             ctx_x = (width - 22 - bg_pill_w - 6) if bg_pill_txt else (width - 22)
             has_split_bar = (dsh.llm_ms + dsh.tool_ms) > 0
             meta_y = 83 if has_split_bar else 85
-            draw_text_exact(draw, ctx_x, meta_y, ctx_mid, f_meta, parse_color("#CBD5E1"), anchor="rm")
+            draw_text_exact(draw, ctx_x, meta_y, ctx_mid, f_meta, parse_color(theme.text_secondary), anchor="rm")
             if bg_pill_txt:
                 self._draw_neutral_pill(
                     draw,
                     width - 22 - (bg_pill_w - 1),
                     meta_y,
                     bg_pill_txt,
-                    fg_hex="#CBD5E1",
+                    fg_hex=theme.text_secondary,
                     font_size=12,
                     pad_x=7,
                     height=20,
@@ -4419,15 +4567,15 @@ class PageRenderer:
                 lf = f_row_b
             elif is_err:
                 draw.rounded_rectangle((18, y0, width - 18, y1), radius=8, fill=parse_color(theme.danger_bg))
-                lcol, rcol, lf = parse_color("#FCA5A5"), parse_color(self._DSH_DANGER), f_row_b
+                lcol, rcol, lf = parse_color("#FCA5A5" if theme.classic else theme.danger), parse_color(self._DSH_DANGER), f_row_b
             elif st_low in ("complete", "done"):
                 if idx > 0 and rows_spec[idx - 1][1] not in ("running", "failed", "killed"):
-                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color(theme.divider), width=1)
                 lcol, rcol, lf = parse_color(self._DSH_COMPLETE_TEXT), parse_color(self._DSH_COMPLETE_ICON), f_row
             else:
                 if idx > 0 and rows_spec[idx - 1][1] not in ("running", "failed", "killed"):
-                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color("#1D273E"), width=1)
-                lcol, rcol, lf = parse_color("#64748B"), parse_color("#64748B"), f_row
+                    draw.line((22, y0 - 1, width - 22, y0 - 1), fill=parse_color(theme.divider), width=1)
+                lcol, rcol, lf = parse_color(theme.subdued), parse_color(theme.subdued), f_row
 
             self._draw_dsh_step_icon(
                 draw,
@@ -4450,7 +4598,7 @@ class PageRenderer:
         width: int,
         height: int,
     ) -> Image.Image:
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -4475,7 +4623,7 @@ class PageRenderer:
                 cy_mid + 18,
                 "0 Token 增量采集已就绪，发起会话后自动展示",
                 get_font(15, bold=False),
-                parse_color("#CBD5E1"),
+                parse_color(theme.text_secondary),
             )
             return img
 
@@ -4577,20 +4725,20 @@ class PageRenderer:
                     draw, kx, ky + 7.5, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
                 )
                 draw_text_exact(draw, kx, ky + 27, _truncate_text_to_width(draw, kv, f_kv, float(cw - 4)), f_kv, val_col, anchor="lm")
-                draw_text_exact(draw, kx, ky + 47, _truncate_text_to_width(draw, ks, f_ks, float(cw - 4)), f_ks, parse_color("#CBD5E1"), anchor="lm")
+                draw_text_exact(draw, kx, ky + 47, _truncate_text_to_width(draw, ks, f_ks, float(cw - 4)), f_ks, parse_color(theme.text_secondary), anchor="lm")
         else:
             inner_w = width - 44
             col_w = inner_w // 4
             for idx, (kl, kv, ks, dot_hex, is_chk, val_col) in enumerate(kpis):
                 kx = 22 + idx * col_w
                 if idx > 0:
-                    draw.line((kx - 6, 47, kx - 6, 105), fill=parse_color("#1D273E"), width=1)
+                    draw.line((kx - 6, 47, kx - 6, 105), fill=parse_color(theme.divider), width=1)
                 self._draw_kpi_label_with_marker(
                     draw, kx, 54, kl, f_kl, dot_hex, parse_color(theme.text_muted), is_check=is_chk
                 )
                 f_kv_fit = f_kv if text_size(draw, kv, f_kv)[0] <= col_w - 10 else get_font(17, bold=True)
                 draw_text_exact(draw, kx, 77, _truncate_text_to_width(draw, kv, f_kv_fit, float(col_w - 8)), f_kv_fit, val_col, anchor="lm")
-                sub_col = parse_color(self._DSH_BRAND_SOFT if idx == 0 else "#CBD5E1")
+                sub_col = parse_color(self._DSH_BRAND_SOFT if idx == 0 else theme.text_secondary)
                 draw_text_exact(draw, kx, 99, _truncate_text_to_width(draw, ks, f_ks, float(col_w - 8)), f_ks, sub_col, anchor="lm")
 
         buckets = list(dsh.categories[:4])
@@ -4615,7 +4763,7 @@ class PageRenderer:
         )
 
         div_y = y_split + (18 if (narrow or not show_music) else 14)
-        draw.line((22, div_y, width - 22, div_y), fill=parse_color("#1D273E"), width=1)
+        draw.line((22, div_y, width - 22, div_y), fill=parse_color(theme.divider), width=1)
 
         if not buckets:
             draw_centered_text(
@@ -4642,7 +4790,7 @@ class PageRenderer:
                 col = parse_color(cat.color)
                 draw.ellipse((22, cy - 4.5, 31, cy + 4.5), fill=col)
                 draw_text_exact(draw, 39, cy, cat.label, f_bname, parse_color(theme.text_primary), anchor="lm")
-                draw_text_exact(draw, width - 22, cy, self._format_tokens_short(cat.tokens), f_bval, parse_color("#CBD5E1"), anchor="rm")
+                draw_text_exact(draw, width - 22, cy, self._format_tokens_short(cat.tokens), f_bval, parse_color(theme.text_secondary), anchor="rm")
                 pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
                 draw_progress_bar(draw, (22, int(cy + 14), width - 22, int(cy + 20)), pct_val, col, theme, radius=3)
         else:
@@ -4659,7 +4807,7 @@ class PageRenderer:
                 col = parse_color(cat.color)
                 draw.ellipse((cx0, cy - 4.5, cx0 + 9, cy + 4.5), fill=col)
                 draw_text_exact(draw, cx0 + 16, cy, cat.label, f_bname, parse_color(theme.text_primary), anchor="lm")
-                draw_text_exact(draw, cx1, cy, self._format_tokens_short(cat.tokens), f_bval, parse_color("#CBD5E1"), anchor="rm")
+                draw_text_exact(draw, cx1, cy, self._format_tokens_short(cat.tokens), f_bval, parse_color(theme.text_secondary), anchor="rm")
                 bar_y = int(cy + (14 if show_music else 16))
                 pct_val = (cat.tokens / max(1.0, float(max_tok))) * 100.0 if cat.tokens > 0 else 0.0
                 draw_progress_bar(draw, (cx0, bar_y, cx1, bar_y + 6), pct_val, col, theme, radius=3)
@@ -4668,7 +4816,7 @@ class PageRenderer:
 
     def _render_dsh_trends_overlay(self, overlay: DshTrendsOverlay, width: int, height: int) -> Image.Image:
         """Render DSH D4 session health KPI tiles + LLM/Tool split bar + context growth curve."""
-        theme = self.config.theme
+        theme = self._theme
         img = Image.new("RGB", (width, height), parse_color(theme.bg))
         draw = ImageDraw.Draw(img)
 
@@ -4748,7 +4896,7 @@ class PageRenderer:
         f_ct = get_font(15, bold=True)
         title_y = card_y0 + 21
         px = 22
-        px += self._draw_solid_badge(draw, px, title_y, "DSH", brand_col, font_size=12, pad_x=7, height=22) + 7
+        px += self._draw_solid_badge(draw, px, title_y, "DSH", brand_col, fg_rgb=parse_color(theme.bg)) + 7
         self._draw_aligned_text(draw, px, title_y, card_title, f_ct, parse_color(theme.text_primary), anchor="lm")
         ct_w = text_size(draw, card_title, f_ct)[0]
 
@@ -4765,12 +4913,12 @@ class PageRenderer:
         if overlay.turns_steps_badge:
             bw = text_size(draw, overlay.turns_steps_badge, get_font(12, bold=True))[0] + 14
             if px + bw < max_pill_x:
-                px += self._draw_dsh_outline_pill(draw, px, title_y, overlay.turns_steps_badge, self._DSH_BRAND, font_size=12, pad_x=7, height=21) + 6
+                px += self._draw_dsh_outline_pill(draw, px, title_y, overlay.turns_steps_badge, self._DSH_BRAND, bg_hex=theme.card_hi, font_size=12, pad_x=7, height=21) + 6
         if overlay.compaction_count > 0:
             comp_txt = f"压缩 {overlay.compaction_count} 次"
             cw_p = text_size(draw, comp_txt, get_font(12, bold=True))[0] + 14
             if px + cw_p < max_pill_x:
-                self._draw_dsh_outline_pill(draw, px, title_y, comp_txt, self._DSH_BRAND_SOFT, font_size=12, pad_x=7, height=21)
+                self._draw_dsh_outline_pill(draw, px, title_y, comp_txt, self._DSH_BRAND_SOFT, bg_hex=theme.card_hi, font_size=12, pad_x=7, height=21)
 
         if hist:
             self._draw_aligned_text(

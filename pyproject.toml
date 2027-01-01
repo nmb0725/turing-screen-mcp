@@ -47,6 +47,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "turing_screen.desk" = ["web/*"]
+"turing_screen.renderer" = ["window.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

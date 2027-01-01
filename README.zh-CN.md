@@ -124,6 +124,20 @@ python scripts/run_preview.py --host 0.0.0.0 --web-port 8765
 - **可选零 Token AI 会话 HUD（`ai_hud.enabled: true`）**：本地零 Token 监控 Antigravity 会话状态、上下文分类占用及等待/重试告警；需安装 Node.js（通过 `ai_hud.node_path` 配置，Windows/Linux 请调整为本机路径）及 `agy-powertools` 插件的 `session-parser.mjs`（`ai_hud.powertools_parser_path`）。
 - **可选零 Token DSH 会话 HUD（`dsh_hud.enabled: true`）**：增量直读 `~/.dsh/sessions` 多帧 `.jsonl.zstd`（`D1–D4` 视图，靛蓝-青绿双色族），与 AGY 共用 `ai_hud.idle_return_sec`（默认 `20s`）及任务结束「先 `10s` 自动趋势图 → 再 `20s` 柱状复盘」流程；默认 `bot_mode: "deprioritize"` 按 6 层优先级（`AGY > DSH 非 Bot > 主任务/直聊 Bot`）自动过滤定时自动任务、他人共享与外部 Bot，详见 [docs/DSH_HUD_DESIGN.md](docs/DSH_HUD_DESIGN.md)。
 
+### 实体屏主题
+
+在 `/settings` →「显示与通知」→「实体屏主题」选择模式，点击保存即可生效。设置写入当前配置文件的 `display` 段。也可向 `POST /api/settings` 提交 `{"theme_mode":"auto","light_hour":6,"dark_hour":19}`。
+
+| 模式 | theme_mode | 行为 |
+| --- | --- | --- |
+| 经典 | `classic` | 保留原版界面。旧配置未设置模式时使用 |
+| 暖白 | `light` | 暖白底，陶土橙强调 |
+| 深色 | `dark` | 夜航蓝底，薄荷绿强调 |
+| 自动定时 | `auto` | 按本机时间切换，默认 06:00 暖白、19:00 深色 |
+| 跟随 macOS | `system` | 每次渲染使用系统外观，读取结果缓存 30 秒。非 Mac 或读取失败时按自动定时处理 |
+
+`light_hour`、`dark_hour` 取 0 至 23 的整数，支持跨午夜，两个值相同时回退至 6 和 19。自动切换在下一次正常渲染时生效，不额外启动定时器。切换颜色时下一帧全刷，之后恢复局刷。夜钟保持低亮，相机图像保留原色，窗景按本地时间和天气变化。经典模式沿用原有配置。暖白和深色模式下，旧版 YAML 的标准色值跟随主题，非默认自定义色保留。图表未指定样式时，默认 phosphor 随主题适配。单次请求显式指定的配色、配置中的其他图表样式以及 Stream Deck 手动切换的图表配色优先。手动图表选择在重启后恢复为配置值。
+
 ---
 
 ## 生态集成

@@ -106,6 +106,8 @@ class DisplayRuntime:
         )
         self.collector = SystemCollector()
         self.renderer = PageRenderer(self.config)
+        self._queued_appearance: str | None = None
+        self._presented_appearance: str | None = None
 
         self._screen: TuringScreen | None = None
         self._render_lock = threading.RLock()
@@ -382,6 +384,12 @@ class DisplayRuntime:
             try:
                 stats = self._screen.present(img, force_full=force_full)
                 self.state.last_present_stats = stats
+                mode = img.info.get("screen_theme")
+                if mode and mode != self._presented_appearance:
+                    self._presented_appearance = mode
+                    logging.getLogger("turing_screen.appearance").info(
+                        "mode=%s full=%s bytes=%s ms=%s", mode, stats.full_frame, stats.bytes_sent, stats.elapsed_ms
+                    )
             except Exception as exc:
                 _LOGGER.warning("Hardware present failed, reconnecting: %s", exc)
                 self.disconnect_hardware()
@@ -2354,6 +2362,13 @@ class DisplayRuntime:
             self._frame_seq += 1
         self._last_frame_bytes = frame_bytes
 
+    def _prepare_appearance(self, img: Image.Image) -> bool:
+        """Tag the actual queued frame. Preview-only renders must not consume a full refresh."""
+        mode = self.renderer.appearance
+        img.info["screen_theme"] = mode
+        previous, self._queued_appearance = self._queued_appearance, mode
+        return previous is not None and previous != mode
+
     def _render_fallback_desk_home(
         self,
         *,
@@ -2365,9 +2380,12 @@ class DisplayRuntime:
         with self._render_lock:
             width, height = self.config.display.orientation.dimensions
             page = self.renderer._pages_by_id.get("desk_home") or self.config.pages[0]
-            img = self.renderer._render_desk_home_page(page, self.state, datetime.now(), width, height)
+            dt = datetime.now()
+            self.renderer.resolve_appearance(dt)
+            img = self.renderer._render_desk_home_page(page, self.state, dt, width, height)
             self._update_png_cache(img)
             if push_hardware and self._screen is not None and self.state.screen_on:
+                force_full = self._prepare_appearance(img) or force_full
                 if not self._enqueue_latest_frame(img, force_full=force_full):
                     sync_present = True
         if sync_present:
@@ -2392,6 +2410,7 @@ class DisplayRuntime:
             self._update_png_cache(img)
 
             if push_hardware and self._screen is not None and self.state.screen_on:
+                force_full = self._prepare_appearance(img) or force_full
                 if not self._enqueue_latest_frame(img, force_full=force_full):
                     sync_present = True
         if sync_present:
@@ -2825,6 +2844,7 @@ class DisplayRuntime:
     def set_chart_theme(self, chart_theme: str) -> str:
         resolved = normalize_chart_theme_name(chart_theme, strict=True)
         self.state.chart_theme = resolved
+        self.renderer.chart_override = True
         self.render_once(push_hardware=self.state.hardware_connected, sample_system=False)
         self._notify_state_listeners()
         return resolved
@@ -2833,6 +2853,7 @@ class DisplayRuntime:
         next_theme = "inverted" if self.state.chart_theme == "phosphor" else "phosphor"
         resolved = normalize_chart_theme_name(next_theme, strict=True)
         self.state.chart_theme = resolved
+        self.renderer.chart_override = True
         if show_feedback and not isinstance(self.state.get_active_overlay(), ChartOverlay):
             label = (
                 "方案 5 · 倒色亮底 (inverted)"

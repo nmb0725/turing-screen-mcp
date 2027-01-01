@@ -998,3 +998,85 @@ def test_v1_1_media_ivory_night_clock_device_pills_and_card_sparkline():
         last_dot_radius=2,
     )
     assert canvas.size == (300, 100)
+
+
+def test_window_scene_and_clock_updates_stay_local():
+    cfg, state = _make_state()
+    cfg.display.theme_mode = "dark"
+    state.ha_connected = True
+    renderer = PageRenderer(cfg)
+    tracker = DirtyRectTracker(tile_size=16)
+    now = datetime(2026, 12, 31, 12, 34)
+    state.set_sensor("weather_desc", "晴")
+    frame = renderer.render(state, now)
+    tracker.diff(frame)
+    assert not tracker.diff(renderer.render(state, now))
+    minute = tracker.diff(renderer.render(state, now.replace(minute=35)))
+    assert minute and all(r.x >= 192 and r.x + r.width <= 288 and r.y >= 96 and r.y + r.height <= 176 for r in minute)
+    scenes = set()
+    for hour, weather in [(12, "晴"), (12, "多云"), (12, "小雨"), (23, "晴")]:
+        state.set_sensor("weather_desc", weather)
+        scene = renderer.render(state, now.replace(hour=hour)).crop((12, 12, 276, 108))
+        scenes.add(scene.tobytes())
+    assert len(scenes) == 4
+    assert cfg.theme.bg == "#0D111C"
+
+
+def test_long_card_and_weather_text_remain_within_slots(monkeypatch):
+    from turing_screen.renderer import engine
+
+    cfg, state = _make_state()
+    cfg.display.theme_mode = "dark"
+    renderer = PageRenderer(cfg)
+    original = engine.draw_text_exact
+    observed = []
+
+    def checked(draw, x, y, text, font, color, *, anchor):
+        if text.startswith("极长"):
+            observed.append(text)
+            w = engine.text_size(draw, text, font)[0]
+            if anchor.startswith("r"):
+                assert x - w >= 290
+            else:
+                assert x + w <= 480
+                if y < 200 and x in (26, 181, 336):
+                    assert w <= 121
+        return original(draw, x, y, text, font, color, anchor=anchor)
+
+    monkeypatch.setattr(engine, "draw_text_exact", checked)
+    long_text = "极长的中英混排文字 / Device 123 " * 12
+    state.set_sensor("weather_desc", long_text)
+    state.set_sensor("weather_temp", "-18.6")
+    for page_id in ("desk_home", "now_playing"):
+        state.set_page(page_id)
+        renderer.render(state)
+    state.show_card(long_text, [CardItem(long_text, long_text, "°C")] * 6, footer=long_text)
+    renderer.render(state)
+    assert len(observed) >= 13 and all(t.endswith("…") for t in observed)
+
+
+def test_dual_theme_preserves_explicit_colors_and_night_clock():
+    cfg, state = _make_state()
+    cfg.theme.ok = "#123456"
+    renderer = PageRenderer(cfg)
+    now = datetime(2026, 1, 1, 12, 34)
+    clocks, homes, explicit, implicit = [], [], [], []
+    for mode in ("dark", "light"):
+        cfg.display.theme_mode = mode
+        state.clear_overlay()
+        state.set_page("night_clock")
+        clocks.append(renderer.render(state, now).tobytes())
+        state.set_page("desk_home")
+        homes.append(renderer.render(state, now).getpixel((0, 0)))
+        assert renderer._theme.ok == "#123456"
+        for name, output in (("phosphor", explicit), ("", implicit)):
+            state.show_chart(
+                "温度", [ChartSeries(label="客厅", unit="°C", color="#954732", decimals=1, points=[(10, 23), (20, 24)])],
+                start_ts=10, end_ts=20, theme=name, duration_sec=None,
+            )
+            image = renderer.render(state, now)
+            assert (149, 71, 50) in {color for _, color in image.getcolors(480 * 320)}
+            output.append(image.getpixel((1, 40)))
+    assert clocks[0] == clocks[1]
+    assert homes == implicit == [(8, 24, 41), (255, 247, 232)]
+    assert explicit[0] == explicit[1]
