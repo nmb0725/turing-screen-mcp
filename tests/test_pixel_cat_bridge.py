@@ -58,17 +58,17 @@ def test_ai_error_on_failed_item_and_retry_spike() -> None:
     dsh_run = DshContextState(session_id="s1", status="running", phase="tool", retry_count=0)
     assert br.evaluate(None, None, dsh_run, _sys(), None, now_mono=1.0, now_wall=now_w) == ["code"]
 
-    # Retry increment emits error (clearing code first so error stays visible).
+    # The firmware ends code on error. Do not erase an unrelated HA scene.
     dsh_retry = DshContextState(session_id="s1", status="running", phase="tool", retry_count=1)
-    assert br.evaluate(None, None, dsh_retry, _sys(), None, now_mono=2.0, now_wall=now_w) == ["clear", "error", "code"]
+    assert br.evaluate(None, None, dsh_retry, _sys(), None, now_mono=2.0, now_wall=now_w) == ["error"]
 
-    # Finish with failed latest step emits clear + error.
+    # Finish with failed latest step emits error.
     dsh_fail = DshContextState(
         session_id="s1",
         status="complete",
         recent_steps=[DshStepItem(step=1, status="failed")],
     )
-    assert br.evaluate(None, None, dsh_fail, _sys(), None, now_mono=3.0, now_wall=now_w) == ["clear", "error"]
+    assert br.evaluate(None, None, dsh_fail, _sys(), None, now_mono=3.0, now_wall=now_w) == ["error"]
 
     # Bot sessions are ignored completely.
     bot = AiContextState(conversation_id="b1", status="running", phase="tool", is_bot=True)
@@ -95,11 +95,12 @@ def test_cpu_download_sustain_hysteresis_and_priority() -> None:
     # Drop download below release threshold -> falls through to music.
     assert br.evaluate(None, None, None, _sys(cpu=40.0, down=500.0), MediaPlaybackState(is_playing=True), now_mono=32.0, now_wall=now_w) == ["music"]
 
-    # Music stops -> clears Mac-owned steady state.
+    # Explicit opt-in retains the old global clear behavior.
+    br.options["global_clear"] = True
     assert br.evaluate(None, None, None, _sys(cpu=40.0, down=0.0), MediaPlaybackState(is_playing=False), now_mono=33.0, now_wall=now_w) == ["clear"]
 
 
-def test_keepalive_refresh_and_host_sleep_clear() -> None:
+def test_keepalive_refresh_and_host_sleep_lock() -> None:
     br, sent = _bridge(refresh_interval_sec=60.0, min_publish_gap_sec=1.0)
     now_w = time.time()
     playing = MediaPlaybackState(is_playing=True)
@@ -109,7 +110,7 @@ def test_keepalive_refresh_and_host_sleep_clear() -> None:
     assert br.evaluate(None, None, None, _sys(), playing, now_mono=60.0, now_wall=now_w) == ["music"]
 
     assert br.on_host_sleep(now_mono=65.0) is True
-    assert sent[-1] == ("pixel_cat/event", "clear")
+    assert sent[-1] == ("pixel_cat/event", "lock")
     assert br.on_host_sleep(now_mono=66.0) is False
 
 
@@ -146,4 +147,61 @@ def test_ai_codex_fallback_and_activity_failure() -> None:
         status="complete",
         recent_activity=[AiActivityItem(label="cmd", status="failed")],
     )
-    assert br.evaluate(None, cdx_done, None, _sys(), None, now_mono=2.0, now_wall=now_w) == ["clear", "error"]
+    assert br.evaluate(None, cdx_done, None, _sys(), None, now_mono=2.0, now_wall=now_w) == ["error"]
+
+
+def test_confirm_preempts_other_sessions_then_restores_music():
+    from turing_screen.state import DshWaitingInfo
+    br, sent = _bridge(system_enabled=False)
+    music = MediaPlaybackState(is_playing=True)
+    a = AiContextState(conversation_id="other", status="running", phase="tool")
+    d = DshContextState(session_id="orca", status="running", phase="waiting",
+                        waiting=DshWaitingInfo(kind="approval", reason="private"))
+    assert br.evaluate(a,None,d,None,music,now_mono=1)==["confirm"]
+    d.phase, d.waiting = "thinking", None
+    assert br.evaluate(None,None,d,None,music,now_mono=2)==["think"]
+    d.status = "complete"
+    assert br.evaluate(None,None,d,None,music,now_mono=3)==["done"]
+    assert br.evaluate(None,None,d,None,music,now_mono=4)==[]
+    assert br.evaluate(None,None,d,None,music,now_mono=7)==["music"]
+    assert br.evaluate(None,None,d,None,None,now_mono=8)==[]
+    assert "private" not in str(sent) and "clear" not in str(sent)
+
+
+def test_mac_lock_sleep_and_meeting_lease():
+    from turing_screen.plugins.pixel_cat_mac import Desktop
+    br, sent = _bridge(system_enabled=False)
+    br.options["meeting_enabled"] = True
+    def tick(t, locked=False, meeting=False, ctx=None):
+        return br.evaluate(ctx,None,None,None,None,now_mono=t,desktop=Desktop(locked,0,meeting))
+    assert tick(1)==[]
+    assert tick(2,True)==["lock"]
+    assert tick(3,True)==[]
+    assert tick(4)==["unlock"]
+    assert tick(8,meeting=True)==["meeting"]
+    ai=AiContextState(conversation_id="a",status="running",phase="thinking")
+    assert tick(9,meeting=True,ctx=ai)==["think"]
+    assert tick(250,meeting=True,ctx=ai)==["meeting","think"]
+    assert tick(260,ctx=ai)==[]
+    assert tick(266,ctx=ai)==["meeting_end"]
+    assert br.on_host_sleep(270)
+    assert tick(300)==["unlock"]
+    assert ("pixel_cat/event","clear") not in sent
+
+
+def test_mac_workday():
+    from datetime import datetime
+    from turing_screen.plugins.pixel_cat_mac import Desktop
+    br, _ = _bridge(system_enabled=False)
+    br.options["work_enabled"] = True
+    wall=datetime(2027,1,1,9).timestamp()
+    def tick(t,idle=0):
+        return br.evaluate(None,None,None,None,None,now_mono=t,now_wall=wall+t,desktop=Desktop(False,idle))
+    assert tick(0)==["online"]
+    assert tick(2999)==[]
+    assert tick(3000)==["tea"]
+    assert tick(4000,700)==[]
+    assert tick(5500,1900)==["lock"]
+    assert tick(5600)==["unlock"]
+    assert tick(32400)==["off_work"]
+    assert tick(32401)==[]

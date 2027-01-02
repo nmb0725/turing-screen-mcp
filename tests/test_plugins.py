@@ -196,6 +196,8 @@ plugins:
                     "ai_enabled": False,
                     "system_enabled": False,
                     "media_enabled": False,
+                    "lock_enabled": False,
+                    "work_min": 45,
                     "min_publish_gap_sec": 0.5,
                     "refresh_interval_sec": 20,
                 }
@@ -212,6 +214,10 @@ plugins:
 
     reloaded = load_config(cfg_path)
     assert reloaded.pixel_cat_bridge.enabled is True
+    restored = PixelCatPlugin()
+    restored.attach(_dummy_host(reloaded))
+    assert restored.get_settings()["work_min"] == 45
+    assert restored.get_settings()["lock_enabled"] is False
     assert reloaded.pixel_cat_bridge.event_topic == "my/cat"
     assert reloaded.pixel_cat_bridge.min_publish_gap_sec == 0.5
     assert reloaded.pixel_cat_bridge.refresh_interval_sec == 20.0
@@ -273,7 +279,8 @@ plugins:
     assert st.last_activity == "music"
     assert st.last_activity_at is not None
 
-    # Disabling emits clear so the cat doesn't stay stuck on music.
+    # Legacy global clear is explicit opt-in.
+    plugin.apply_settings({"global_clear": True})
     plugin.apply_settings({"enabled": False})
     assert sent[-1] == ("pixel_cat/event", "clear")
     assert plugin.get_status().state == "disabled"
@@ -370,3 +377,23 @@ desk_console:
         assert f'"key": "{pkey}"' in html, f"missing pixel_cat schema key {pkey}"
     # Top index nav also dynamically includes plugin nav link.
     assert 'href="/desk"' in client.get("/").text
+
+
+def test_pixel_cat_panel_scoped_events(tmp_path):
+    rt, _ = _make_runtime(tmp_path, "plugins:\n  pixel_cat:\n    enabled: true\n")
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+    plugin = rt.get_plugin_manager().get("pixel_cat")
+    host = plugin.host
+    sent = []
+    assert client.get("/pixel-cat").status_code == 200
+    assert client.get("/api/pixel-cat").json()["state"] == "mqtt_disabled"
+    headers = {"X-Pixel-Cat": "test"}
+    assert client.post("/api/pixel-cat/think", headers=headers).status_code == 409
+    host.is_mqtt_enabled = host.is_mqtt_connected = lambda: True
+    host.publish_mqtt = lambda *args: sent.append(args) or True
+    assert client.post("/api/pixel-cat/clear", headers=headers).status_code == 400
+    assert client.post("/api/pixel-cat/think").status_code == 400
+    assert client.post("/api/pixel-cat/confirm", headers=headers).status_code == 200
+    assert sent == [("pixel_cat/event", "confirm", 0, False)]
+    plugin.apply_settings({"manual_meeting": True})
+    assert client.post("/api/pixel-cat/meow_test", headers=headers).status_code == 409

@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
 import psutil
+import yaml
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse
 
 from ..renderer.config import PixelCatBridgeConfig
 from ..state import AiContextState, DshContextState, MediaPlaybackState, SystemMetrics
 from .base import (
     PluginHostContext,
+    PluginNavLink,
     PluginSettingField,
     PluginStatus,
     PluginValidationError,
     RuntimePlugin,
 )
+from .pixel_cat_mac import Desktop, Workday, sample_mac
 
 _CODE_PHASES = frozenset({"tool", "streaming", "background"})
 _FINISHED_STATUSES = frozenset({"complete", "done", "idle"})
@@ -33,7 +41,22 @@ _INT_LIMITS: dict[str, tuple[int, int, str]] = {
 _FLOAT_LIMITS: dict[str, tuple[float, float, str]] = {
     "min_publish_gap_sec": (0.2, 30.0, "最小发布间隔"),
 }
-_BOOL_KEYS = frozenset({"enabled", "ai_enabled", "system_enabled", "media_enabled"})
+_EXTRA_FLAGS = {
+    "confirm_enabled": ("AI 等待确认", True),
+    "lock_enabled": ("Mac 锁屏、解锁和休眠", True),
+    "meeting_enabled": ("会议应用使用麦克风时静音", False),
+    "manual_meeting": ("手动会议静音（持续到关闭）", False),
+    "work_enabled": ("工作、离开与茶歇提醒", False),
+    "global_clear": ("允许清空全局联动（会影响家庭场景）", False),
+}
+_EXTRA_TIMES = {
+    "work_min": (5, 240, "连续工作提醒", 50),
+    "away_min": (1, 120, "离开后休息", 10),
+    "end_hour": (1, 23, "下班时间", 18),
+}
+_DEFAULTS = {k: v[-1] for k, v in {**_EXTRA_FLAGS, **_EXTRA_TIMES}.items()}
+_INT_LIMITS.update({k: v[:3] for k, v in _EXTRA_TIMES.items()})
+_BOOL_KEYS = set(_EXTRA_FLAGS) | frozenset({"enabled", "ai_enabled", "system_enabled", "media_enabled"})
 _KNOWN_KEYS = _BOOL_KEYS | {"event_topic"} | set(_INT_LIMITS) | set(_FLOAT_LIMITS)
 
 
@@ -52,6 +75,12 @@ class PixelCatBridge:
         cfg: PixelCatBridgeConfig,
         publish_fn: Callable[[str, str], bool],
     ) -> None:
+        self.options = dict(_DEFAULTS)
+        self.work = Workday()
+        self._meeting = False
+        self._meeting_pub = 0.0
+        self._hold_until = 0.0
+        self._force = False
         self.cfg = cfg
         self._publish_fn = publish_fn
         self._trackers: dict[str, _SourceTracker] = {
@@ -100,9 +129,7 @@ class PixelCatBridge:
             if steps and str(getattr(steps[-1], "status", "")).lower() in _FAILED_ITEM_STATUSES:
                 return True
         activity = getattr(ctx, "recent_activity", None) or []
-        if activity and str(getattr(activity[-1], "status", "")).lower() in _FAILED_ITEM_STATUSES:
-            return True
-        return False
+        return bool(activity and str(getattr(activity[-1], "status", "")).lower() in _FAILED_ITEM_STATUSES)
 
     def _update_ai_source(self, source: str, ctx: Any) -> tuple[str | None, str | None]:
         """Return (steady_state, oneshot_event) for a single AI collector snapshot."""
@@ -131,6 +158,11 @@ class PixelCatBridge:
         tr.retry_count = retry_count
 
         if status == "running":
+            if self.options["confirm_enabled"] and (
+                phase in {"waiting", "waiting_for_approval", "needs_input"}
+                or getattr(ctx, "waiting", None) is not None
+            ):
+                return "confirm", oneshot
             return ("code" if phase in _CODE_PHASES else "think"), oneshot
         return None, oneshot
 
@@ -181,6 +213,7 @@ class PixelCatBridge:
         system_metrics: SystemMetrics | None,
         media_state: MediaPlaybackState | None,
         *,
+        desktop: Desktop | None = None,
         now_mono: float | None = None,
         now_wall: float | None = None,
     ) -> list[str]:
@@ -196,7 +229,7 @@ class PixelCatBridge:
         if self.cfg.ai_enabled:
             for source, ctx in (("agy", ai_ctx), ("dsh", dsh_ctx), ("codex", codex_ctx)):
                 steady, oneshot = self._update_ai_source(source, ctx)
-                if ai_steady is None and steady is not None:
+                if steady == "confirm" or (ai_steady is None and steady is not None):
                     ai_steady = steady
                 if oneshot == "error":
                     ai_oneshot = "error"
@@ -205,7 +238,11 @@ class PixelCatBridge:
 
         sys_steady: str | None = None
         if self.cfg.system_enabled:
-            if system_metrics is not None and system_metrics.sampled_at > 0 and (wall - system_metrics.sampled_at) <= 3.0:
+            if (
+                system_metrics is not None
+                and system_metrics.sampled_at > 0
+                and (wall - system_metrics.sampled_at) <= 3.0
+            ):
                 cpu_pct = float(system_metrics.cpu_percent)
                 down_kbps = float(system_metrics.net_down_kbps)
             else:
@@ -218,64 +255,115 @@ class PixelCatBridge:
         if self.cfg.media_enabled and media_state is not None and bool(media_state.is_playing):
             media_steady = "music"
 
-        desired = ai_steady if ai_steady is not None else (sys_steady if sys_steady is not None else media_steady)
+        desktop = desktop or Desktop()
+        event = self.work.update(desktop, self.options, mono, datetime.fromtimestamp(wall))
+        meeting = self.options["manual_meeting"] or self.work.conference
+        locked = self.options["lock_enabled"] and self.work.locked
+        refresh = min(480.0, float(self.cfg.refresh_interval_sec))
 
-        if ai_oneshot is not None:
-            if ai_oneshot == "error" and self._active_steady == "code":
-                if self._emit("clear", mono, wall):
-                    emitted.append("clear")
+        def send(value):
+            if not self._emit(value, mono, wall):
+                return False
+            emitted.append(value)
+            return True
+
+        # The speaker mute lease is independent of the current animation.
+        if meeting and (not self._meeting or self._force or mono - self._meeting_pub >= refresh):
+            if send("meeting"):
+                self._meeting = True
+                self._meeting_pub = mono
+                self._active_steady = "meeting"
+                self._force = False
+        elif self._meeting and not meeting and send("meeting_end"):
+            self._meeting = False
+            if self._active_steady == "meeting":
                 self._active_steady = None
-            elif ai_oneshot == "done" and self._active_steady in ("code", "think", "download"):
-                self._active_steady = None
-            elif ai_oneshot == "error" and self._active_steady == "think":
-                self._active_steady = None
-            if self._emit(ai_oneshot, mono, wall):
-                emitted.append(ai_oneshot)
-            if desired is not None and desired != self._active_steady and ai_steady is not None:
-                if self._emit(desired, mono, wall):
-                    emitted.append(desired)
-                    self._active_steady = desired
-                    self._last_steady_pub = mono
+
+        desired = (
+            ai_steady
+            or ("lock" if locked else None)
+            or ("meeting" if meeting else None)
+            or sys_steady
+            or media_steady
+        )
+        if not desired and self.work.away and desktop.idle is not None and desktop.idle >= 1800:
+            desired = "lock"
+        if self._active_steady == "lock" and not desired and event in {None, "online"}:
+            event = "unlock"
+        if event == "online":
+            desired = desired or "online"
+            event = None
+
+        # Wait until a one-shot has played before restoring the next sustained pose.
+        if ai_steady == "confirm" and ai_oneshot == "done":
+            ai_oneshot = None
+        if ai_oneshot or (event and not ai_steady and not meeting and event != "tea"):
+            cue = ai_oneshot or event
+            if send(cue):
+                if self._active_steady in {"think", "code", "confirm", "download", "online"} or (
+                    cue in {"unlock", "off_work"} and self._active_steady == "lock"
+                ):
+                    self._active_steady = None
+                self._hold_until = mono + (3.6 if ai_oneshot else 1.6)
+            return emitted
+        if mono < self._hold_until and desired != "confirm":
+            return emitted
+        if event == "tea" and not ai_steady and not meeting and not locked:
+            if send("tea"):
+                self._hold_until = mono + 1.6
             return emitted
 
-        if desired != self._active_steady:
-            if desired is None:
-                if self._active_steady is not None:
-                    if self._emit("clear", mono, wall):
-                        emitted.append("clear")
-                    self._active_steady = None
-                    self._last_steady_pub = mono
-            else:
-                if self._emit(desired, mono, wall):
-                    emitted.append(desired)
-                    self._active_steady = desired
-                    self._last_steady_pub = mono
+        if desired is None:
+            if self._active_steady and self.options["global_clear"] and not send("clear"):
+                return emitted
+            self._active_steady = None
+        elif desired == "meeting":
+            # A different animation can finish while the mute lease remains active.
+            if self._meeting and self._active_steady != desired and send("meeting"):
+                self._active_steady = desired
+                self._meeting_pub = mono
         elif (
-            self._active_steady is not None
-            and (mono - self._last_steady_pub) >= float(self.cfg.refresh_interval_sec)
-            and (mono - self._last_any_pub) >= float(self.cfg.min_publish_gap_sec)
-        ):
-            if self._emit(self._active_steady, mono, wall):
-                emitted.append(self._active_steady)
-                self._last_steady_pub = mono
-
+            self._force
+            or desired != self._active_steady
+            or (
+                mono - self._last_steady_pub >= refresh
+                and mono - self._last_any_pub >= float(self.cfg.min_publish_gap_sec)
+            )
+        ) and send(desired):
+            self._active_steady = desired
+            self._last_steady_pub = mono
+        self._force = False
         return emitted
 
-    def disable(self, now_mono: float | None = None, now_wall: float | None = None) -> bool:
-        """Reset transient thresholds and clear any active steady state when disabled."""
-        return self.on_host_sleep(now_mono=now_mono, now_wall=now_wall)
-
-    def on_host_sleep(self, now_mono: float | None = None, now_wall: float | None = None) -> bool:
-        """Clear any Mac-sourced steady state when the host goes to sleep."""
-        mono = time.monotonic() if now_mono is None else float(now_mono)
-        wall = time.time() if now_wall is None else float(now_wall)
-        self._reset_system_state()
-        if self._active_steady is None:
-            return False
-        prev = self._active_steady
+    def disable(self, now_mono=None, now_wall=None) -> bool:
+        mono = time.monotonic() if now_mono is None else now_mono
+        wall = time.time() if now_wall is None else now_wall
+        sent = self._meeting and self._emit("meeting_end", mono, wall)
+        if self._active_steady == "lock":
+            sent = self._emit("unlock", mono, wall) or sent
+        elif self._active_steady and self.options["global_clear"]:
+            sent = self._emit("clear", mono, wall) or sent
+        self._trackers = {name: _SourceTracker() for name in self._trackers}
+        self._meeting = False
         self._active_steady = None
-        self._last_steady_pub = mono
-        return self._emit("clear", mono, wall) or bool(prev)
+        self._hold_until = 0
+        self.work = Workday()
+        self._reset_system_state()
+        return sent
+
+    def on_host_sleep(self, now_mono=None, now_wall=None) -> bool:
+        mono = time.monotonic() if now_mono is None else now_mono
+        wall = time.time() if now_wall is None else now_wall
+        self._reset_system_state()
+        self._hold_until = 0
+        self.work.started = None
+        self._force = True
+        if self.options["lock_enabled"] and not self.work.locked:
+            self.work.locked = True
+            if self._emit("lock", mono, wall):
+                self._active_steady = "lock"
+                return True
+        return False
 
 
 class PixelCatPlugin(RuntimePlugin):
@@ -283,7 +371,7 @@ class PixelCatPlugin(RuntimePlugin):
 
     plugin_id = "pixel_cat"
     name = "像素猫 MQTT 桥接"
-    description = "将 AI 会话、系统负载与音乐状态通过 MQTT 推送到 ESP32 像素猫。"
+    description = "通过 MQTT 联动 AI、锁屏、会议、茶歇、系统负载和音乐。"
     source_badge = "外置项目插件"
     advanced_title = "高级阈值与节流"
 
@@ -292,6 +380,10 @@ class PixelCatPlugin(RuntimePlugin):
         self.cfg: PixelCatBridgeConfig | None = None
         self.bridge: PixelCatBridge | None = None
         self._last_tick: float = 0.0
+        self._worker = None
+        self._pending = None
+        self._desktop = Desktop()
+        self._next_sample = 0.0
 
     def attach(self, host: PluginHostContext) -> None:
         super().attach(host)
@@ -301,6 +393,36 @@ class PixelCatPlugin(RuntimePlugin):
             publish_fn=lambda topic, payload: host.publish_mqtt(topic, payload, 0, False),
         )
 
+        # AppConfig exposes the source but only parses the legacy bridge fields.
+        path = host.config.source_path
+        if path and path.is_file():
+            try:
+                raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError):
+                return
+            plugins = raw.get("plugins") if isinstance(raw, dict) else None
+            scoped = plugins.get(self.plugin_id) if isinstance(plugins, dict) else None
+            if isinstance(scoped, dict):
+                for key in _DEFAULTS.keys() & scoped.keys():
+                    try:
+                        self.bridge.options.update(self.validate_settings({key: scoped[key]}))
+                    except PluginValidationError:
+                        continue
+
+    def _sample(self, now, options):
+        # CoreAudio IPC must never block the display's refresh loop.
+        if not any(options[k] for k in ("lock_enabled", "work_enabled", "meeting_enabled")):
+            return Desktop()
+        if self._pending and self._pending.done():
+            future, self._pending = self._pending, None
+            self._desktop = future.result()
+        if self._pending is None and now >= self._next_sample:
+            if self._worker is None:
+                self._worker = ThreadPoolExecutor(1, thread_name_prefix="pixel-cat")
+            self._pending = self._worker.submit(sample_mac, options["meeting_enabled"])
+            self._next_sample = now + 2.0
+        return self._desktop
+
     def on_tick(self, now_mono: float) -> None:
         host = self.host
         cfg = self.cfg
@@ -308,6 +430,9 @@ class PixelCatPlugin(RuntimePlugin):
         if host is None or cfg is None or bridge is None:
             return
         if not cfg.enabled or not host.is_mqtt_enabled() or not host.is_mqtt_connected():
+            self._pending = None
+            self._desktop = Desktop()
+            bridge._force = True
             return
         if (now_mono - self._last_tick) < 1.0:
             return
@@ -318,15 +443,85 @@ class PixelCatPlugin(RuntimePlugin):
             host.get_dsh_context(),
             host.get_system_metrics(),
             host.get_media_state(),
+            desktop=self._sample(now_mono, bridge.options),
             now_mono=now_mono,
         )
 
     def on_host_sleep(self, now_mono: float) -> None:
         if self.cfg is not None and self.cfg.enabled and self.bridge is not None:
+            self._desktop = Desktop()
+            self._pending = None
+            self._next_sample = 0
             self.bridge.on_host_sleep(now_mono=now_mono)
 
     def on_stop(self) -> None:
-        self._last_tick = 0.0
+        if self._worker:
+            self._worker.shutdown(wait=False, cancel_futures=True)
+        self._pending = self._worker = None
+        self._last_tick = self._next_sample = 0.0
+        self._desktop = Desktop()
+        if self.bridge and self.is_enabled():
+            self.bridge.disable()
+
+    def nav_links(self):
+        return [PluginNavLink(label="像素猫", href="/pixel-cat", id="pixel-cat")]
+
+    def create_router(self):
+        router = APIRouter()
+        events = {
+            "think": "思考",
+            "confirm": "等确认",
+            "done": "完成",
+            "tea": "茶歇",
+            "meow_test": "试听猫叫（夜间也响）",
+            "off_work": "结束桌面状态（解除会议静音）",
+        }
+
+        @router.get("/pixel-cat", response_class=HTMLResponse)
+        def panel():
+            buttons = "".join(f'<button data-event="{key}">{label}</button>' for key, label in events.items())
+            return (
+                """<!doctype html><html lang="zh"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>像素猫</title>
+<style>body{max-width:560px;margin:10vh auto;padding:20px;background:#191c28;color:#fff;font:17px system-ui}
+button,a{display:inline-block;padding:12px;margin:5px;border-radius:10px;border:none;color:#181928;background:#9ce3cc;font:inherit}
+a{background:#ffca88}p{line-height:1.7}</style><h1>mimi · 桌面联动</h1><p id="state"></p>"""
+                + buttons
+                + """
+<p id="result">测试会发送到真实设备。思考和等确认会持续至完成或超时。</p>
+<a href="/settings">插件设置</a><script>
+const state=document.querySelector('#state'),result=document.querySelector('#result');
+async function read(){try{let s=await (await fetch('/api/pixel-cat')).json();
+state.textContent=s.label+' · '+s.detail+' · 最近发送 '+(s.last_activity||'无')}
+catch{state.textContent='连接中断'}}
+document.querySelectorAll('button').forEach(b=>b.onclick=async()=>{
+try{let r=await fetch('/api/pixel-cat/'+b.dataset.event,{method:'POST',headers:{'X-Pixel-Cat':'test'}});
+result.textContent=r.ok?'已发送 '+b.textContent:(await r.json()).detail;read()}
+catch{result.textContent='连接失败'}});read();setInterval(read,4000)</script></html>"""
+            )
+
+        @router.get("/api/pixel-cat")
+        def status():
+            return self.get_status().to_dict()
+
+        @router.post("/api/pixel-cat/{event}")
+        def test_event(event: str, request: Request):
+            if event not in events or request.headers.get("X-Pixel-Cat") != "test":
+                raise HTTPException(400, "无效测试事件")
+            if self.get_status().state != "running" or not self.bridge:
+                raise HTTPException(409, "请启用插件并连接 MQTT")
+            if (self.bridge._meeting or self.bridge.options["manual_meeting"]) and event in {
+                "off_work",
+                "meow_test",
+            }:
+                raise HTTPException(409, "请先结束会议静音")
+            if not self.bridge._emit(event, time.monotonic()):
+                raise HTTPException(503, "MQTT 发送失败")
+            self.bridge._force = True
+            self.bridge._hold_until = time.monotonic() + 3.6
+            return {"sent": event}
+
+        return router
 
     def is_enabled(self) -> bool:
         return bool(self.cfg is not None and self.cfg.enabled)
@@ -379,6 +574,32 @@ class PixelCatPlugin(RuntimePlugin):
                 enable_by="enabled",
                 default=True,
             ),
+            *[
+                PluginSettingField(
+                    key=k,
+                    label=label,
+                    type="bool",
+                    group="sources",
+                    enable_by="ai_enabled" if k == "confirm_enabled" else "enabled",
+                    default=default,
+                )
+                for k, (label, default) in _EXTRA_FLAGS.items()
+            ],
+            *[
+                PluginSettingField(
+                    key=k,
+                    label=label,
+                    type="int",
+                    group="advanced",
+                    min=lo,
+                    max=hi,
+                    step=1,
+                    enable_by="work_enabled",
+                    unit="点" if k == "end_hour" else "分钟",
+                    default=default,
+                )
+                for k, (lo, hi, label, default) in _EXTRA_TIMES.items()
+            ],
             PluginSettingField(
                 key="cpu_threshold_percent",
                 label="CPU 高负载阈值",
@@ -440,7 +661,7 @@ class PixelCatPlugin(RuntimePlugin):
             PluginSettingField(
                 key="refresh_interval_sec",
                 label="状态保活刷新间隔",
-                description="持续状态定期重发，防止猫端超时清屏",
+                description="持续状态定期重发，超过 480 秒时按 480 秒保活",
                 type="int",
                 group="advanced",
                 unit="秒",
@@ -470,16 +691,17 @@ class PixelCatPlugin(RuntimePlugin):
         if cfg is None:
             return {}
         return {
+            **(self.bridge.options if self.bridge else _DEFAULTS),
             "enabled": bool(cfg.enabled),
             "event_topic": str(cfg.event_topic or "pixel_cat/event"),
             "ai_enabled": bool(cfg.ai_enabled),
             "system_enabled": bool(cfg.system_enabled),
             "media_enabled": bool(cfg.media_enabled),
-            "cpu_threshold_percent": int(round(float(cfg.cpu_threshold_percent))),
-            "cpu_sustain_sec": int(round(float(cfg.cpu_sustain_sec))),
-            "download_threshold_kbps": int(round(float(cfg.download_threshold_kbps))),
-            "download_sustain_sec": int(round(float(cfg.download_sustain_sec))),
-            "refresh_interval_sec": int(round(float(cfg.refresh_interval_sec))),
+            "cpu_threshold_percent": round(float(cfg.cpu_threshold_percent)),
+            "cpu_sustain_sec": round(float(cfg.cpu_sustain_sec)),
+            "download_threshold_kbps": round(float(cfg.download_threshold_kbps)),
+            "download_sustain_sec": round(float(cfg.download_sustain_sec)),
+            "refresh_interval_sec": round(float(cfg.refresh_interval_sec)),
             "min_publish_gap_sec": round(float(cfg.min_publish_gap_sec), 2),
         }
 
@@ -487,26 +709,18 @@ class PixelCatPlugin(RuntimePlugin):
         validated: dict[str, Any] = {}
         for key, value in patch.items():
             if key not in _KNOWN_KEYS:
-                raise PluginValidationError(
-                    self.plugin_id, key, f"像素猫插件不支持配置项：{key}"
-                )
+                raise PluginValidationError(self.plugin_id, key, f"像素猫插件不支持配置项：{key}")
             if key in _BOOL_KEYS:
                 if not isinstance(value, bool):
-                    raise PluginValidationError(
-                        self.plugin_id, key, f"{key} 必须是布尔值"
-                    )
+                    raise PluginValidationError(self.plugin_id, key, f"{key} 必须是布尔值")
                 validated[key] = value
                 continue
             if key == "event_topic":
                 if not isinstance(value, str):
-                    raise PluginValidationError(
-                        self.plugin_id, key, "MQTT 事件主题必须是字符串"
-                    )
+                    raise PluginValidationError(self.plugin_id, key, "MQTT 事件主题必须是字符串")
                 cleaned = value.strip().strip("/")
                 if not cleaned:
-                    raise PluginValidationError(
-                        self.plugin_id, key, "MQTT 事件主题不能为空"
-                    )
+                    raise PluginValidationError(self.plugin_id, key, "MQTT 事件主题不能为空")
                 if len(cleaned) > 128 or any(ch.isspace() for ch in cleaned):
                     raise PluginValidationError(
                         self.plugin_id, key, "MQTT 事件主题不能包含空格且不超过 128 字符"
@@ -525,7 +739,7 @@ class PixelCatPlugin(RuntimePlugin):
                     raise PluginValidationError(self.plugin_id, key, err_msg) from exc
                 if not math.isfinite(num) or num < lo or num > hi:
                     raise PluginValidationError(self.plugin_id, key, err_msg)
-                validated[key] = int(round(num)) if is_int else round(num, 2)
+                validated[key] = round(num) if is_int else round(num, 2)
         return validated
 
     def apply_settings(self, validated: dict[str, Any]) -> dict[tuple[str, ...], Any]:
@@ -534,8 +748,13 @@ class PixelCatPlugin(RuntimePlugin):
             return {}
         was_enabled = bool(cfg.enabled)
         yaml_updates: dict[tuple[str, ...], Any] = {}
+        if was_enabled and self.bridge and validated.get("event_topic", cfg.event_topic) != cfg.event_topic:
+            self.bridge.disable()
         for key, value in validated.items():
-            if key in _BOOL_KEYS:
+            if key in _DEFAULTS and self.bridge:
+                self.bridge.options[key] = value
+                yaml_updates[("plugins", self.plugin_id, key)] = value
+            elif key in _BOOL_KEYS:
                 setattr(cfg, key, bool(value))
                 yaml_updates[("plugins", self.plugin_id, key)] = bool(value)
             elif key == "event_topic":
@@ -550,6 +769,7 @@ class PixelCatPlugin(RuntimePlugin):
 
         if was_enabled and not cfg.enabled and self.bridge is not None:
             self.bridge.disable()
+            self.on_stop()
         if "enabled" in validated and cfg.enabled and self.host is not None:
             self.host.wake_loop()
         return yaml_updates
@@ -591,14 +811,29 @@ class PixelCatPlugin(RuntimePlugin):
             state="running",
             label="运行中",
             tone="ok",
-            detail="",
+            detail=(
+                "会议静音"
+                if bridge and bridge._meeting
+                else "当前 " + (bridge._active_steady or "空闲")
+                if bridge
+                else "空闲"
+            ),
             last_activity=last_ev,
             last_activity_at=last_at,
         )
 
     def extra_warnings(self, settings: dict[str, Any]) -> list[str]:
         if settings.get("enabled") and not any(
-            settings.get(k) for k in ("ai_enabled", "system_enabled", "media_enabled")
+            settings.get(k)
+            for k in (
+                "ai_enabled",
+                "system_enabled",
+                "media_enabled",
+                "lock_enabled",
+                "meeting_enabled",
+                "manual_meeting",
+                "work_enabled",
+            )
         ):
             return ["未选择事件源"]
         return []
