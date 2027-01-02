@@ -274,15 +274,14 @@ plugins:
 
     rt.state.set_media(MediaPlaybackState(is_playing=True))
     rt.get_plugin_manager().tick_all(10.0)
-    assert sent == [("pixel_cat/event", "music")]
+    assert sent == [("pixel_cat/event", "mac:music")]
     st = plugin.get_status()
-    assert st.last_activity == "music"
+    assert st.last_activity == "mac:music"
     assert st.last_activity_at is not None
 
-    # Legacy global clear is explicit opt-in.
-    plugin.apply_settings({"global_clear": True})
+    # Only release the Mac lease.
     plugin.apply_settings({"enabled": False})
-    assert sent[-1] == ("pixel_cat/event", "clear")
+    assert sent[-1] == ("pixel_cat/event", "mac:clear")
     assert plugin.get_status().state == "disabled"
 
 
@@ -397,3 +396,26 @@ def test_pixel_cat_panel_scoped_events(tmp_path):
     assert sent == [("pixel_cat/event", "confirm", 0, False)]
     plugin.apply_settings({"manual_meeting": True})
     assert client.post("/api/pixel-cat/meow_test", headers=headers).status_code == 409
+
+
+def test_pixel_cat_presence_saved_and_sampled(tmp_path):
+    rt, path = _make_runtime(tmp_path, "plugins:\n  pixel_cat:\n    enabled: true\n")
+    client = TestClient(create_app(rt, manage_lifecycle=False))
+    body = {"plugins": {"pixel_cat": {"presence_entity": "sensor.invalid"}}}
+    assert client.post("/api/settings", json=body).status_code == 422
+    body["plugins"]["pixel_cat"].update(presence_entity="binary_sensor.office",work_enabled=True)
+    assert client.post("/api/settings", json=body).status_code == 200
+    plugin = PixelCatPlugin()
+    host = _dummy_host(load_config(path))
+    host.is_ha_api_enabled = host.is_ha_api_configured = lambda: True
+    host.fetch_ha_states = lambda: [{"entity_id":"binary_sensor.office","state":"off"}]
+    plugin.attach(host)
+    try:
+        assert plugin.get_settings()["presence_entity"] == "binary_sensor.office"
+        plugin._sample(100,plugin.bridge.options)
+        plugin._presence_future.result(timeout=5)
+        assert plugin._sample(101,plugin.bridge.options).present is False
+        plugin.apply_settings({"presence_entity": "disabled"})
+        assert plugin._sample(102,plugin.bridge.options).present is None
+    finally:
+        plugin.on_stop()

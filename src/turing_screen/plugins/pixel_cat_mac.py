@@ -7,6 +7,7 @@ import sys
 from dataclasses import dataclass
 from functools import lru_cache
 
+import httpx
 import psutil
 
 
@@ -15,6 +16,7 @@ class Desktop:
     locked: bool | None = None
     idle: float | None = None
     conference: bool | None = None
+    present: bool | None = None
 
 
 def _api(lib, name, result, *args):
@@ -116,8 +118,20 @@ def sample_mac(audio: bool) -> Desktop:
         return Desktop()
 
 
+def presence_state(fetch, entity):
+    """Run off the display loop, return only the selected sensor value."""
+    try:
+        for row in fetch():
+            if row.get("entity_id") == entity:
+                return {"on": True, "off": False}.get(row.get("state"))
+    except (httpx.HTTPError, OSError, ValueError, AttributeError, TypeError, RuntimeError):
+        # Offline, expired credentials and malformed samples are not evidence of absence.
+        return None
+    return None
+
+
 class Workday:
-    """Use monotonic time for intervals, local civil time only for day boundaries."""
+    """Use monotonic time for intervals and local civil time for day boundaries."""
 
     def __init__(self):
         self.locked = None
@@ -127,8 +141,11 @@ class Workday:
         self.finished = None
         self.conference = False
         self.last_audio = None
+        self.paused = None
+        self.reason = "尚未采样"
+        self.elapsed = 0
 
-    def update(self, sample, options, now, local):
+    def update(self, sample, options, now, local, *, ai=False, media=False):
         event = None
         if sample.conference:
             self.last_audio = now
@@ -139,34 +156,64 @@ class Workday:
             if options["lock_enabled"] and self.locked and not sample.locked:
                 event = "unlock"
             self.locked = sample.locked
-        if not options["work_enabled"] or sample.idle is None:
-            self.started = None
+        if not options["work_enabled"]:
+            self.reason = "工作提醒未启用"
+            self.started = self.paused = None
+            self.elapsed = 0
             self.away = False
             return event
+
         today = local.date()
-        away = sample.idle >= options["away_min"] * 60
+        meeting = self.conference or options["manual_meeting"]
+        idle = sample.idle
+        threshold = options["away_min"] * 60
+        # A recent local input beats a stale room sensor. Lock always wins.
+        if self.locked:
+            mode = "锁屏"
+        elif idle is None:
+            mode = "等待采样"
+        elif sample.present is False and idle >= 60:
+            mode = "传感器无人"
+        elif meeting:
+            mode = "会议中"
+        elif idle < threshold:
+            mode = "工作中"
+        elif sample.present:
+            mode = "在场阅读"
+        elif idle < threshold + options["passive_min"] * 60 and (ai or media):
+            mode = "等待 AI" if ai else "媒体播放"
+        else:
+            mode = "离开"
+        self.reason = mode
+        self.away = mode in {"离开", "传感器无人", "锁屏"}
+        if self.away or self.day != today:
+            self.started = self.paused = None
+            self.elapsed = 0
         if self.day == today and self.finished != today and local.hour >= options["end_hour"]:
             self.finished = today
-            self.started = None
-            return "off_work"
-        if away or self.locked:
-            self.started = None
-            self.away = away
+            self.started = self.paused = None
+            self.elapsed = 0
+            return "off_work" if not self.away and not meeting and not ai else event
+        if self.away:
             return event
-        self.away = False
-        if (
-            self.finished == today
-            or local.hour >= options["end_hour"]
-            or self.conference
-            or options["manual_meeting"]
-        ):
-            self.started = None
+        if self.finished == today or local.hour >= options["end_hour"]:
+            self.reason = "非工作时段"
             return event
-        if self.started is None or self.day != today:
+        if mode != "工作中":
+            if self.started is not None and self.paused is None:
+                self.elapsed = max(0, now - self.started)
+                self.paused = now
+            return event
+        if self.started is None:
             self.started = now
             self.day = today
             return event or "online"
-        if now - self.started >= options["work_min"] * 60:
+        if self.paused is not None:
+            self.started += now - self.paused
+            self.paused = None
+        self.elapsed = max(0, now - self.started)
+        if self.elapsed >= options["work_min"] * 60 and not ai:
             self.started = now
+            self.elapsed = 0
             return "tea"
         return event

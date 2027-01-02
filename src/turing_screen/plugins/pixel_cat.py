@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -25,7 +26,7 @@ from .base import (
     PluginValidationError,
     RuntimePlugin,
 )
-from .pixel_cat_mac import Desktop, Workday, sample_mac
+from .pixel_cat_mac import Desktop, Workday, presence_state, sample_mac
 
 _CODE_PHASES = frozenset({"tool", "streaming", "background"})
 _FINISHED_STATUSES = frozenset({"complete", "done", "idle"})
@@ -47,17 +48,20 @@ _EXTRA_FLAGS = {
     "meeting_enabled": ("会议应用使用麦克风时静音", False),
     "manual_meeting": ("手动会议静音（持续到关闭）", False),
     "work_enabled": ("工作、离开与茶歇提醒", False),
-    "global_clear": ("允许清空全局联动（会影响家庭场景）", False),
+    "scoped_events": ("分来源联动（需第十六批固件）", True),
+    "global_clear": ("旧固件允许全局清屏（仅关闭分来源后有效）", False),
 }
 _EXTRA_TIMES = {
     "work_min": (5, 240, "连续工作提醒", 50),
     "away_min": (1, 120, "离开后休息", 10),
+    "passive_min": (1, 180, "AI 或播放延长在场时间", 30),
     "end_hour": (1, 23, "下班时间", 18),
 }
 _DEFAULTS = {k: v[-1] for k, v in {**_EXTRA_FLAGS, **_EXTRA_TIMES}.items()}
+_DEFAULTS["presence_entity"] = "disabled"
 _INT_LIMITS.update({k: v[:3] for k, v in _EXTRA_TIMES.items()})
 _BOOL_KEYS = set(_EXTRA_FLAGS) | frozenset({"enabled", "ai_enabled", "system_enabled", "media_enabled"})
-_KNOWN_KEYS = _BOOL_KEYS | {"event_topic"} | set(_INT_LIMITS) | set(_FLOAT_LIMITS)
+_KNOWN_KEYS = _BOOL_KEYS | {"event_topic", "presence_entity"} | set(_INT_LIMITS) | set(_FLOAT_LIMITS)
 
 
 @dataclass(slots=True)
@@ -77,6 +81,8 @@ class PixelCatBridge:
     ) -> None:
         self.options = dict(_DEFAULTS)
         self.work = Workday()
+        self._channels = {}
+        self._online_until = 0.0
         self._meeting = False
         self._meeting_pub = 0.0
         self._hold_until = 0.0
@@ -205,6 +211,31 @@ class PixelCatBridge:
         self._dl_high_since = None
         self._dl_active = False
 
+    def _sync_channels(self, ai, mac, cue, mono, refresh, send):
+        # Delivery is tracked per source. A failed publish must not mark a slot clean.
+        if cue in {"done", "error"} and send(cue):
+            self._channels.pop("ai", None)
+            self._hold_until = mono + 3.6
+        elif cue in {"unlock", "off_work", "tea"}:
+            ends_mac = cue == "off_work" or (
+                cue == "unlock" and self._channels.get("mac", (None,))[0] == "lock"
+            )
+            if send(cue) and ends_mac:
+                self._channels.pop("mac", None)
+        for key, value in (("ai", ai), ("mac", mac)):
+            prior, sent_at = self._channels.get(key, (None, 0))
+            if key == "ai" and mono < self._hold_until and value != "confirm":
+                continue
+            if not value:
+                if prior and send(key + ":clear"):
+                    self._channels.pop(key, None)
+            elif (value != prior or self._force or mono - sent_at >= refresh) and send(value):
+                self._channels[key] = (value, mono)
+        self._active_steady = (
+            ai or ("lock" if mac == "lock" else None) or ("meeting" if self._meeting else mac)
+        )
+        self._force = False
+
     def evaluate(
         self,
         ai_ctx: AiContextState | None,
@@ -256,7 +287,14 @@ class PixelCatBridge:
             media_steady = "music"
 
         desktop = desktop or Desktop()
-        event = self.work.update(desktop, self.options, mono, datetime.fromtimestamp(wall))
+        event = self.work.update(
+            desktop,
+            self.options,
+            mono,
+            datetime.fromtimestamp(wall),
+            ai=bool(ai_steady),
+            media=bool(media_steady),
+        )
         meeting = self.options["manual_meeting"] or self.work.conference
         locked = self.options["lock_enabled"] and self.work.locked
         refresh = min(480.0, float(self.cfg.refresh_interval_sec))
@@ -273,11 +311,38 @@ class PixelCatBridge:
                 self._meeting = True
                 self._meeting_pub = mono
                 self._active_steady = "meeting"
-                self._force = False
+                if not self.options["scoped_events"]:
+                    self._force = False
         elif self._meeting and not meeting and send("meeting_end"):
             self._meeting = False
             if self._active_steady == "meeting":
                 self._active_steady = None
+
+        if self.options["scoped_events"]:
+            if event == "online" and not ai_steady and not media_steady:
+                self._online_until = mono + 8
+            if self.work.away or not self.options["work_enabled"] or event == "off_work":
+                self._online_until = 0
+            idle_lock = self.work.away and desktop.idle is not None and desktop.idle >= 1800
+            mac = (
+                "lock"
+                if locked or idle_lock
+                else sys_steady
+                or ("mac:music" if media_steady else None)
+                or ("online" if mono < self._online_until else None)
+            )
+            if self._channels.get("mac", (None,))[0] == "lock" and mac != "lock" and not locked:
+                event = "unlock"
+            if event == "unlock" and mac == "online":
+                self._online_until = 0
+                mac = None
+            if event == "unlock" and not self._channels.get("mac") and self._active_steady != "lock":
+                event = None
+            cue = ai_oneshot or (event if not ai_steady and not meeting else None)
+            if ai_steady == "confirm" and cue == "done":
+                cue = None
+            self._sync_channels(ai_steady, mac, cue, mono, refresh, send)
+            return emitted
 
         desired = (
             ai_steady
@@ -339,7 +404,10 @@ class PixelCatBridge:
         mono = time.monotonic() if now_mono is None else now_mono
         wall = time.time() if now_wall is None else now_wall
         sent = self._meeting and self._emit("meeting_end", mono, wall)
-        if self._active_steady == "lock":
+        if self.options["scoped_events"]:
+            for key in tuple(self._channels):
+                sent = self._emit(key + ":clear", mono, wall) or sent
+        elif self._active_steady == "lock":
             sent = self._emit("unlock", mono, wall) or sent
         elif self._active_steady and self.options["global_clear"]:
             sent = self._emit("clear", mono, wall) or sent
@@ -348,6 +416,8 @@ class PixelCatBridge:
         self._active_steady = None
         self._hold_until = 0
         self.work = Workday()
+        self._channels = {}
+        self._online_until = 0.0
         self._reset_system_state()
         return sent
 
@@ -356,12 +426,15 @@ class PixelCatBridge:
         wall = time.time() if now_wall is None else now_wall
         self._reset_system_state()
         self._hold_until = 0
-        self.work.started = None
+        self.work.started = self.work.paused = None
+        self.work.elapsed = 0
         self._force = True
         if self.options["lock_enabled"] and not self.work.locked:
             self.work.locked = True
             if self._emit("lock", mono, wall):
                 self._active_steady = "lock"
+                if self.options["scoped_events"]:
+                    self._channels["mac"] = ("lock", mono)
                 return True
         return False
 
@@ -384,6 +457,10 @@ class PixelCatPlugin(RuntimePlugin):
         self._pending = None
         self._desktop = Desktop()
         self._next_sample = 0.0
+        self._presence_future = None
+        self._presence_entity = None
+        self._presence_value = None
+        self._presence_time = 0.0
 
     def attach(self, host: PluginHostContext) -> None:
         super().attach(host)
@@ -418,10 +495,33 @@ class PixelCatPlugin(RuntimePlugin):
             self._desktop = future.result()
         if self._pending is None and now >= self._next_sample:
             if self._worker is None:
-                self._worker = ThreadPoolExecutor(1, thread_name_prefix="pixel-cat")
+                self._worker = ThreadPoolExecutor(2, thread_name_prefix="pixel-cat")
             self._pending = self._worker.submit(sample_mac, options["meeting_enabled"])
             self._next_sample = now + 2.0
-        return self._desktop
+        entity = options["presence_entity"]
+        if entity != self._presence_entity:
+            self._presence_entity = entity
+            self._presence_future = self._presence_value = None
+            self._presence_time = -60.0
+        if (
+            entity == "disabled"
+            or not options["work_enabled"]
+            or not self.host.fetch_ha_states
+            or not self.host.is_ha_api_enabled()
+            or not self.host.is_ha_api_configured()
+        ):
+            return self._desktop
+        if self._presence_future and self._presence_future.done():
+            self._presence_value = self._presence_future.result()
+            self._presence_future = None
+        if self._presence_future is None and now - self._presence_time >= 15 and self._worker:
+            if now - self._presence_time > 45:
+                self._presence_value = None
+            self._presence_time = now
+            self._presence_future = self._worker.submit(presence_state, self.host.fetch_ha_states, entity)
+        return replace(
+            self._desktop, present=self._presence_value if now - self._presence_time <= 45 else None
+        )
 
     def on_tick(self, now_mono: float) -> None:
         host = self.host
@@ -432,6 +532,9 @@ class PixelCatPlugin(RuntimePlugin):
         if not cfg.enabled or not host.is_mqtt_enabled() or not host.is_mqtt_connected():
             self._pending = None
             self._desktop = Desktop()
+            self._presence_entity = None
+            bridge.work.started = bridge.work.paused = None
+            bridge.work.elapsed = 0
             bridge._force = True
             return
         if (now_mono - self._last_tick) < 1.0:
@@ -452,11 +555,13 @@ class PixelCatPlugin(RuntimePlugin):
             self._desktop = Desktop()
             self._pending = None
             self._next_sample = 0
+            self._presence_entity = None
             self.bridge.on_host_sleep(now_mono=now_mono)
 
     def on_stop(self) -> None:
         if self._worker:
             self._worker.shutdown(wait=False, cancel_futures=True)
+        self._presence_entity = self._presence_future = None
         self._pending = self._worker = None
         self._last_tick = self._next_sample = 0.0
         self._desktop = Desktop()
@@ -474,7 +579,7 @@ class PixelCatPlugin(RuntimePlugin):
             "done": "完成",
             "tea": "茶歇",
             "meow_test": "试听猫叫（夜间也响）",
-            "off_work": "结束桌面状态（解除会议静音）",
+            "off_work": "下班收包",
         }
 
         @router.get("/pixel-cat", response_class=HTMLResponse)
@@ -601,6 +706,15 @@ catch{result.textContent='连接失败'}});read();setInterval(read,4000)</script
                 for k, (lo, hi, label, default) in _EXTRA_TIMES.items()
             ],
             PluginSettingField(
+                key="presence_entity",
+                label="HA 在场传感器",
+                type="str",
+                group="advanced",
+                description="填写 binary_sensor.xxx，disabled 表示关闭，不需要配置 HA",
+                default="disabled",
+                enable_by="work_enabled",
+            ),
+            PluginSettingField(
                 key="cpu_threshold_percent",
                 label="CPU 高负载阈值",
                 type="int",
@@ -715,6 +829,13 @@ catch{result.textContent='连接失败'}});read();setInterval(read,4000)</script
                     raise PluginValidationError(self.plugin_id, key, f"{key} 必须是布尔值")
                 validated[key] = value
                 continue
+            if key == "presence_entity":
+                if not isinstance(value, str) or not re.fullmatch(
+                    r"disabled|binary_sensor\.[a-z0-9_]+", value.strip()
+                ):
+                    raise PluginValidationError(self.plugin_id, key, "请填写 binary_sensor.xxx 或 disabled")
+                validated[key] = value.strip()
+                continue
             if key == "event_topic":
                 if not isinstance(value, str):
                     raise PluginValidationError(self.plugin_id, key, "MQTT 事件主题必须是字符串")
@@ -748,7 +869,15 @@ catch{result.textContent='连接失败'}});read();setInterval(read,4000)</script
             return {}
         was_enabled = bool(cfg.enabled)
         yaml_updates: dict[tuple[str, ...], Any] = {}
-        if was_enabled and self.bridge and validated.get("event_topic", cfg.event_topic) != cfg.event_topic:
+        if (
+            was_enabled
+            and self.bridge
+            and (
+                validated.get("event_topic", cfg.event_topic) != cfg.event_topic
+                or validated.get("scoped_events", self.bridge.options["scoped_events"])
+                != self.bridge.options["scoped_events"]
+            )
+        ):
             self.bridge.disable()
         for key, value in validated.items():
             if key in _DEFAULTS and self.bridge:
@@ -811,7 +940,8 @@ catch{result.textContent='连接失败'}});read();setInterval(read,4000)</script
             state="running",
             label="运行中",
             tone="ok",
-            detail=(
+            detail=(f"{bridge.work.reason} · 计时 {int(bridge.work.elapsed // 60)} 分钟 · " if bridge else "")
+            + (
                 "会议静音"
                 if bridge and bridge._meeting
                 else "当前 " + (bridge._active_steady or "空闲")
